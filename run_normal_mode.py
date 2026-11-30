@@ -33,6 +33,7 @@ if SCRIPT_DIR not in sys.path:
 
 from step1_anchor_and_textureless_analyzer import OpniRawIO
 from tracker_core import NormalModeTracker
+from fixed_point_core import FixedPointTracker
 
 def find_raw_file(raw_input):
     """智能搜尋 RAW 檔案"""
@@ -124,7 +125,8 @@ def _extract_subpath_and_seq(raw_path):
 
 
 def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpass3x7',
-                         fpn_mode='csbc', gain_norm='none', no_timestamp=False):
+                         fpn_mode='csbc', gain_norm='none', no_timestamp=False,
+                         numeric_mode='float', feat_bits=8):
     """
     版本化輸出路徑解析器：
       - 若指定 --out，直接寫入該指定路徑 (latest_dir / index_csv 為 None)。
@@ -152,6 +154,8 @@ def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpas
     flt_short = filter_short_map.get(filter_type.lower(), filter_type.lower())
     prefix = "latest" if no_timestamp else datetime.now().strftime("%Y%m%d_%H%M%S")
     parts = [prefix, flt_short, fpn_mode.lower()]
+    if numeric_mode == 'fixed':
+        parts.append(f"fix{int(feat_bits)}b")
     if gain_norm and gain_norm.lower() != 'none':
         parts.append(f"gn{gain_norm.lower()}")
     if tag:
@@ -332,8 +336,14 @@ def main():
                         help="無紋理連續滑行每 K 幀衰減 1/8 之間隔 (0=關閉, 預設 0)")
     parser.add_argument("--no-auto-surface", action="store_true", default=False,
                         help="停用滑鼠墊自動切換至 3x3 4-Corner，允許直接測試 bandpass3x7 等濾波器")
-    parser.add_argument("--numeric-mode", default="float", choices=["float"],
-                        help="數值模式 (Stage A 保留 float32 Golden Reference；Stage B 將擴充 fixed)")
+    parser.add_argument("--numeric-mode", default="float", choices=["float", "fixed"],
+                        help="數值模式: float=Float32 Golden Reference (預設), fixed=Stage B Bit-True 純定點數模式")
+    parser.add_argument("--feature-bits", type=int, default=None,
+                        help="定點數 Feature Map 位元深度 (預設: bandpass3x7 為 8-bit, corner3x3 為 4-bit)")
+    parser.add_argument("--feature-shift", type=int, default=None,
+                        help="定點數前處理對稱右移位元數 (預設: bandpass3x7 為 >>5, corner3x3 為 >>2)")
+    parser.add_argument("--fixed-subpixel", default="parabolic_2d", choices=["parabolic_2d", "optnavi_3x3"],
+                        help="定點數無除法次像素演算法 (xDivision2 2D橢圓拋物面 或 OptNavi 3x3)")
     parser.add_argument("--no-timestamp", action="store_true", default=False,
                         help="停用時間戳記子目錄，固定覆寫寫入 runs/latest_<config>/")
     args = parser.parse_args()
@@ -361,6 +371,15 @@ def main():
         # 布質滑鼠墊紋理極強，單級 3x3 Corner 在 0-Byte 無 FPN 下免背景儲存即可追蹤
         fpn_mode = 'none'
 
+    resolved_feat_bits = args.feature_bits if args.feature_bits is not None else (4 if (use_corner_filter and filter_type == 'none') else 8)
+    resolved_feat_shift = args.feature_shift if args.feature_shift is not None else (2 if (use_corner_filter and filter_type == 'none') else 5)
+    if args.numeric_mode == 'fixed' and fpn_mode == 'full':
+        print("  [提示] 定點數模式 (--numeric-mode fixed) 採用無影像 FPN 的 CSBC 架構，已自動切換為 csbc。")
+        fpn_mode = 'csbc'
+    if args.numeric_mode == 'fixed' and gain_norm_mode != 'none':
+        print("  [提示] 定點數模式依 IC 規格停用像素級 Gain 正規化 (gain_norm -> none)。")
+        gain_norm_mode = 'none'
+
     # 決定版本化輸出目錄 (runs/<timestamp>_<config>/ + latest/ + runs_index.csv)
     out_dir, latest_dir, index_csv, run_id = resolve_output_paths(
         raw_path,
@@ -369,7 +388,9 @@ def main():
         filter_type=filter_type,
         fpn_mode=fpn_mode,
         gain_norm=gain_norm_mode,
-        no_timestamp=args.no_timestamp
+        no_timestamp=args.no_timestamp,
+        numeric_mode=args.numeric_mode,
+        feat_bits=resolved_feat_bits
     )
     os.makedirs(out_dir, exist_ok=True)
 
@@ -458,50 +479,89 @@ def main():
                 else:
                     fpn_model = compute_temporal_median_fpn(raw_path, header)
     elif fpn_mode == 'csbc':
-        print("[1/3] 執行 CSBC 跨幀線上自校準 (不儲存任何 FPN 影像，僅提取 41 個對稱相關純量 = 82 Bytes)...")
-        proto = NormalModeTracker(
-            search_radius=search_radius,
-            fpn_model=None,
-            use_corner_filter=use_corner_filter,
-            use_bandpass_filter=use_bandpass,
-            bandpass_type=filter_type,
-            gain_norm_mode=gain_norm_mode
-        )
-        max_lag_csbc = max(4, search_radius + 3)
-        with open(raw_path, 'rb') as f_cal:
-            static_bias_table = NormalModeTracker.calibrate_csbc_table(
-                raw_loader_fn=lambda idx: OpniRawIO.load_frame(f_cal, header, idx),
-                total_frames=total_frames,
-                preprocess_fn=proto.preprocess_frame,
-                max_lag=max_lag_csbc
+        if args.numeric_mode == 'fixed':
+            print(f"[1/3] 執行純整數 CSBC 跨幀線上自校準 (Q.8 查表={resolved_feat_bits}b>>{resolved_feat_shift}, 僅 41 個對稱純量)...")
+            proto_fp = FixedPointTracker(
+                search_radius=search_radius,
+                use_corner_filter=use_corner_filter,
+                use_bandpass_filter=use_bandpass,
+                bandpass_type=filter_type,
+                feature_bits=resolved_feat_bits,
+                feature_shift=resolved_feat_shift,
+                subpixel_mode=args.fixed_subpixel,
             )
-        ref_bg_level = proto.ref_bg_level
+            max_lag_csbc = max(4, search_radius + 3)
+            with open(raw_path, 'rb') as f_cal:
+                static_bias_table = FixedPointTracker.calibrate_csbc_table_fixed(
+                    raw_loader_fn=lambda idx: OpniRawIO.load_frame(f_cal, header, idx),
+                    total_frames=total_frames,
+                    preprocess_int_fn=proto_fp.preprocess_frame_int,
+                    max_lag=max_lag_csbc
+                )
+        else:
+            print("[1/3] 執行 CSBC 跨幀線上自校準 (不儲存任何 FPN 影像，僅提取 41 個對稱相關純量 = 82 Bytes)...")
+            proto = NormalModeTracker(
+                search_radius=search_radius,
+                fpn_model=None,
+                use_corner_filter=use_corner_filter,
+                use_bandpass_filter=use_bandpass,
+                bandpass_type=filter_type,
+                gain_norm_mode=gain_norm_mode
+            )
+            max_lag_csbc = max(4, search_radius + 3)
+            with open(raw_path, 'rb') as f_cal:
+                static_bias_table = NormalModeTracker.calibrate_csbc_table(
+                    raw_loader_fn=lambda idx: OpniRawIO.load_frame(f_cal, header, idx),
+                    total_frames=total_frames,
+                    preprocess_fn=proto.preprocess_frame,
+                    max_lag=max_lag_csbc
+                )
+            ref_bg_level = proto.ref_bg_level
     else:
         print("[1/3] 極致 0-Byte 無 FPN 模式：完全不載入任何背景模型，純靠單級零均值濾波器抑制光暈！")
 
     if use_corner_filter:
         print("  [提示] 偵測到滑鼠墊紋理，啟用單級 3x3 4-Corner 抗鋸齒濾波器 (僅用 2 條 Line Buffer，免串聯)")
 
-    print(f"[2/3] 初始化 NormalModeTracker (搜尋半徑: {search_radius} [{search_candidates}點], predictor={args.predictor}, max_phys_v={max_phys_v}, 次像素: 解析解 2D 橢圓拋物面)...")
-    tracker = NormalModeTracker(
-        search_radius=search_radius,
-        subpixel_scale=32,
-        keyframe_dist=2.5,
-        squal_th=5.0,
-        v_alpha=0.25,
-        fpn_model=fpn_model,
-        use_corner_filter=use_corner_filter,
-        use_bandpass_filter=use_bandpass,
-        bandpass_type=filter_type,
-        max_phys_v=max_phys_v,
-        static_bias_table=static_bias_table,
-        gain_norm_mode=gain_norm_mode,
-        ref_bg_level=ref_bg_level,
-        zncc_coast_th=args.zncc_coast_th,
-        predictor_mode=args.predictor,
-        max_accel=args.max_accel,
-        coast_decay_interval=args.coast_decay
-    )
+    if args.numeric_mode == 'fixed':
+        print(f"[2/3] 初始化 FixedPointTracker (Bit-True 純整數: {resolved_feat_bits}b>>{resolved_feat_shift}, r={search_radius} [{search_candidates}點], subpel={args.fixed_subpixel}, 0乘法/0除法器)...")
+        tracker = FixedPointTracker(
+            search_radius=search_radius,
+            subpixel_scale=32,
+            keyframe_dist=2.5,
+            squal_th=5.0,
+            use_corner_filter=use_corner_filter,
+            use_bandpass_filter=use_bandpass,
+            bandpass_type=filter_type,
+            feature_bits=resolved_feat_bits,
+            feature_shift=resolved_feat_shift,
+            subpixel_mode=args.fixed_subpixel,
+            max_phys_v=max_phys_v,
+            max_accel=args.max_accel,
+            coast_decay_interval=args.coast_decay,
+            static_bias_table_q8=static_bias_table
+        )
+    else:
+        print(f"[2/3] 初始化 NormalModeTracker (搜尋半徑: {search_radius} [{search_candidates}點], predictor={args.predictor}, max_phys_v={max_phys_v}, 次像素: 解析解 2D 橢圓拋物面)...")
+        tracker = NormalModeTracker(
+            search_radius=search_radius,
+            subpixel_scale=32,
+            keyframe_dist=2.5,
+            squal_th=5.0,
+            v_alpha=0.25,
+            fpn_model=fpn_model,
+            use_corner_filter=use_corner_filter,
+            use_bandpass_filter=use_bandpass,
+            bandpass_type=filter_type,
+            max_phys_v=max_phys_v,
+            static_bias_table=static_bias_table,
+            gain_norm_mode=gain_norm_mode,
+            ref_bg_level=ref_bg_level,
+            zncc_coast_th=args.zncc_coast_th,
+            predictor_mode=args.predictor,
+            max_accel=args.max_accel,
+            coast_decay_interval=args.coast_decay
+        )
 
     # 3. 逐幀執行追蹤
     print(f"[3/3] 開始自主追蹤 (共 {total_frames} 幀)...")
@@ -544,6 +604,8 @@ def main():
     xc, yc, r_est, radial_rmse_px, aspect_ratio_xy, global_traj_rmse_px, rmse_ref_type = compute_circle_and_global_rmse(xs, ys, raw_path)
     matched_gth = find_matched_gth_xy(raw_path, len(xs))
     diag = tracker.get_diagnostics()
+    fp_stats = tracker.get_fixed_point_stats() if args.numeric_mode == 'fixed' else None
+    squal_th_val = getattr(tracker, 'squal_th', getattr(tracker, 'squal_th_int', 5.0))
 
     # 4. 儲存標準 CSV 輸出 (含 Metadata Header 與 Feature Generation 完整配置，使用 utf-8-sig 防止 Excel 亂碼)
     csv_path = os.path.join(out_dir, "Track_B_NormalMode.csv")
@@ -565,13 +627,15 @@ def main():
         f.write(f"#   1. FPN_Suppression_Mode: {fpn_mode.upper()} ({fpn_desc_map[fpn_mode]})\n")
         f.write(f"#   2. Single_Stage_Filter: {filter_type.upper()} ({hw_specs['desc']})\n")
         f.write(f"#   3. Corner_Filter: {'Enabled (OptNavi 4-Corner 0/45/90/135 deg)' if (use_corner_filter or filter_type == 'optnavi_ctrl') else 'Disabled (單級直出無串聯)'}\n")
-        f.write(f"#   4. SQUAL_&_Textureless_Gate: {'CSBC 純淨微塵能量檢測 + 無紋理慣性滑行 (Coasting)' if fpn_mode == 'csbc' else f'3x3 Laplacian Variance (閾值={tracker.squal_th}, ZNCC_Coast={args.zncc_coast_th})'}\n")
+        f.write(f"#   4. SQUAL_&_Textureless_Gate: {'CSBC 純淨微塵能量檢測 + 無紋理慣性滑行 (Coasting)' if fpn_mode == 'csbc' else f'3x3 Laplacian Variance (閾值={squal_th_val}, ZNCC_Coast={args.zncc_coast_th})'}\n")
         f.write(f"#   5. Correlation_Surface: {'CSBC 去靜態偏置協方差曲面' if fpn_mode == 'csbc' else 'ZNCC 面積補償相關曲面'} (搜尋半徑={search_radius}, {search_candidates} 點, CorrMAC~={corr_macs_per_frame}/frame)\n")
         f.write(f"#   6. Trajectory_Predictor: {args.predictor.upper()} (max_phys_v={max_phys_v}, max_accel={args.max_accel}, coast_decay={args.coast_decay}, numeric={args.numeric_mode})\n")
-        f.write(f"#   7. Subpixel_Interpolation: 解析解 2D 橢圓拋物面峰值擬合 (+ 安全1D退避, 1/32 px)\n")
+        f.write(f"#   7. Subpixel_Interpolation: {'定點數無除法 xDivision2 (' + args.fixed_subpixel + ', 1/32 px)' if args.numeric_mode == 'fixed' else '解析解 2D 橢圓拋物面峰值擬合 (+ 安全1D退避, 1/32 px)'}\n")
         f.write(f"# HARDWARE_RESOURCE: Line_Buffer={hw_specs['line_buffers']} 條 (視窗高={hw_specs['win_rows']}列, 節省 {hw_specs['sram_savings_pct']:.1f}%), FPN_Memory={fpn_mem_bytes} Bytes (節省 {fpn_mem_saving_pct:.1f}%), Filter={hw_specs['macs_per_pix']} MAC/pix, Corr={corr_macs_per_frame} MAC/frame\n")
         f.write(f"# TRACKING_METRICS: closure_error={closure_error_px:.2f}px, radius={r_est:.2f}px, radial_rmse={radial_rmse_px:.2f}px, global_traj_rmse={global_traj_rmse_px:.2f}px ({rmse_ref_type}), aspect_xy={aspect_ratio_xy:.3f}, mean_squal={np.mean(squals):.1f}\n")
         f.write(f"# STAGE_A_DIAGNOSTICS: pp_center_hit={diag['pp_center_hit_pct']:.1f}%, border_hit={diag['border_hit_pct']:.1f}%, coast_ratio={diag['coast_ratio_pct']:.1f}%, recenter={diag['recenter_frames']}, kf_updates={diag['keyframe_updates']}, spike_clamped={diag['spike_clamped_frames']}\n")
+        if fp_stats is not None:
+            f.write(f"# FIXED_POINT_STATS: bits={fp_stats['feature_bits']}b>>{fp_stats['feature_shift']}, subpixel={fp_stats['subpixel_mode']}, overflow={fp_stats['overflow_count']}, sat_rate={fp_stats['feature_sat_rate_pct']:.4f}%, max_filt_acc={fp_stats['max_filter_acc']}, max_corr_acc={fp_stats['max_corr_acc']}, fb1d={fp_stats['subpel_fallback_1d_count']}\n")
         f.write("frame,dx,dy,x,y,squal\n")
         for i in range(len(records)):
             f.write(f"{int(frames_idx[i])},{dxs[i]:.4f},{dys[i]:.4f},{xs[i]:.4f},{ys[i]:.4f},{squals[i]:.2f}\n")
@@ -616,14 +680,14 @@ def main():
             "corr_macs_per_frame": corr_macs_per_frame,
             "numeric_mode": args.numeric_mode,
             "predictor_mode": args.predictor,
-            "max_phys_v": float(tracker.max_phys_v),
+            "max_phys_v": float(max_phys_v),
             "max_accel": float(args.max_accel),
             "coast_decay_interval": int(args.coast_decay),
             "zncc_coast_th": args.zncc_coast_th,
-            "subpixel_method": "analytical_2d_paraboloid",
+            "subpixel_method": args.fixed_subpixel if args.numeric_mode == 'fixed' else "analytical_2d_paraboloid",
             "subpixel_scale": 32,
             "keyframe_dist": 2.5,
-            "squal_threshold": 5.0,
+            "squal_threshold": float(squal_th_val),
             "v_alpha": 0.25
         },
         "tracking_metrics": {
@@ -642,7 +706,8 @@ def main():
             "max_speed_px_per_frame": round(float(np.max(speeds)), 3),
             "mean_squal": round(float(np.mean(squals)), 1)
         },
-        "stage_a_diagnostics": diag
+        "stage_a_diagnostics": diag,
+        "fixed_point_stats": fp_stats
     }
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta_data, f, indent=2, ensure_ascii=False)
@@ -660,10 +725,11 @@ def main():
             th = np.linspace(0, 2 * np.pi, 360)
             plt.plot(xc + r_est * np.cos(th), yc + r_est * np.sin(th), color='#94a3b8', linestyle='--', linewidth=1.2, label=f'Fitted Circle (R={r_est:.1f}px)')
         gn_tag = f", gn={gain_norm_mode}" if gain_norm_mode != 'none' else ""
-        plt.plot(xs, ys, color='#2563eb', linewidth=1.6, label=f'Normal Mode ({filter_type}, fpn={fpn_mode}, r={search_radius}, {args.predictor}{gn_tag})')
+        num_tag = f", FIXED {resolved_feat_bits}b>>{resolved_feat_shift}" if args.numeric_mode == 'fixed' else ""
+        plt.plot(xs, ys, color='#2563eb', linewidth=1.6, label=f'Normal Mode ({filter_type}, fpn={fpn_mode}, r={search_radius}, {args.predictor}{num_tag}{gn_tag})')
         plt.scatter(xs[0], ys[0], color='#10b981', s=80, marker='o', edgecolors='black', label='Start (0, 0)', zorder=5)
         plt.scatter(xs[-1], ys[-1], color='#ef4444', s=80, marker='s', edgecolors='black', label=f'End ({xs[-1]:.1f}, {ys[-1]:.1f})', zorder=5)
-        plt.title(f"ToG Normal Mode: {os.path.basename(raw_path)}\nFilter: {filter_type.upper()} (LineBuf={hw_specs['line_buffers']}, FPN={fpn_mode.upper()}:{fpn_mem_bytes}B, r={search_radius} [{search_candidates}pt], {args.predictor}{gn_tag})\nE_close={closure_error_px:.2f}px | Global_RMSE={global_traj_rmse_px:.2f}px | RadRMSE={radial_rmse_px:.2f}px | X/Y={aspect_ratio_xy:.3f}", fontsize=10, fontweight='bold')
+        plt.title(f"ToG Normal Mode ({args.numeric_mode.upper()}): {os.path.basename(raw_path)}\nFilter: {filter_type.upper()} (LineBuf={hw_specs['line_buffers']}, FPN={fpn_mode.upper()}:{fpn_mem_bytes}B, r={search_radius} [{search_candidates}pt]{num_tag}{gn_tag})\nE_close={closure_error_px:.2f}px | Global_RMSE={global_traj_rmse_px:.2f}px | RadRMSE={radial_rmse_px:.2f}px | X/Y={aspect_ratio_xy:.3f}", fontsize=10, fontweight='bold')
         plt.xlabel("Accumulated X (pixels)", fontsize=11)
         plt.ylabel("Accumulated Y (pixels)", fontsize=11)
         plt.grid(True, linestyle='--', alpha=0.5)
@@ -722,6 +788,8 @@ def main():
     print(f"  平均特徵品質 SQUAL: {np.mean(squals):.1f}")
     print(f"  Stage A 預測統計  : PP中心命中={diag['pp_center_hit_pct']:.1f}%, 觸邊={diag['border_hit_pct']:.1f}% (重取樣={diag['recenter_frames']}), TL滑行={diag['coast_ratio_pct']:.1f}%, Ref換幀={diag['keyframe_updates']}, 突波鉗位={diag['spike_clamped_frames']}")
     print(f"  相關搜尋估算算力  : r={search_radius} ({search_candidates} 點), CorrMAC ~ {corr_macs_per_frame}/frame")
+    if fp_stats is not None:
+        print(f"  Stage B 定點統計  : {fp_stats['feature_bits']}b>>{fp_stats['feature_shift']} | Overflow={fp_stats['overflow_count']} | Sat={fp_stats['feature_sat_rate_pct']:.4f}% | MaxFiltAcc={fp_stats['max_filter_acc']} | MaxCorrAcc={fp_stats['max_corr_acc']} | FB1D={fp_stats['subpel_fallback_1d_count']}")
     print("=" * 75 + "\n")
 
 if __name__ == '__main__':

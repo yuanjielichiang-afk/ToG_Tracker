@@ -593,7 +593,9 @@ class NormalModeTracker:
                 'pred_y': self.global_y,
                 'score': 1.0,
                 'squal': squal,
-                'ref_idx': self.ref_idx
+                'ref_idx': self.ref_idx,
+                'int_peak': None,
+                'kf_updated': False
             }
 
         # 預測搜尋中心
@@ -607,6 +609,8 @@ class NormalModeTracker:
         r = self.r
         v_idx, u_idx = np.unravel_index(np.argmax(surface), surface.shape)
         best_score = float(surface[v_idx, u_idx])
+        int_peak = None
+        kf_updated = False
 
         if self.static_bias_table is not None:
             # CSBC 無影像 FPN 模式：純淨微塵能量檢測與無紋理玻璃慣性滑行 (Coasting)
@@ -628,6 +632,7 @@ class NormalModeTracker:
 
                 dx_int = px + (u_idx - r)
                 dy_int = py + (v_idx - r)
+                int_peak = (int(dx_int), int(dy_int))
                 if 0 < u_idx < 2*r and 0 < v_idx < 2*r:
                     dx_sub, dy_sub = self.compute_subpixel_offset(surface, v_idx, u_idx)
                 else:
@@ -663,6 +668,7 @@ class NormalModeTracker:
                 self.last_dx_rel = 0.0
                 self.last_dy_rel = 0.0
                 self.stats['keyframe_updates'] += 1
+                kf_updated = True
         else:
             if self.zncc_coast_th is not None and best_score < self.zncc_coast_th:
                 frame_dx = self.v_x
@@ -680,6 +686,7 @@ class NormalModeTracker:
                     self.last_dx_rel = 0.0
                     self.last_dy_rel = 0.0
                     self.stats['keyframe_updates'] += 1
+                    kf_updated = True
             else:
                 if u_idx == r and v_idx == r:
                     self.stats['center_hit_frames'] += 1
@@ -688,6 +695,7 @@ class NormalModeTracker:
 
                 dx_int = px + (u_idx - r)
                 dy_int = py + (v_idx - r)
+                int_peak = (int(dx_int), int(dy_int))
 
                 dx_sub, dy_sub = self.compute_subpixel_offset(surface, v_idx, u_idx)
 
@@ -710,7 +718,7 @@ class NormalModeTracker:
                 self.last_dy_rel = dy_q
 
                 # 更新 Keyframe
-                self.update_keyframe_if_needed(cur_frame, frame_idx, squal)
+                kf_updated = self.update_keyframe_if_needed(cur_frame, frame_idx, squal)
 
         return {
             'frame': frame_idx,
@@ -724,7 +732,9 @@ class NormalModeTracker:
             'pred_rel_y': pred_dy_rel,
             'score': best_score,
             'squal': squal,
-            'ref_idx': self.ref_idx
+            'ref_idx': self.ref_idx,
+            'int_peak': int_peak,
+            'kf_updated': kf_updated
         }
 
 
