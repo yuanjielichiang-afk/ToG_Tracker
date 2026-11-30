@@ -126,7 +126,8 @@ def _extract_subpath_and_seq(raw_path):
 
 def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpass3x7',
                          fpn_mode='csbc', gain_norm='none', no_timestamp=False,
-                         numeric_mode='float', feat_bits=8):
+                         numeric_mode='float', feat_bits=8,
+                         ae_scalar='none', csbc_online='off'):
     """
     版本化輸出路徑解析器：
       - 若指定 --out，直接寫入該指定路徑 (latest_dir / index_csv 為 None)。
@@ -156,6 +157,10 @@ def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpas
     parts = [prefix, flt_short, fpn_mode.lower()]
     if numeric_mode == 'fixed':
         parts.append(f"fix{int(feat_bits)}b")
+        if ae_scalar and ae_scalar != 'none':
+            parts.append("ae")
+        if csbc_online and csbc_online != 'off':
+            parts.append(f"on{csbc_online.lower()}")
     if gain_norm and gain_norm.lower() != 'none':
         parts.append(f"gn{gain_norm.lower()}")
     if tag:
@@ -344,6 +349,12 @@ def main():
                         help="定點數前處理對稱右移位元數 (預設: bandpass3x7 為 >>5, corner3x3 為 >>2)")
     parser.add_argument("--fixed-subpixel", default="parabolic_2d", choices=["parabolic_2d", "optnavi_3x3"],
                         help="定點數無除法次像素演算法 (xDivision2 2D橢圓拋物面 或 OptNavi 3x3)")
+    parser.add_argument("--ae-scalar", default="none", choices=["none", "raw_sum"],
+                        help="Stage C 零像素增益 AE 純量 B_S 連動模式 (none=關閉, raw_sum=複用AE總和純量縮放B_S與門檻)")
+    parser.add_argument("--csbc-online", default="off", choices=["off", "adapt", "cold"],
+                        help="Stage C 線上因果 CSBC 自校準狀態機 (off=離線靜態表, adapt=種子+移動自適應微調, cold=零種子冷開機)")
+    parser.add_argument("--csbc-seed", default=None,
+                        help="Stage C 外部跨表面出廠種子 .raw 路徑 (僅 --numeric-mode fixed 時使用)")
     parser.add_argument("--no-timestamp", action="store_true", default=False,
                         help="停用時間戳記子目錄，固定覆寫寫入 runs/latest_<config>/")
     args = parser.parse_args()
@@ -390,7 +401,9 @@ def main():
         gain_norm=gain_norm_mode,
         no_timestamp=args.no_timestamp,
         numeric_mode=args.numeric_mode,
-        feat_bits=resolved_feat_bits
+        feat_bits=resolved_feat_bits,
+        ae_scalar=args.ae_scalar,
+        csbc_online=args.csbc_online
     )
     os.makedirs(out_dir, exist_ok=True)
 
@@ -450,6 +463,8 @@ def main():
     static_bias_table = None
     ref_bg_level = None
 
+    bg_cal_level = None
+
     if fpn_mode == 'full':
         if args.fpn and os.path.exists(args.fpn):
             print(f"[1/3] 載入自訂整張 FPN 模型: {args.fpn}")
@@ -480,7 +495,6 @@ def main():
                     fpn_model = compute_temporal_median_fpn(raw_path, header)
     elif fpn_mode == 'csbc':
         if args.numeric_mode == 'fixed':
-            print(f"[1/3] 執行純整數 CSBC 跨幀線上自校準 (Q.8 查表={resolved_feat_bits}b>>{resolved_feat_shift}, 僅 41 個對稱純量)...")
             proto_fp = FixedPointTracker(
                 search_radius=search_radius,
                 use_corner_filter=use_corner_filter,
@@ -491,13 +505,35 @@ def main():
                 subpixel_mode=args.fixed_subpixel,
             )
             max_lag_csbc = max(4, search_radius + 3)
-            with open(raw_path, 'rb') as f_cal:
-                static_bias_table = FixedPointTracker.calibrate_csbc_table_fixed(
-                    raw_loader_fn=lambda idx: OpniRawIO.load_frame(f_cal, header, idx),
-                    total_frames=total_frames,
-                    preprocess_int_fn=proto_fp.preprocess_frame_int,
-                    max_lag=max_lag_csbc
-                )
+            if args.csbc_online == 'cold':
+                print("[1/3] 啟動 Stage C 零種子線上盲冷啟動 CSBC 狀態機 (初始 B_S=0, AE 純量連動=" + args.ae_scalar.upper() + ")...")
+                static_bias_table = None
+                bg_cal_level = None
+            elif args.csbc_seed:
+                seed_path = find_raw_file(args.csbc_seed)
+                if not seed_path or not os.path.exists(seed_path):
+                    print(f"[錯誤] 找不到 --csbc-seed 種子 RAW 檔案: {args.csbc_seed}")
+                    sys.exit(1)
+                print(f"[1/3] 載入跨表面出廠種子校正 B_S (Seed={os.path.basename(seed_path)}, online={args.csbc_online})...")
+                seed_hdr = OpniRawIO.read_header(seed_path)
+                with open(seed_path, 'rb') as f_seed:
+                    static_bias_table, bg_cal_level = FixedPointTracker.calibrate_csbc_table_fixed(
+                        raw_loader_fn=lambda idx: OpniRawIO.load_frame(f_seed, seed_hdr, idx),
+                        total_frames=seed_hdr['num_frames'],
+                        preprocess_int_fn=proto_fp.preprocess_frame_int,
+                        max_lag=max_lag_csbc,
+                        return_bg_cal=True
+                    )
+            else:
+                print(f"[1/3] 執行純整數 CSBC 跨幀線上自校準 (Q.8 查表={resolved_feat_bits}b>>{resolved_feat_shift}, online={args.csbc_online}, AE={args.ae_scalar})...")
+                with open(raw_path, 'rb') as f_cal:
+                    static_bias_table, bg_cal_level = FixedPointTracker.calibrate_csbc_table_fixed(
+                        raw_loader_fn=lambda idx: OpniRawIO.load_frame(f_cal, header, idx),
+                        total_frames=total_frames,
+                        preprocess_int_fn=proto_fp.preprocess_frame_int,
+                        max_lag=max_lag_csbc,
+                        return_bg_cal=True
+                    )
         else:
             print("[1/3] 執行 CSBC 跨幀線上自校準 (不儲存任何 FPN 影像，僅提取 41 個對稱相關純量 = 82 Bytes)...")
             proto = NormalModeTracker(
@@ -524,7 +560,7 @@ def main():
         print("  [提示] 偵測到滑鼠墊紋理，啟用單級 3x3 4-Corner 抗鋸齒濾波器 (僅用 2 條 Line Buffer，免串聯)")
 
     if args.numeric_mode == 'fixed':
-        print(f"[2/3] 初始化 FixedPointTracker (Bit-True 純整數: {resolved_feat_bits}b>>{resolved_feat_shift}, r={search_radius} [{search_candidates}點], subpel={args.fixed_subpixel}, 0乘法/0除法器)...")
+        print(f"[2/3] 初始化 FixedPointTracker (Bit-True 純整數: {resolved_feat_bits}b>>{resolved_feat_shift}, r={search_radius} [{search_candidates}點], subpel={args.fixed_subpixel}, ae_scalar={args.ae_scalar}, csbc_online={args.csbc_online})...")
         tracker = FixedPointTracker(
             search_radius=search_radius,
             subpixel_scale=32,
@@ -539,7 +575,10 @@ def main():
             max_phys_v=max_phys_v,
             max_accel=args.max_accel,
             coast_decay_interval=args.coast_decay,
-            static_bias_table_q8=static_bias_table
+            static_bias_table_q8=static_bias_table,
+            ae_scalar_mode=args.ae_scalar,
+            bg_cal_level=bg_cal_level,
+            online_csbc_mode=args.csbc_online
         )
     else:
         print(f"[2/3] 初始化 NormalModeTracker (搜尋半徑: {search_radius} [{search_candidates}點], predictor={args.predictor}, max_phys_v={max_phys_v}, 次像素: 解析解 2D 橢圓拋物面)...")
@@ -635,7 +674,14 @@ def main():
         f.write(f"# TRACKING_METRICS: closure_error={closure_error_px:.2f}px, radius={r_est:.2f}px, radial_rmse={radial_rmse_px:.2f}px, global_traj_rmse={global_traj_rmse_px:.2f}px ({rmse_ref_type}), aspect_xy={aspect_ratio_xy:.3f}, mean_squal={np.mean(squals):.1f}\n")
         f.write(f"# STAGE_A_DIAGNOSTICS: pp_center_hit={diag['pp_center_hit_pct']:.1f}%, border_hit={diag['border_hit_pct']:.1f}%, coast_ratio={diag['coast_ratio_pct']:.1f}%, recenter={diag['recenter_frames']}, kf_updates={diag['keyframe_updates']}, spike_clamped={diag['spike_clamped_frames']}\n")
         if fp_stats is not None:
-            f.write(f"# FIXED_POINT_STATS: bits={fp_stats['feature_bits']}b>>{fp_stats['feature_shift']}, subpixel={fp_stats['subpixel_mode']}, overflow={fp_stats['overflow_count']}, sat_rate={fp_stats['feature_sat_rate_pct']:.4f}%, max_filt_acc={fp_stats['max_filter_acc']}, max_corr_acc={fp_stats['max_corr_acc']}, fb1d={fp_stats['subpel_fallback_1d_count']}\n")
+            f.write(
+                f"# FIXED_POINT_STATS: bits={fp_stats['feature_bits']}b>>{fp_stats['feature_shift']}, subpixel={fp_stats['subpixel_mode']}, "
+                f"overflow={fp_stats['overflow_count']}, sat_rate={fp_stats['feature_sat_rate_pct']:.4f}%, "
+                f"max_filt_acc={fp_stats['max_filter_acc']}, max_corr_acc={fp_stats['max_corr_acc']}, fb1d={fp_stats['subpel_fallback_1d_count']}, "
+                f"ae_scalar={fp_stats['ae_scalar_mode']}, csbc_online={fp_stats['online_csbc_mode']}, state={fp_stats['csbc_state']}, "
+                f"csbc_upd={fp_stats['csbc_updates']}, csbc_rej={fp_stats['csbc_rejected']}, warm_frame={fp_stats['csbc_warmup_done_frame']}, "
+                f"ae_scale_q8=[{fp_stats['ae_scale_min_q8']},{fp_stats['ae_scale_max_q8']}]\n"
+            )
         f.write("frame,dx,dy,x,y,squal\n")
         for i in range(len(records)):
             f.write(f"{int(frames_idx[i])},{dxs[i]:.4f},{dys[i]:.4f},{xs[i]:.4f},{ys[i]:.4f},{squals[i]:.2f}\n")
@@ -679,6 +725,9 @@ def main():
             "search_candidates": search_candidates,
             "corr_macs_per_frame": corr_macs_per_frame,
             "numeric_mode": args.numeric_mode,
+            "ae_scalar_mode": args.ae_scalar if args.numeric_mode == 'fixed' else "none",
+            "online_csbc_mode": args.csbc_online if args.numeric_mode == 'fixed' else "off",
+            "csbc_seed": args.csbc_seed,
             "predictor_mode": args.predictor,
             "max_phys_v": float(max_phys_v),
             "max_accel": float(args.max_accel),
@@ -790,6 +839,7 @@ def main():
     print(f"  相關搜尋估算算力  : r={search_radius} ({search_candidates} 點), CorrMAC ~ {corr_macs_per_frame}/frame")
     if fp_stats is not None:
         print(f"  Stage B 定點統計  : {fp_stats['feature_bits']}b>>{fp_stats['feature_shift']} | Overflow={fp_stats['overflow_count']} | Sat={fp_stats['feature_sat_rate_pct']:.4f}% | MaxFiltAcc={fp_stats['max_filter_acc']} | MaxCorrAcc={fp_stats['max_corr_acc']} | FB1D={fp_stats['subpel_fallback_1d_count']}")
+        print(f"  Stage C 自適應統計: AE={fp_stats['ae_scalar_mode']} scale=[{fp_stats['ae_scale_min_q8']}..{fp_stats['ae_scale_max_q8']}]/256 | CSBC={fp_stats['online_csbc_mode']} ({fp_stats['csbc_state']}) upd={fp_stats['csbc_updates']} rej={fp_stats['csbc_rejected']} warm={fp_stats['csbc_warmup_done_frame']} B00={fp_stats['final_bs00_q8']}")
     print("=" * 75 + "\n")
 
 if __name__ == '__main__':
