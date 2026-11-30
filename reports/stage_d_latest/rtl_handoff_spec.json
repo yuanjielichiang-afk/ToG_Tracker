@@ -1,0 +1,52 @@
+{
+  "spec_version": "ToG_Tracker_StageD_RTL_Handoff_v1.0",
+  "generated_at": "20261130_170258",
+  "sensor_interface": {
+    "raw_width": 36,
+    "raw_height": 36,
+    "pixel_format": "U8 (0..255)",
+    "streaming_line_buffers": 2,
+    "line_buffer_bytes": 72
+  },
+  "shared_datapath_specs": {
+    "glass_filter": "CSD bandpass3x7 (0 hardware multipliers, 4-quadrant symmetric shift-add, >>5 sym round -> S8)",
+    "desk_filter": "OptNavi 4-Corner 3x3 (0 hardware multipliers, 0/45/90/135 deg 2nd-diff + abs comparators, >>2 sym round -> S4)",
+    "shared_feature_sram_bytes": 1020,
+    "correlation_engine": "Area-compensated covariance via 1D INV_Q16 LUT (36x16b = 72B ROM, 0 dividers), output Q.8",
+    "subpixel_engine": "2D elliptical paraboloid + OptNavi xDivision2 bit-serial divider (3 cycles -> Q.5 = 1/32 px, 0 dividers)",
+    "predictor_and_keyframe": "shift_iir (>>2 normal, >>4 clamped spike), Q.8 state, max_phys_v=4.0, max_accel=4.0, squared-distance KF (0 sqrt)"
+  },
+  "stage_c_adaptive_modules": {
+    "ae_scalar_modulation": "Reuse AE_SUM >> 4, single scalar inv_bg_cal_q24 (24b), rr*rc >> 8 modulation, 0 pixel multipliers",
+    "online_csbc_fsm": {
+      "csbc_reg_bytes": 123,
+      "anchor_sram_bytes": 1020,
+      "adapt_decorr_px": 24.0,
+      "adapt_iir_shift": 6,
+      "cold_start_min_ips": 0.02
+    }
+  },
+  "stage_d_auto_surface_fsm": {
+    "glass_to_desk_rule": "cur_raw_var_q8 > 350000 AND min_quad_act(|feat|>=16) >= 140 for 24 consecutive frames",
+    "desk_to_glass_rule": "corner_energy < 6000 for 24 consecutive frames",
+    "extra_hardware_cost": "4x 8-bit quadrant activity counters + Schmitt trigger comparators + 5-bit debounce counter (< 150 logic gates, 0B SRAM)"
+  },
+  "verified_worst_case_peaks": {
+    "total_overflows_across_all_runs": 0,
+    "max_filter_accumulator": 19142,
+    "filter_acc_rtl_width": "S20 ([-524288, +524287])",
+    "max_corr_accumulator": 16451580,
+    "corr_acc_rtl_width": "S26 ([-33554432, +33554431])",
+    "max_inv_mul_product": 35946702300,
+    "mul_product_rtl_width": "S40"
+  },
+  "recommended_sram_summary_bytes": {
+    "line_buffers_2rows": 72,
+    "ref_feature_sram_34x30": 1020,
+    "anchor_feature_sram_optional_online": 1020,
+    "csbc_41xS24_table": 123,
+    "inv_q16_rom_36x16b": 72,
+    "total_without_online_adapt": 1287,
+    "total_with_online_adapt": 2307
+  }
+}

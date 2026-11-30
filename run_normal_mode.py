@@ -127,7 +127,7 @@ def _extract_subpath_and_seq(raw_path):
 def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpass3x7',
                          fpn_mode='csbc', gain_norm='none', no_timestamp=False,
                          numeric_mode='float', feat_bits=8,
-                         ae_scalar='none', csbc_online='off'):
+                         ae_scalar='none', csbc_online='off', surface_mode='manual'):
     """
     版本化輸出路徑解析器：
       - 若指定 --out，直接寫入該指定路徑 (latest_dir / index_csv 為 None)。
@@ -161,6 +161,8 @@ def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpas
             parts.append("ae")
         if csbc_online and csbc_online != 'off':
             parts.append(f"on{csbc_online.lower()}")
+        if surface_mode and surface_mode != 'manual':
+            parts.append(f"surf{surface_mode.lower()}")
     if gain_norm and gain_norm.lower() != 'none':
         parts.append(f"gn{gain_norm.lower()}")
     if tag:
@@ -355,6 +357,8 @@ def main():
                         help="Stage C 線上因果 CSBC 自校準狀態機 (off=離線靜態表, adapt=種子+移動自適應微調, cold=零種子冷開機)")
     parser.add_argument("--csbc-seed", default=None,
                         help="Stage C 外部跨表面出廠種子 .raw 路徑 (僅 --numeric-mode fixed 時使用)")
+    parser.add_argument("--surface-mode", default="manual", choices=["manual", "auto"],
+                        help="Stage D 雙路徑多材質切換模式 (manual=手動, auto=純影像四象限密度與能量自動切換)")
     parser.add_argument("--no-timestamp", action="store_true", default=False,
                         help="停用時間戳記子目錄，固定覆寫寫入 runs/latest_<config>/")
     args = parser.parse_args()
@@ -364,8 +368,9 @@ def main():
         print(f"[錯誤] 找不到 RAW 檔案: {args.raw}")
         sys.exit(1)
 
-    # 決定濾波器與單級多工模式
-    is_mousepad = ('mousepad' in raw_path.lower()) and (not args.no_auto_surface)
+    # 決定濾波器與單級多工模式 (--surface-mode auto 時禁止依檔名猜測滑鼠墊，完全靠純影像切換)
+    auto_surface_fixed = (args.numeric_mode == 'fixed' and args.surface_mode == 'auto')
+    is_mousepad = ('mousepad' in raw_path.lower()) and (not args.no_auto_surface) and (not auto_surface_fixed)
     filter_type = args.filter.lower()
     if not args.bandpass:
         filter_type = 'none'
@@ -403,7 +408,8 @@ def main():
         numeric_mode=args.numeric_mode,
         feat_bits=resolved_feat_bits,
         ae_scalar=args.ae_scalar,
-        csbc_online=args.csbc_online
+        csbc_online=args.csbc_online,
+        surface_mode=args.surface_mode
     )
     os.makedirs(out_dir, exist_ok=True)
 
@@ -578,7 +584,8 @@ def main():
             static_bias_table_q8=static_bias_table,
             ae_scalar_mode=args.ae_scalar,
             bg_cal_level=bg_cal_level,
-            online_csbc_mode=args.csbc_online
+            online_csbc_mode=args.csbc_online,
+            surface_mode=args.surface_mode
         )
     else:
         print(f"[2/3] 初始化 NormalModeTracker (搜尋半徑: {search_radius} [{search_candidates}點], predictor={args.predictor}, max_phys_v={max_phys_v}, 次像素: 解析解 2D 橢圓拋物面)...")
@@ -680,7 +687,9 @@ def main():
                 f"max_filt_acc={fp_stats['max_filter_acc']}, max_corr_acc={fp_stats['max_corr_acc']}, fb1d={fp_stats['subpel_fallback_1d_count']}, "
                 f"ae_scalar={fp_stats['ae_scalar_mode']}, csbc_online={fp_stats['online_csbc_mode']}, state={fp_stats['csbc_state']}, "
                 f"csbc_upd={fp_stats['csbc_updates']}, csbc_rej={fp_stats['csbc_rejected']}, warm_frame={fp_stats['csbc_warmup_done_frame']}, "
-                f"ae_scale_q8=[{fp_stats['ae_scale_min_q8']},{fp_stats['ae_scale_max_q8']}]\n"
+                f"ae_scale_q8=[{fp_stats['ae_scale_min_q8']},{fp_stats['ae_scale_max_q8']}], "
+                f"surface_mode={fp_stats['surface_mode']}, active_surface={fp_stats['active_surface']}, switches={fp_stats['surface_switches']}, "
+                f"glass_frames={fp_stats['glass_frames']}, desk_frames={fp_stats['desk_frames']}\n"
             )
         f.write("frame,dx,dy,x,y,squal\n")
         for i in range(len(records)):
@@ -728,6 +737,7 @@ def main():
             "ae_scalar_mode": args.ae_scalar if args.numeric_mode == 'fixed' else "none",
             "online_csbc_mode": args.csbc_online if args.numeric_mode == 'fixed' else "off",
             "csbc_seed": args.csbc_seed,
+            "surface_mode": args.surface_mode if args.numeric_mode == 'fixed' else "manual",
             "predictor_mode": args.predictor,
             "max_phys_v": float(max_phys_v),
             "max_accel": float(args.max_accel),
@@ -840,6 +850,7 @@ def main():
     if fp_stats is not None:
         print(f"  Stage B 定點統計  : {fp_stats['feature_bits']}b>>{fp_stats['feature_shift']} | Overflow={fp_stats['overflow_count']} | Sat={fp_stats['feature_sat_rate_pct']:.4f}% | MaxFiltAcc={fp_stats['max_filter_acc']} | MaxCorrAcc={fp_stats['max_corr_acc']} | FB1D={fp_stats['subpel_fallback_1d_count']}")
         print(f"  Stage C 自適應統計: AE={fp_stats['ae_scalar_mode']} scale=[{fp_stats['ae_scale_min_q8']}..{fp_stats['ae_scale_max_q8']}]/256 | CSBC={fp_stats['online_csbc_mode']} ({fp_stats['csbc_state']}) upd={fp_stats['csbc_updates']} rej={fp_stats['csbc_rejected']} warm={fp_stats['csbc_warmup_done_frame']} B00={fp_stats['final_bs00_q8']}")
+        print(f"  Stage D 雙路徑統計: mode={fp_stats['surface_mode']}, active={fp_stats['active_surface']}, switches={fp_stats['surface_switches']}, glass_frames={fp_stats['glass_frames']}, desk_frames={fp_stats['desk_frames']}")
     print("=" * 75 + "\n")
 
 if __name__ == '__main__':

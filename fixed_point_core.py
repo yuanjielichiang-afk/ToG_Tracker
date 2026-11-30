@@ -300,7 +300,11 @@ class FixedPointTracker:
                  static_bias_table_q8=None,
                  ae_scalar_mode='none', bg_cal_level=None,
                  online_csbc_mode='off', csbc_decorr_px=24.0,
-                 csbc_adapt_shift=6, csbc_warmup_min=6, csbc_max_lag=4):
+                 csbc_adapt_shift=6, csbc_warmup_min=6, csbc_max_lag=4,
+                 surface_mode='manual', initial_surface='glass',
+                 desk_enter_var_q8=350000, desk_enter_min_quad_act=140,
+                 desk_enter_sat_pix=12,
+                 glass_enter_core_e=6000, surface_debounce=24):
         self.r = int(search_radius)
         # subpixel_scale=32 -> subpel_bit=5
         self.subpixel_scale = int(subpixel_scale)
@@ -388,6 +392,27 @@ class FixedPointTracker:
         self._update_csbc_thresholds(self.csbc_bs00_q8)
         self.squal_th_int = int(round(float(squal_th)))
 
+        self.keyframe_dist_cfg = float(keyframe_dist)
+        self.surface_mode = (surface_mode or 'manual').lower()
+        self.desk_enter_var_q8 = int(desk_enter_var_q8)
+        self.desk_enter_min_quad_act = int(desk_enter_min_quad_act)
+        self.desk_enter_sat_pix = int(desk_enter_sat_pix)
+        self.glass_enter_core_e = int(glass_enter_core_e)
+        self.surface_debounce = int(surface_debounce)
+        self.surface_debounce_cnt = 0
+        self.surface_switches = 0
+        self.glass_frames = 0
+        self.desk_frames = 0
+        self._glass_bias_table_q8 = self.static_bias_table_q8
+
+        if self.surface_mode == 'auto':
+            init_surf = (initial_surface or 'glass').lower()
+            if init_surf not in ('glass', 'desk'):
+                init_surf = 'glass'
+            self._apply_surface_profile(init_surf)
+        else:
+            self.active_surface = 'desk' if (self.use_corner_filter and not self.use_bandpass_filter) else 'glass'
+
         self.ref_frame = None
         self.ref_idx = -1
         self.last_dx_q8 = 0
@@ -420,6 +445,47 @@ class FixedPointTracker:
             'max_mul_acc': 0,
             'subpel_fallback_1d_count': 0,
         }
+
+    def _apply_surface_profile(self, surf):
+        """Stage D 共用硬體路徑切換: 切換 8b CSD 3x7+CSBC (玻璃) 或 4b Corner3x3+0B FPN (高紋理/重複條紋)"""
+        if surf == 'desk':
+            self.active_surface = 'desk'
+            self.use_corner_filter = True
+            self.use_bandpass_filter = False
+            self.bandpass_type = 'none'
+            self.feat_bits = 4
+            self.feat_shift = 2
+            self.static_bias_table_q8 = None
+            kf_px = self.keyframe_dist_cfg
+            max_px = 6.0
+            self.kf_d2_q16 = int(round((kf_px * 256.0) ** 2))
+            self.max_d2_q16 = int(round((max_px * 256.0) ** 2))
+        else:
+            self.active_surface = 'glass'
+            self.use_corner_filter = False
+            self.use_bandpass_filter = True
+            self.bandpass_type = 'bandpass3x7'
+            self.feat_bits = 8
+            self.feat_shift = 5
+            self.static_bias_table_q8 = self._glass_bias_table_q8
+            if self.static_bias_table_q8 is not None:
+                self.csbc_max_lag = (self.static_bias_table_q8.shape[0] - 1) // 2
+                if self.online_csbc_mode == 'cold' and self.csbc_warmup_done_frame < 0:
+                    self.base_bs00_q8 = 0
+                    self._update_csbc_thresholds(1)
+                else:
+                    self.base_bs00_q8 = max(1, int(self.static_bias_table_q8[self.csbc_max_lag, self.csbc_max_lag]))
+                    self._update_csbc_thresholds(self.base_bs00_q8)
+                kf_px = min(self.keyframe_dist_cfg, 2.0)
+                max_px = min(6.0, max(2.5, float(self.csbc_max_lag) - 0.5))
+            else:
+                kf_px = self.keyframe_dist_cfg
+                max_px = 6.0
+            self.kf_d2_q16 = int(round((kf_px * 256.0) ** 2))
+            self.max_d2_q16 = int(round((max_px * 256.0) ** 2))
+        if hasattr(self, 'fp_stats'):
+            self.fp_stats['feature_bits'] = self.feat_bits
+            self.fp_stats['feature_shift'] = self.feat_shift
 
     def _update_csbc_thresholds(self, bs00_q8):
         """以純整數依當前有效 B_S(0,0) 更新 CSBC 滑行與 Keyframe 門檻"""
@@ -777,12 +843,77 @@ class FixedPointTracker:
         self._refresh_csbc_anchor(cur_frame, frame_idx)
         return False
 
+    def _check_auto_surface_switch(self, raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
+        """
+        Stage D 多材質共存自動切換 FSM (Schmitt Trigger 遲滯雙門檻 + surface_debounce 幀防抖)
+        回傳 True 表示本幀觸發材質切換並重建參考幀 (保持 global_x_q8/global_y_q8 連續)。
+        """
+        if self.surface_mode != 'auto':
+            return False
+
+        if self.active_surface == 'glass':
+            ab = (np.abs(cur_frame) >= 16)
+            fh, fw = ab.shape
+            min_q = min(
+                int(np.sum(ab[:fh // 2, :fw // 2])),
+                int(np.sum(ab[:fh // 2, fw // 2:])),
+                int(np.sum(ab[fh // 2:, :fw // 2])),
+                int(np.sum(ab[fh // 2:, fw // 2:])),
+            )
+            want_desk = (cur_raw_var_q8 > self.desk_enter_var_q8) and (min_q >= self.desk_enter_min_quad_act)
+            if want_desk:
+                self.surface_debounce_cnt += 1
+            else:
+                self.surface_debounce_cnt = 0
+            if self.surface_debounce_cnt >= self.surface_debounce:
+                self._apply_surface_profile('desk')
+                self.ref_frame = self.preprocess_frame_int(raw_frame)
+                self.ref_idx = frame_idx
+                self.ref_bg_level = self.cur_bg_level
+                self.last_dx_q8 = 0
+                self.last_dy_q8 = 0
+                self.consec_coast = 0
+                self.surface_debounce_cnt = 0
+                self.surface_switches += 1
+                self.stats['keyframe_updates'] += 1
+                return True
+        else:
+            cor_e = int(np.sum(cur_frame * cur_frame))
+            want_glass = (cor_e < self.glass_enter_core_e)
+            if want_glass:
+                self.surface_debounce_cnt += 1
+            else:
+                self.surface_debounce_cnt = 0
+            if self.surface_debounce_cnt >= self.surface_debounce:
+                self._apply_surface_profile('glass')
+                new_ref = self.preprocess_frame_int(raw_frame)
+                self.ref_frame = new_ref
+                self.ref_idx = frame_idx
+                self.ref_bg_level = self.cur_bg_level
+                self.last_dx_q8 = 0
+                self.last_dy_q8 = 0
+                self.consec_coast = 0
+                self.surface_debounce_cnt = 0
+                self.surface_switches += 1
+                self.stats['keyframe_updates'] += 1
+                if self.online_csbc_mode != 'off':
+                    self._refresh_csbc_anchor(new_ref, frame_idx)
+                return True
+        return False
+
     def step(self, raw_frame, frame_idx):
         """單幀 Bit-True 純定點數追蹤主迴圈 (內部無任何浮點運算)"""
         self.stats['frames'] += 1
+        if self.surface_mode == 'auto':
+            if self.active_surface == 'glass':
+                self.glass_frames += 1
+            else:
+                self.desk_frames += 1
         if self.ae_scalar_mode == 'raw_sum' or self.online_csbc_mode != 'off':
             self.cur_bg_level = compute_bg_level_int(raw_frame)
+        sat_before = self.fp_stats['sat_pixels']
         cur_frame = self.preprocess_frame_int(raw_frame)
+        frame_sat_cnt = self.fp_stats['sat_pixels'] - sat_before
 
         if self.ref_frame is None:
             self.ref_frame = cur_frame
@@ -844,8 +975,9 @@ class FixedPointTracker:
         kf_updated = False
         is_coasting = False
 
+        cur_raw_var_q8 = self.eval_cov_fixed_q8(cur_frame, cur_frame, 0, 0, apply_csbc=False)
         if self.static_bias_table_q8 is not None:
-            cur_var_q8 = self.eval_cov_fixed_q8(cur_frame, cur_frame, 0, 0, apply_csbc=False) - self.csbc_bs00_q8
+            cur_var_q8 = cur_raw_var_q8 - self.csbc_bs00_q8
             squal_int = max(0, (cur_var_q8 * 25) >> 8)
 
             if best_score < self.th_coast_sc_q8 or cur_var_q8 < self.th_coast_var_q8:
@@ -898,8 +1030,10 @@ class FixedPointTracker:
                 self.stats['keyframe_updates'] += 1
                 kf_updated = True
 
-            # Stage C 線上因果 CSBC 自校準狀態機
-            if self._update_online_csbc_fsm(cur_frame, frame_idx, fdx_q8, fdy_q8, is_coasting):
+            # Stage D 多材質切換檢核; 若未切換再執行 Stage C 線上 CSBC 更新
+            if self._check_auto_surface_switch(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
+                kf_updated = True
+            elif self._update_online_csbc_fsm(cur_frame, frame_idx, fdx_q8, fdy_q8, is_coasting):
                 kf_updated = True
         else:
             # 非 CSBC 路徑 (如 4-bit Corner3x3 滑鼠墊): 0 乘法/0 除法協方差匹配
@@ -940,6 +1074,9 @@ class FixedPointTracker:
                 self.last_dx_q8 = 0
                 self.last_dy_q8 = 0
                 self.stats['keyframe_updates'] += 1
+                kf_updated = True
+
+            if self._check_auto_surface_switch(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
                 kf_updated = True
 
         # 僅於輸出界面轉回浮點 (Q.8 / 256.0)，內部狀態與次一步計算完全不受浮點數影響
@@ -1003,4 +1140,9 @@ class FixedPointTracker:
             'ae_scale_min_q8': self.ae_scale_min_q8,
             'ae_scale_max_q8': self.ae_scale_max_q8,
             'final_bs00_q8': final_bs00,
+            'surface_mode': self.surface_mode,
+            'active_surface': self.active_surface,
+            'surface_switches': self.surface_switches,
+            'glass_frames': self.glass_frames,
+            'desk_frames': self.desk_frames,
         }
