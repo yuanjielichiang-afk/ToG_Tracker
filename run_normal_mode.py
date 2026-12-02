@@ -33,7 +33,32 @@ if SCRIPT_DIR not in sys.path:
 
 from step1_anchor_and_textureless_analyzer import OpniRawIO
 from tracker_core import NormalModeTracker
-from fixed_point_core import FixedPointTracker
+from fixed_point_core import FixedPointTracker, load_tracker_cfg
+
+
+def crop_roi(frame, roi):
+    """對輸入感測器影像裁切 ValidRegion ROI (x0, y0, w, h)；若未啟用則原樣回傳"""
+    if frame is None or roi is None:
+        return frame
+    x0, y0, rw, rh = roi
+    if rw <= 0 or rh <= 0:
+        return frame
+    return frame[y0:y0 + rh, x0:x0 + rw]
+
+
+def parse_roi_arg(roi_val):
+    if roi_val is None:
+        return None
+    if isinstance(roi_val, (tuple, list)) and len(roi_val) == 4:
+        t = tuple(int(v) for v in roi_val)
+        return t if (t[2] > 0 and t[3] > 0) else None
+    s = str(roi_val).strip()
+    if not s:
+        return None
+    parts = [int(p) for p in s.replace(",", " ").split()]
+    if len(parts) != 4:
+        raise ValueError(f"ROI 格式錯誤 (需為 x0,y0,w,h): {roi_val}")
+    return tuple(parts) if (parts[2] > 0 and parts[3] > 0) else None
 
 def find_raw_file(raw_input):
     """智能搜尋 RAW 檔案"""
@@ -315,14 +340,20 @@ def compute_circle_and_global_rmse(xs, ys, raw_path):
     return xc, yc, r_fit, radial_rmse, aspect, radial_rmse, "Ideal_Circle_Fit"
 
 def main():
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--cfg", default=None, help="集中參數設定檔路徑 (如 cfg/tog_tracker.cfg)")
+    pre_args, _ = pre_parser.parse_known_args()
+
     parser = argparse.ArgumentParser(description="ToG Tracker 純 Normal Mode 自主追蹤工具 (支援第三階段 IC 極致輕量化無影像 FPN 架構)")
     parser.add_argument("raw", help="RAW 檔案名稱或完整路徑 (例如: POS1-1.raw)")
+    parser.add_argument("--cfg", default=pre_args.cfg, help="集中參數設定檔路徑 (例如: cfg/tog_tracker.cfg)，顯式 CLI 參數會覆蓋檔案設定")
+    parser.add_argument("--roi", default=None, help="ValidRegion ROI 裁切 x0,y0,w,h (如 12,12,40,40；FAMS 64x64 預設自動套用 12,12,40,40)")
     parser.add_argument("--out", "-o", default=None, help="輸出目錄 (預設為智能階層目錄)")
     parser.add_argument("--tag", default=None, help="輸出目錄自訂標籤後綴 (例如: csbc, nofpn, bp3x7)")
     parser.add_argument("--fpn", default=None, help="指定 FPN 模型路徑 (.raw 檔；若指定則自動切換為 full 模式)")
     parser.add_argument("--fpn-mode", default="csbc", choices=["csbc", "none", "full"],
                         help="背景雜訊抑制模式: csbc=無影像FPN互相關純量扣除(預設,僅82B省93.7%%面積), none=極致0-Byte純濾波, full=傳統整張FPN影像(1296B)")
-    parser.add_argument("--radius", "-r", type=int, default=None, help="搜尋半徑 (預設: 36x36 為 1, >=64x64 為 2)")
+    parser.add_argument("--radius", "-r", type=int, default=None, help="搜尋半徑 (預設: 36x36/40x40 ROI 為 1)")
     parser.add_argument("--plot", action="store_true", default=True, help="是否生成 2D 軌跡折線圖 (預設開啟)")
     parser.add_argument("--filter", default="bandpass3x7", 
                         choices=["bandpass3x7", "bandpass3x7_r0", "bandpass5x7", "bandpass7", "bandpass5", "bandpass5_sep", "optnavi_ctrl", "none"],
@@ -359,8 +390,45 @@ def main():
                         help="Stage C 外部跨表面出廠種子 .raw 路徑 (僅 --numeric-mode fixed 時使用)")
     parser.add_argument("--surface-mode", default="manual", choices=["manual", "auto"],
                         help="Stage D 雙路徑多材質切換模式 (manual=手動, auto=純影像四象限密度與能量自動切換)")
+    parser.add_argument("--sup-jtr", type=int, default=0, choices=[0, 1],
+                        help="OptNavi 靜止防抖鎖定 (0=off 預設, 1=on)")
+    parser.add_argument("--hyster-mode", type=int, default=0, choices=[0, 1, 2],
+                        help="OptNavi 輸出換向遲滯模式 (0=off 預設, 1=indep, 2=dep_diag)")
+    parser.add_argument("--hyster-thd", type=int, default=32,
+                        help="輸出換向遲滯門檻 (Q.8 格式, 預設 32 = 2/16 px)")
     parser.add_argument("--no-timestamp", action="store_true", default=False,
                         help="停用時間戳記子目錄，固定覆寫寫入 runs/latest_<config>/")
+
+    cfg_dict = {}
+    if pre_args.cfg:
+        if not os.path.exists(pre_args.cfg):
+            print(f"[錯誤] 找不到設定檔: {pre_args.cfg}")
+            sys.exit(1)
+        cfg_dict = load_tracker_cfg(pre_args.cfg)
+        cfg_defaults = {}
+        if "ValidRegion" in cfg_dict and cfg_dict["ValidRegion"][2] > 0:
+            cfg_defaults["roi"] = ",".join(str(v) for v in cfg_dict["ValidRegion"])
+        cfg_map = {
+            "FilterType": "filter",
+            "FeatureBits": "feature_bits",
+            "FeatureShift": "feature_shift",
+            "SearchRadius": "radius",
+            "SubpixelMode": "fixed_subpixel",
+            "MaxPhysV": "max_phys_v",
+            "MaxAccel": "max_accel",
+            "CoastDecayInterval": "coast_decay",
+            "AeScalarMode": "ae_scalar",
+            "OnlineCsbcMode": "csbc_online",
+            "SurfaceMode": "surface_mode",
+            "SupJtrMode": "sup_jtr",
+            "HysterMode": "hyster_mode",
+            "HysterStepThdQ8": "hyster_thd",
+        }
+        for ck, ak in cfg_map.items():
+            if ck in cfg_dict:
+                cfg_defaults[ak] = cfg_dict[ck]
+        parser.set_defaults(**cfg_defaults)
+
     args = parser.parse_args()
 
     raw_path = find_raw_file(args.raw)
@@ -418,6 +486,12 @@ def main():
     total_frames = header['num_frames']
     fps = header['fps']
     bit_depth = header.get('bit_depth', 8)
+    roi = parse_roi_arg(args.roi)
+    if roi is None and w == 64 and h == 64 and ('fams' in raw_path.lower() or 'leo' in raw_path.lower()):
+        roi = (12, 12, 40, 40)
+    roi_w = roi[2] if roi is not None else w
+    roi_h = roi[3] if roi is not None else h
+    roi_str = f"{roi[0]},{roi[1]},{roi[2]},{roi[3]}" if roi is not None else f"0,0,{w},{h} (full)"
     file_size_bytes = os.path.getsize(raw_path)
     file_mtime = datetime.fromtimestamp(os.path.getmtime(raw_path)).isoformat()
     now_iso = datetime.now().isoformat()
@@ -434,35 +508,35 @@ def main():
         'none':           {'win_rows': (3 if use_corner_filter else 1), 'line_buffers': (2 if use_corner_filter else 0), 'macs_per_pix': (12 if use_corner_filter else 0), 'sram_savings_pct': (66.7 if use_corner_filter else 100.0), 'mac_savings_pct': (75.5 if use_corner_filter else 100.0), 'desc': ('單級 3x3 4-Corner 抗鋸齒核 (共用2條LineBuf, 免串聯)' if use_corner_filter else '無濾波器')}
     }[filter_type]
 
-    full_fpn_bytes = w * h
+    full_fpn_bytes = roi_w * roi_h
     fpn_mem_bytes = {'csbc': 82, 'none': 0, 'full': full_fpn_bytes}[fpn_mode]
     fpn_mem_saving_pct = (1.0 - fpn_mem_bytes / max(1, full_fpn_bytes)) * 100.0
     fpn_desc_map = {
         'csbc': f"CSBC 互相關域靜態純量扣除 (0 Bytes 影像FPN! 僅 41 個對稱純量={fpn_mem_bytes}B, 省 {fpn_mem_saving_pct:.1f}% 面積)",
         'none': "NONE 純濾波無背景儲存 (0 Bytes FPN SRAM, 省 100.0% 面積!)",
-        'full': f"FULL 傳統整張時間中位數 FPN 影像 ({w}x{h}={full_fpn_bytes} Bytes SRAM)"
+        'full': f"FULL 傳統整張時間中位數 FPN 影像 ({roi_w}x{roi_h}={full_fpn_bytes} Bytes SRAM)"
     }
 
     print("\n" + "=" * 78)
     print("  ToG Tracker: Normal Mode 獨立追蹤器 (Stage-A IC r=1 解耦架構)")
     print(f"  原始 RAW 檔案: {raw_path}")
-    print(f"  影像規格      : {w}x{h}, {bit_depth}-bit, {total_frames} 幀, {fps} FPS | 數值={args.numeric_mode.upper()}")
+    print(f"  影像規格      : {w}x{h} (ValidRegion={roi_str}), {bit_depth}-bit, {total_frames} 幀, {fps} FPS | 數值={args.numeric_mode.upper()}")
     print(f"  單級特徵濾波  : {filter_type.upper()} ({hw_specs['desc']})")
     print(f"  FPN 抑制架構  : {fpn_desc_map[fpn_mode]} | 增益正規化={gain_norm_mode.upper()}")
     print(f"  IC 硬體資源   : Line Buffer={hw_specs['line_buffers']} 條 (減省 {hw_specs['sram_savings_pct']:.1f}%), FPN記憶體={fpn_mem_bytes}B (減省 {fpn_mem_saving_pct:.1f}%), MAC/Pix={hw_specs['macs_per_pix']}")
     print(f"  版本化輸出目錄: {out_dir}")
     print("=" * 78)
 
-    # 1. 確定追蹤參數與準備 FPN / CSBC 模型 (Stage A: 36x36 全速域統一使用 r=1 3x3 搜尋，靠準確 PP 覆蓋 1+ ips！)
+    # 1. 確定追蹤參數與準備 FPN / CSBC 模型 (36x36 / 40x40 ROI 全速域統一使用 r=1 3x3 搜尋，靠準確 PP 覆蓋 1+ ips！)
     if args.radius is not None:
         search_radius = args.radius
     else:
-        search_radius = 2 if (w >= 64) else 1
+        search_radius = 2 if (roi_w >= 64) else 1
 
     max_phys_v = float(args.max_phys_v)
     search_candidates = (2 * search_radius + 1) ** 2
-    eff_w = (w - 6) if '3x7' in filter_type else (w - 2 * (search_radius + 2))
-    eff_h = (h - 2) if '3x7' in filter_type else (h - 2 * (search_radius + 2))
+    eff_w = (roi_w - 6) if '3x7' in filter_type else (roi_w - 2 * (search_radius + 2))
+    eff_h = (roi_h - 2) if '3x7' in filter_type else (roi_h - 2 * (search_radius + 2))
     corr_macs_per_frame = search_candidates * max(64, eff_w * eff_h)
     use_bandpass = (filter_type != 'none')
     fpn_model = None
@@ -534,7 +608,7 @@ def main():
                 print(f"[1/3] 執行純整數 CSBC 跨幀線上自校準 (Q.8 查表={resolved_feat_bits}b>>{resolved_feat_shift}, online={args.csbc_online}, AE={args.ae_scalar})...")
                 with open(raw_path, 'rb') as f_cal:
                     static_bias_table, bg_cal_level = FixedPointTracker.calibrate_csbc_table_fixed(
-                        raw_loader_fn=lambda idx: OpniRawIO.load_frame(f_cal, header, idx),
+                        raw_loader_fn=lambda idx: crop_roi(OpniRawIO.load_frame(f_cal, header, idx), roi),
                         total_frames=total_frames,
                         preprocess_int_fn=proto_fp.preprocess_frame_int,
                         max_lag=max_lag_csbc,
@@ -553,7 +627,7 @@ def main():
             max_lag_csbc = max(4, search_radius + 3)
             with open(raw_path, 'rb') as f_cal:
                 static_bias_table = NormalModeTracker.calibrate_csbc_table(
-                    raw_loader_fn=lambda idx: OpniRawIO.load_frame(f_cal, header, idx),
+                    raw_loader_fn=lambda idx: crop_roi(OpniRawIO.load_frame(f_cal, header, idx), roi),
                     total_frames=total_frames,
                     preprocess_fn=proto.preprocess_frame,
                     max_lag=max_lag_csbc
@@ -570,9 +644,10 @@ def main():
         tracker = FixedPointTracker(
             search_radius=search_radius,
             subpixel_scale=32,
-            keyframe_dist=2.5,
+            keyframe_dist=cfg_dict.get("KeyframeDist", 2.5),
             squal_th=5.0,
             use_corner_filter=use_corner_filter,
+            corner_flat_bias=cfg_dict.get("CornerFlatBias", 2),
             use_bandpass_filter=use_bandpass,
             bandpass_type=filter_type,
             feature_bits=resolved_feat_bits,
@@ -585,7 +660,22 @@ def main():
             ae_scalar_mode=args.ae_scalar,
             bg_cal_level=bg_cal_level,
             online_csbc_mode=args.csbc_online,
-            surface_mode=args.surface_mode
+            csbc_decorr_px=cfg_dict.get("CsbcDecorrPx", 24.0),
+            csbc_adapt_shift=cfg_dict.get("CsbcAdaptShift", 6),
+            csbc_warmup_min=cfg_dict.get("CsbcWarmupMin", 6),
+            surface_mode=args.surface_mode,
+            initial_surface=cfg_dict.get("InitialSurface", "glass"),
+            desk_enter_var_q8=cfg_dict.get("DeskEnterVarQ8", 350000),
+            desk_enter_min_quad_act=cfg_dict.get("DeskEnterMinQuadAct", 140),
+            glass_enter_core_e=cfg_dict.get("GlassEnterCoreE", 6000),
+            surface_debounce=cfg_dict.get("SurfaceDebounce", 24),
+            sup_jtr_mode=args.sup_jtr,
+            sup_jtr_in_thd_q8=cfg_dict.get("SupJtrInThdQ8", 48),
+            sup_jtr_out_thd_q8=cfg_dict.get("SupJtrOutThdQ8", 48),
+            sup_jtr_in_cnt=cfg_dict.get("SupJtrInCount", 10),
+            hyster_mode=args.hyster_mode,
+            hyster_step_thd_q8=args.hyster_thd,
+            hyster_diag_min_len_q8=cfg_dict.get("HysterDiagMinLenQ8", 64),
         )
     else:
         print(f"[2/3] 初始化 NormalModeTracker (搜尋半徑: {search_radius} [{search_candidates}點], predictor={args.predictor}, max_phys_v={max_phys_v}, 次像素: 解析解 2D 橢圓拋物面)...")
@@ -616,7 +706,7 @@ def main():
 
     with open(raw_path, 'rb') as f:
         for fi in range(total_frames):
-            frame = OpniRawIO.load_frame(f, header, fi)
+            frame = crop_roi(OpniRawIO.load_frame(f, header, fi), roi)
             if frame is None:
                 break
             res = tracker.step(frame, fi)
@@ -667,7 +757,7 @@ def main():
         f.write(f"# RAW_SOURCE: {raw_path}\n")
         f.write(f"# OUTPUT_RUN_ID: {run_id}\n")
         f.write(f"# PROCESSED_AT: {now_iso}\n")
-        f.write(f"# SPECS: {w}x{h}, {total_frames} frames, {fps} fps, {bit_depth}-bit\n")
+        f.write(f"# SPECS: {w}x{h} (ValidRegion={roi_str}), {total_frames} frames, {fps} fps, {bit_depth}-bit\n")
         f.write(f"# FEATURE_GENERATION_PIPELINE:\n")
         f.write(f"#   0. Gain_Normalization: {gain_norm_mode.upper()}\n")
         f.write(f"#   1. FPN_Suppression_Mode: {fpn_mode.upper()} ({fpn_desc_map[fpn_mode]})\n")
@@ -689,7 +779,10 @@ def main():
                 f"csbc_upd={fp_stats['csbc_updates']}, csbc_rej={fp_stats['csbc_rejected']}, warm_frame={fp_stats['csbc_warmup_done_frame']}, "
                 f"ae_scale_q8=[{fp_stats['ae_scale_min_q8']},{fp_stats['ae_scale_max_q8']}], "
                 f"surface_mode={fp_stats['surface_mode']}, active_surface={fp_stats['active_surface']}, switches={fp_stats['surface_switches']}, "
-                f"glass_frames={fp_stats['glass_frames']}, desk_frames={fp_stats['desk_frames']}\n"
+                f"glass_frames={fp_stats['glass_frames']}, desk_frames={fp_stats['desk_frames']}, "
+                f"sup_jtr={fp_stats['sup_jtr_mode']}, hyster={fp_stats['hyster_mode']}, "
+                f"jtr_supp={fp_stats['jtr_suppressed_frames']}, hyster_held={fp_stats['hyster_held_frames']}, "
+                f"rev_glitch={fp_stats['reversal_glitches_before']}->{fp_stats['reversal_glitches_after']}\n"
             )
         f.write("frame,dx,dy,x,y,squal\n")
         for i in range(len(records)):
@@ -714,6 +807,9 @@ def main():
         "image_specifications": {
             "width": w,
             "height": h,
+            "valid_region": roi_str,
+            "roi_width": roi_w,
+            "roi_height": roi_h,
             "bit_depth": bit_depth,
             "fps": fps,
             "total_frames": total_frames
@@ -851,6 +947,7 @@ def main():
         print(f"  Stage B 定點統計  : {fp_stats['feature_bits']}b>>{fp_stats['feature_shift']} | Overflow={fp_stats['overflow_count']} | Sat={fp_stats['feature_sat_rate_pct']:.4f}% | MaxFiltAcc={fp_stats['max_filter_acc']} | MaxCorrAcc={fp_stats['max_corr_acc']} | FB1D={fp_stats['subpel_fallback_1d_count']}")
         print(f"  Stage C 自適應統計: AE={fp_stats['ae_scalar_mode']} scale=[{fp_stats['ae_scale_min_q8']}..{fp_stats['ae_scale_max_q8']}]/256 | CSBC={fp_stats['online_csbc_mode']} ({fp_stats['csbc_state']}) upd={fp_stats['csbc_updates']} rej={fp_stats['csbc_rejected']} warm={fp_stats['csbc_warmup_done_frame']} B00={fp_stats['final_bs00_q8']}")
         print(f"  Stage D 雙路徑統計: mode={fp_stats['surface_mode']}, active={fp_stats['active_surface']}, switches={fp_stats['surface_switches']}, glass_frames={fp_stats['glass_frames']}, desk_frames={fp_stats['desk_frames']}")
+        print(f"  Output 後處理統計 : sup_jtr={fp_stats['sup_jtr_mode']} (supp={fp_stats['jtr_suppressed_frames']}), hyster={fp_stats['hyster_mode']} (held={fp_stats['hyster_held_frames']}), rev_glitch={fp_stats['reversal_glitches_before']}->{fp_stats['reversal_glitches_after']}")
     print("=" * 75 + "\n")
 
 if __name__ == '__main__':

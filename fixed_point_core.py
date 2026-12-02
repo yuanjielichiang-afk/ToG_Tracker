@@ -28,7 +28,169 @@ Hardware Q-Format Summary (36x36 default, bandpass3x7 + CSBC, r=1):
 ========================================================================================
 """
 
+import os
 import numpy as np
+
+
+def load_tracker_cfg(cfg_path):
+    """
+    解析類似 OptNavi optmouse.cfg 的 Key : Value # Comment 設定檔，回傳參數字典。
+    """
+    cfg = {}
+    if not cfg_path or not os.path.exists(cfg_path):
+        return cfg
+    with open(cfg_path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.split("#", 1)[0].strip()
+            if not line or ":" not in line:
+                continue
+            k, v = [p.strip() for p in line.split(":", 1)]
+            if not v:
+                continue
+            if k == "ValidRegion":
+                parts = [int(p) for p in v.replace(",", " ").split()]
+                if len(parts) == 4:
+                    cfg[k] = tuple(parts)
+            elif k in (
+                "RawShrinkBit", "FeatureBits", "FeatureShift", "CornerFlatBias",
+                "SearchRadius", "CoastDecayInterval", "CsbcAdaptShift", "CsbcWarmupMin",
+                "DeskEnterVarQ8", "DeskEnterMinQuadAct", "GlassEnterCoreE", "SurfaceDebounce",
+                "SupJtrMode", "SupJtrInThdQ8", "SupJtrOutThdQ8", "SupJtrInCount",
+                "HysterMode", "HysterStepThdQ8", "HysterDiagMinLenQ8",
+            ):
+                cfg[k] = int(v.split()[0])
+            elif k in ("MaxPhysV", "MaxAccel", "KeyframeDist", "CsbcDecorrPx"):
+                cfg[k] = float(v.split()[0])
+            else:
+                cfg[k] = v.split()[0]
+    return cfg
+
+
+class OutputPostProcessor:
+    """
+    OptNavi.cpp 風格純整數輸出後處理器 (Stationary Jitter Suppression + Output Hysteresis):
+      - 全程 Q.8 定點整數 + 餘數保留 (零累積漂移、零乘法器)
+      - 預設關閉 (sup_jtr_mode=0, hyster_mode=0)，可隨時獨立開關
+    """
+
+    def __init__(self, sup_jtr_mode=0, sup_jtr_in_thd_q8=48, sup_jtr_out_thd_q8=48,
+                 sup_jtr_in_cnt=10, hyster_mode=0, hyster_step_thd_q8=32,
+                 hyster_diag_min_len_q8=64):
+        self.sup_jtr_mode = int(sup_jtr_mode)
+        self.sup_jtr_in_thd_q8 = int(sup_jtr_in_thd_q8)
+        self.sup_jtr_out_thd_q8 = int(sup_jtr_out_thd_q8)
+        self.sup_jtr_in_cnt = int(sup_jtr_in_cnt)
+        self.hyster_mode = int(hyster_mode)
+        self.hyster_step_thd_q8 = int(hyster_step_thd_q8)
+        self.hyster_diag_min_len_q8 = int(hyster_diag_min_len_q8)
+
+        self.rem_x_q8 = 0
+        self.rem_y_q8 = 0
+        self.sup_jtr_state = 'OUT'
+        self.sup_jtr_cnt = 0
+        self.prev_sign_x = 0
+        self.prev_sign_y = 0
+        self.prev_raw_dx_q8 = 0
+        self.prev_raw_dy_q8 = 0
+        self.prev_out_dx_q8 = 0
+        self.prev_out_dy_q8 = 0
+
+        self.jtr_suppressed_frames = 0
+        self.hyster_held_frames = 0
+        self.reversal_glitches_before = 0
+        self.reversal_glitches_after = 0
+
+    def process(self, fdx_q8, fdy_q8, vx_q8=0, vy_q8=0):
+        rx = int(fdx_q8)
+        ry = int(fdy_q8)
+        glitch_lim = max(64, self.hyster_step_thd_q8 * 2)
+        if (self.prev_raw_dx_q8 * rx < 0 and abs(rx) <= glitch_lim) or (
+            self.prev_raw_dy_q8 * ry < 0 and abs(ry) <= glitch_lim
+        ):
+            self.reversal_glitches_before += 1
+        if rx != 0:
+            self.prev_raw_dx_q8 = rx
+        if ry != 0:
+            self.prev_raw_dy_q8 = ry
+
+        if self.sup_jtr_mode == 0 and self.hyster_mode == 0:
+            if (self.prev_out_dx_q8 * rx < 0 and abs(rx) <= glitch_lim) or (
+                self.prev_out_dy_q8 * ry < 0 and abs(ry) <= glitch_lim
+            ):
+                self.reversal_glitches_after += 1
+            if rx != 0:
+                self.prev_out_dx_q8 = rx
+            if ry != 0:
+                self.prev_out_dy_q8 = ry
+            return rx, ry
+
+        acc_x = self.rem_x_q8 + rx
+        acc_y = self.rem_y_q8 + ry
+        out_x, out_y = acc_x, acc_y
+        suppressed = False
+
+        # 1. Stationary Jitter Suppression (OptNavi.cpp L1184-1209)
+        if self.sup_jtr_mode == 1:
+            dist = abs(acc_x) + abs(acc_y)
+            if self.sup_jtr_state == 'IN':
+                if dist > self.sup_jtr_out_thd_q8:
+                    self.sup_jtr_state = 'OUT'
+                    self.sup_jtr_cnt = 0
+            else:
+                if dist < self.sup_jtr_in_thd_q8:
+                    self.sup_jtr_cnt += 1
+                    if self.sup_jtr_cnt > self.sup_jtr_in_cnt:
+                        self.sup_jtr_state = 'IN'
+                        self.sup_jtr_cnt = 0
+                else:
+                    self.sup_jtr_cnt = 0
+            if self.sup_jtr_state == 'IN':
+                out_x, out_y = 0, 0
+                self.jtr_suppressed_frames += 1
+                suppressed = True
+
+        # 2. Output Hysteresis (OptNavi.cpp L2167-2211)
+        if (not suppressed) and self.hyster_mode in (1, 2):
+            csx = -1 if acc_x < 0 else (1 if acc_x > 0 else 0)
+            csy = -1 if acc_y < 0 else (1 if acc_y > 0 else 0)
+            thd = self.hyster_step_thd_q8
+            if self.hyster_mode == 2:
+                lx = abs(int(vx_q8))
+                ly = abs(int(vy_q8))
+                ml = self.hyster_diag_min_len_q8
+                is_diag = (lx <= ml and ly <= ml) or ((lx <= (ly << 1)) if lx > ly else (ly <= (lx << 1)))
+                thd2 = (thd >> 1) if is_diag else thd
+                sync_out = (abs(acc_x) >= thd and abs(acc_y) >= thd2) or (
+                    abs(acc_y) >= thd and abs(acc_x) >= thd2
+                )
+            else:
+                sync_out = False
+
+            if sync_out:
+                out_x, out_y = acc_x, acc_y
+            else:
+                out_x = acc_x if (self.prev_sign_x * csx > 0 or abs(acc_x) >= thd) else 0
+                out_y = acc_y if (self.prev_sign_y * csy > 0 or abs(acc_y) >= thd) else 0
+
+            if (out_x == 0 and acc_x != 0) or (out_y == 0 and acc_y != 0):
+                self.hyster_held_frames += 1
+
+        self.rem_x_q8 = acc_x - out_x
+        self.rem_y_q8 = acc_y - out_y
+        if out_x != 0:
+            self.prev_sign_x = -1 if out_x < 0 else 1
+        if out_y != 0:
+            self.prev_sign_y = -1 if out_y < 0 else 1
+
+        if (self.prev_out_dx_q8 * out_x < 0 and abs(out_x) <= glitch_lim) or (
+            self.prev_out_dy_q8 * out_y < 0 and abs(out_y) <= glitch_lim
+        ):
+            self.reversal_glitches_after += 1
+        if out_x != 0:
+            self.prev_out_dx_q8 = out_x
+        if out_y != 0:
+            self.prev_out_dy_q8 = out_y
+        return out_x, out_y
 
 
 # OptNavi::xCreateCorNorRatioTable 概念改良：Rounded Q16 1D 面積倒數 LUT
@@ -304,7 +466,10 @@ class FixedPointTracker:
                  surface_mode='manual', initial_surface='glass',
                  desk_enter_var_q8=350000, desk_enter_min_quad_act=140,
                  desk_enter_sat_pix=12,
-                 glass_enter_core_e=6000, surface_debounce=24):
+                 glass_enter_core_e=6000, surface_debounce=24,
+                 sup_jtr_mode=0, sup_jtr_in_thd_q8=48, sup_jtr_out_thd_q8=48,
+                 sup_jtr_in_cnt=10, hyster_mode=0, hyster_step_thd_q8=32,
+                 hyster_diag_min_len_q8=64):
         self.r = int(search_radius)
         # subpixel_scale=32 -> subpel_bit=5
         self.subpixel_scale = int(subpixel_scale)
@@ -419,9 +584,20 @@ class FixedPointTracker:
         self.last_dy_q8 = 0
         self.global_x_q8 = 0
         self.global_y_q8 = 0
+        self.out_global_x_q8 = 0
+        self.out_global_y_q8 = 0
         self.vx_q8 = 0
         self.vy_q8 = 0
         self.consec_coast = 0
+        self.post_proc = OutputPostProcessor(
+            sup_jtr_mode=sup_jtr_mode,
+            sup_jtr_in_thd_q8=sup_jtr_in_thd_q8,
+            sup_jtr_out_thd_q8=sup_jtr_out_thd_q8,
+            sup_jtr_in_cnt=sup_jtr_in_cnt,
+            hyster_mode=hyster_mode,
+            hyster_step_thd_q8=hyster_step_thd_q8,
+            hyster_diag_min_len_q8=hyster_diag_min_len_q8,
+        )
 
         self.stats = {
             'frames': 0,
@@ -1079,14 +1255,19 @@ class FixedPointTracker:
             if self._check_auto_surface_switch(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
                 kf_updated = True
 
+        # 輸出後處理 (OptNavi Jitter Suppression + Hysteresis; 預設關閉時 out==raw 完全位元相等)
+        out_dx_q8, out_dy_q8 = self.post_proc.process(fdx_q8, fdy_q8, self.vx_q8, self.vy_q8)
+        self.out_global_x_q8 += out_dx_q8
+        self.out_global_y_q8 += out_dy_q8
+
         # 僅於輸出界面轉回浮點 (Q.8 / 256.0)，內部狀態與次一步計算完全不受浮點數影響
         inv256 = 1.0 / 256.0
         return {
             'frame': frame_idx,
-            'est_x': self.global_x_q8 * inv256,
-            'est_y': self.global_y_q8 * inv256,
-            'est_dx': fdx_q8 * inv256,
-            'est_dy': fdy_q8 * inv256,
+            'est_x': self.out_global_x_q8 * inv256,
+            'est_y': self.out_global_y_q8 * inv256,
+            'est_dx': out_dx_q8 * inv256,
+            'est_dy': out_dy_q8 * inv256,
             'pred_x': (self.global_x_q8 - self.last_dx_q8 + pred_x_q8) * inv256,
             'pred_y': (self.global_y_q8 - self.last_dy_q8 + pred_y_q8) * inv256,
             'score': int(best_score),
@@ -1145,4 +1326,10 @@ class FixedPointTracker:
             'surface_switches': self.surface_switches,
             'glass_frames': self.glass_frames,
             'desk_frames': self.desk_frames,
+            'sup_jtr_mode': self.post_proc.sup_jtr_mode,
+            'hyster_mode': self.post_proc.hyster_mode,
+            'jtr_suppressed_frames': self.post_proc.jtr_suppressed_frames,
+            'hyster_held_frames': self.post_proc.hyster_held_frames,
+            'reversal_glitches_before': self.post_proc.reversal_glitches_before,
+            'reversal_glitches_after': self.post_proc.reversal_glitches_after,
         }
