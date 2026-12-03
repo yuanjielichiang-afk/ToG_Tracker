@@ -53,7 +53,8 @@ def load_tracker_cfg(cfg_path):
                     cfg[k] = tuple(parts)
             elif k in (
                 "RawShrinkBit", "FeatureBits", "FeatureShift", "CornerFlatBias",
-                "SearchRadius", "CoastDecayInterval", "CsbcAdaptShift", "CsbcWarmupMin",
+                "SearchRadius", "CoastDecayInterval", "CoastSharpThdQ8", "CoastExitCount",
+                "CsbcAdaptShift", "CsbcWarmupMin",
                 "DeskEnterVarQ8", "DeskEnterMinQuadAct", "GlassEnterCoreE", "SurfaceDebounce",
                 "SupJtrMode", "SupJtrInThdQ8", "SupJtrOutThdQ8", "SupJtrInCount",
                 "HysterMode", "HysterStepThdQ8", "HysterDiagMinLenQ8",
@@ -459,6 +460,7 @@ class FixedPointTracker:
                  subpixel_mode='parabolic_2d',
                  zero_mean_cov=True,
                  max_phys_v=4.0, max_accel=4.0, coast_decay_interval=0,
+                 coast_sharp_thd_q8=0, coast_exit_cnt=1,
                  static_bias_table_q8=None,
                  ae_scalar_mode='none', bg_cal_level=None,
                  online_csbc_mode='off', csbc_decorr_px=24.0,
@@ -589,6 +591,10 @@ class FixedPointTracker:
         self.vx_q8 = 0
         self.vy_q8 = 0
         self.consec_coast = 0
+        self.coast_sharp_thd_q8 = max(0, int(coast_sharp_thd_q8))
+        self.coast_exit_cnt = max(1, int(coast_exit_cnt))
+        self.in_coasting = False
+        self.coast_recover_cnt = 0
         self.post_proc = OutputPostProcessor(
             sup_jtr_mode=sup_jtr_mode,
             sup_jtr_in_thd_q8=sup_jtr_in_thd_q8,
@@ -602,6 +608,8 @@ class FixedPointTracker:
         self.stats = {
             'frames': 0,
             'coast_frames': 0,
+            'coast_sharp_rejects': 0,
+            'coast_exit_holds': 0,
             'center_hit_frames': 0,
             'border_hit_frames': 0,
             'recenter_frames': 0,
@@ -1156,8 +1164,45 @@ class FixedPointTracker:
             cur_var_q8 = cur_raw_var_q8 - self.csbc_bs00_q8
             squal_int = max(0, (cur_var_q8 * 25) >> 8)
 
-            if best_score < self.th_coast_sc_q8 or cur_var_q8 < self.th_coast_var_q8:
+            raw_energy_ok = (best_score >= self.th_coast_sc_q8) and (cur_var_q8 >= self.th_coast_var_q8)
+            if self.coast_sharp_thd_q8 > 0:
+                b_sc = int(best_score)
+                if b_sc <= 0:
+                    sharp_ok = False
+                else:
+                    if r == 1:
+                        sum9 = int(np.sum(surface))
+                    else:
+                        u0 = max(1, min(2 * r - 1, u_idx))
+                        v0 = max(1, min(2 * r - 1, v_idx))
+                        sum9 = int(np.sum(surface[v0 - 1:v0 + 2, u0 - 1:u0 + 2]))
+                    sharp_margin = 9 * b_sc - sum9
+                    sharp_req = (b_sc * self.coast_sharp_thd_q8) >> 5
+                    sharp_ok = (sharp_margin >= sharp_req)
+            else:
+                sharp_ok = True
+
+            if (not raw_energy_ok) or (not sharp_ok):
+                if raw_energy_ok and (not sharp_ok):
+                    self.stats['coast_sharp_rejects'] += 1
                 is_coasting = True
+                self.in_coasting = True
+                self.coast_recover_cnt = 0
+            elif self.in_coasting and self.coast_exit_cnt > 1:
+                self.coast_recover_cnt += 1
+                if self.coast_recover_cnt < self.coast_exit_cnt:
+                    is_coasting = True
+                    self.stats['coast_exit_holds'] += 1
+                else:
+                    is_coasting = False
+                    self.in_coasting = False
+                    self.coast_recover_cnt = 0
+            else:
+                is_coasting = False
+                self.in_coasting = False
+                self.coast_recover_cnt = 0
+
+            if is_coasting:
                 fdx_q8 = self.vx_q8
                 fdy_q8 = self.vy_q8
                 dx_q8 = self.last_dx_q8 + fdx_q8
@@ -1226,9 +1271,15 @@ class FixedPointTracker:
 
             if 0 < u_idx < 2 * r and 0 < v_idx < 2 * r:
                 patch = surface[v_idx - 1:v_idx + 2, u_idx - 1:u_idx + 2]
-                sx_q5, sy_q5 = self._compute_subpixel(patch)
             else:
-                sx_q5, sy_q5 = 0, 0
+                self.stats['recenter_frames'] += 1
+                patch = np.zeros((3, 3), dtype=np.int64)
+                for dy2 in range(-1, 2):
+                    for dx2 in range(-1, 2):
+                        patch[dy2 + 1, dx2 + 1] = self.eval_cov_fixed_q8(
+                            self.ref_frame, cur_frame, dx_int + dx2, dy_int + dy2, apply_csbc=False
+                        )
+            sx_q5, sy_q5 = self._compute_subpixel(patch)
 
             q_shift = 8 - self.subpel_bit
             dx_q8 = ((dx_int << self.subpel_bit) + sx_q5) << q_shift
@@ -1284,6 +1335,8 @@ class FixedPointTracker:
             'frames': self.stats['frames'],
             'coast_frames': self.stats['coast_frames'],
             'coast_ratio_pct': round(100.0 * self.stats['coast_frames'] / n_track, 2),
+            'coast_sharp_rejects': self.stats['coast_sharp_rejects'],
+            'coast_exit_holds': self.stats['coast_exit_holds'],
             'center_hit_frames': self.stats['center_hit_frames'],
             'pp_center_hit_pct': round(100.0 * self.stats['center_hit_frames'] / n_match, 2),
             'border_hit_frames': self.stats['border_hit_frames'],
@@ -1332,4 +1385,8 @@ class FixedPointTracker:
             'hyster_held_frames': self.post_proc.hyster_held_frames,
             'reversal_glitches_before': self.post_proc.reversal_glitches_before,
             'reversal_glitches_after': self.post_proc.reversal_glitches_after,
+            'coast_sharp_thd_q8': self.coast_sharp_thd_q8,
+            'coast_exit_cnt': self.coast_exit_cnt,
+            'coast_sharp_rejects': self.stats['coast_sharp_rejects'],
+            'coast_exit_holds': self.stats['coast_exit_holds'],
         }

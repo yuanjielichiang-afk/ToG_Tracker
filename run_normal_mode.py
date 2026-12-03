@@ -152,20 +152,22 @@ def _extract_subpath_and_seq(raw_path):
 def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpass3x7',
                          fpn_mode='csbc', gain_norm='none', no_timestamp=False,
                          numeric_mode='float', feat_bits=8,
-                         ae_scalar='none', csbc_online='off', surface_mode='manual'):
+                         ae_scalar='none', csbc_online='off', surface_mode='manual',
+                         out_root="normal_mode_output"):
     """
     版本化輸出路徑解析器：
       - 若指定 --out，直接寫入該指定路徑 (latest_dir / index_csv 為 None)。
-      - 否則建立：normal_mode_output/<dataset_subpath>/<seq_name>/
+      - 否則建立：<out_root>/<dataset_subpath>/<seq_name>/
           ├── runs/<YYYYMMDD_HHMMSS>_<flt>_<fpn>[_gn<mode>][_<tag>]/
-          ├── latest/           (永遠同步最新一次輸出的 CSV / JSON / PNG)
+          ├── latest/           (永遠同步最新一次輸出的 CSV / JSON / PNG / open_raw_folder.bat)
           └── runs_index.csv    (所有歷史執行的索引總表)
     """
     if base_out:
         return os.path.abspath(base_out), None, None, os.path.basename(os.path.abspath(base_out))
 
     subpath, seq_name = _extract_subpath_and_seq(raw_path)
-    seq_root = os.path.abspath(os.path.join(SCRIPT_DIR, "normal_mode_output", subpath, seq_name))
+    root_dir = out_root if os.path.isabs(out_root) else os.path.join(SCRIPT_DIR, out_root)
+    seq_root = os.path.abspath(os.path.join(root_dir, subpath, seq_name))
 
     filter_short_map = {
         'bandpass3x7': 'bp3x7',
@@ -209,9 +211,9 @@ def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpas
     return os.path.abspath(out_dir), os.path.abspath(latest_dir), os.path.abspath(index_csv), run_id
 
 
-def get_smart_output_dir(raw_path, base_out=None, tag=None):
+def get_smart_output_dir(raw_path, base_out=None, tag=None, out_root="normal_mode_output"):
     """相容舊介面的智能階層輸出目錄解析 (預設版本化)"""
-    out_dir, _, _, _ = resolve_output_paths(raw_path, base_out=base_out, tag=tag)
+    out_dir, _, _, _ = resolve_output_paths(raw_path, base_out=base_out, tag=tag, out_root=out_root)
     return out_dir
 
 def fit_kasa_circle(xs, ys):
@@ -349,6 +351,7 @@ def main():
     parser.add_argument("--cfg", default=pre_args.cfg, help="集中參數設定檔路徑 (例如: cfg/tog_tracker.cfg)，顯式 CLI 參數會覆蓋檔案設定")
     parser.add_argument("--roi", default=None, help="ValidRegion ROI 裁切 x0,y0,w,h (如 12,12,40,40；FAMS 64x64 預設自動套用 12,12,40,40)")
     parser.add_argument("--out", "-o", default=None, help="輸出目錄 (預設為智能階層目錄)")
+    parser.add_argument("--out-root", default="normal_mode_output", help="輸出根目錄名稱或路徑 (預設 normal_mode_output；消融實驗可設為 ablation_output)")
     parser.add_argument("--tag", default=None, help="輸出目錄自訂標籤後綴 (例如: csbc, nofpn, bp3x7)")
     parser.add_argument("--fpn", default=None, help="指定 FPN 模型路徑 (.raw 檔；若指定則自動切換為 full 模式)")
     parser.add_argument("--fpn-mode", default="csbc", choices=["csbc", "none", "full"],
@@ -372,6 +375,10 @@ def main():
                         help="預測器單幀創新量突波鉗位閾值 (px/frame, 預設 4.0)")
     parser.add_argument("--coast-decay", type=int, default=0,
                         help="無紋理連續滑行每 K 幀衰減 1/8 之間隔 (0=關閉, 預設 0)")
+    parser.add_argument("--coast-sharp-thd", type=int, default=0,
+                        help="Coasting 3x3 峰值銳利度門檻 (Q.8, 0=關閉, 128=0.50)")
+    parser.add_argument("--coast-exit-cnt", type=int, default=1,
+                        help="Coasting 退出防抖連續確認幀數 (1=關閉, 建議 2~3)")
     parser.add_argument("--no-auto-surface", action="store_true", default=False,
                         help="停用滑鼠墊自動切換至 3x3 4-Corner，允許直接測試 bandpass3x7 等濾波器")
     parser.add_argument("--numeric-mode", default="float", choices=["float", "fixed"],
@@ -409,6 +416,9 @@ def main():
         if "ValidRegion" in cfg_dict and cfg_dict["ValidRegion"][2] > 0:
             cfg_defaults["roi"] = ",".join(str(v) for v in cfg_dict["ValidRegion"])
         cfg_map = {
+            "NumericMode": "numeric_mode",
+            "FpnMode": "fpn_mode",
+            "PredictorMode": "predictor",
             "FilterType": "filter",
             "FeatureBits": "feature_bits",
             "FeatureShift": "feature_shift",
@@ -417,6 +427,8 @@ def main():
             "MaxPhysV": "max_phys_v",
             "MaxAccel": "max_accel",
             "CoastDecayInterval": "coast_decay",
+            "CoastSharpThdQ8": "coast_sharp_thd",
+            "CoastExitCount": "coast_exit_cnt",
             "AeScalarMode": "ae_scalar",
             "OnlineCsbcMode": "csbc_online",
             "SurfaceMode": "surface_mode",
@@ -477,7 +489,8 @@ def main():
         feat_bits=resolved_feat_bits,
         ae_scalar=args.ae_scalar,
         csbc_online=args.csbc_online,
-        surface_mode=args.surface_mode
+        surface_mode=args.surface_mode,
+        out_root=args.out_root
     )
     os.makedirs(out_dir, exist_ok=True)
 
@@ -487,7 +500,7 @@ def main():
     fps = header['fps']
     bit_depth = header.get('bit_depth', 8)
     roi = parse_roi_arg(args.roi)
-    if roi is None and w == 64 and h == 64 and ('fams' in raw_path.lower() or 'leo' in raw_path.lower()):
+    if roi is None and w == 64 and h == 64:
         roi = (12, 12, 40, 40)
     roi_w = roi[2] if roi is not None else w
     roi_h = roi[3] if roi is not None else h
@@ -656,6 +669,8 @@ def main():
             max_phys_v=max_phys_v,
             max_accel=args.max_accel,
             coast_decay_interval=args.coast_decay,
+            coast_sharp_thd_q8=args.coast_sharp_thd,
+            coast_exit_cnt=args.coast_exit_cnt,
             static_bias_table_q8=static_bias_table,
             ae_scalar_mode=args.ae_scalar,
             bg_cal_level=bg_cal_level,
@@ -782,12 +797,38 @@ def main():
                 f"glass_frames={fp_stats['glass_frames']}, desk_frames={fp_stats['desk_frames']}, "
                 f"sup_jtr={fp_stats['sup_jtr_mode']}, hyster={fp_stats['hyster_mode']}, "
                 f"jtr_supp={fp_stats['jtr_suppressed_frames']}, hyster_held={fp_stats['hyster_held_frames']}, "
-                f"rev_glitch={fp_stats['reversal_glitches_before']}->{fp_stats['reversal_glitches_after']}\n"
+                f"rev_glitch={fp_stats['reversal_glitches_before']}->{fp_stats['reversal_glitches_after']}, "
+                f"coast_sharp={fp_stats['coast_sharp_thd_q8']}/{fp_stats['coast_exit_cnt']} "
+                f"(sharp_rej={fp_stats['coast_sharp_rejects']}, exit_hold={fp_stats['coast_exit_holds']})\n"
             )
         f.write("frame,dx,dy,x,y,squal\n")
         for i in range(len(records)):
             f.write(f"{int(frames_idx[i])},{dxs[i]:.4f},{dys[i]:.4f},{xs[i]:.4f},{ys[i]:.4f},{squals[i]:.2f}\n")
     print(f"\n[完成] 已成功匯出標準 CSV 軌跡 (含完整 Feature Generation 標頭與 UTF-8 BOM): {csv_target}")
+
+    # 4.5 若有 CSBC static_bias_table，同步匯出 static_bias_table.csv 供離線與線上分佈檢視
+    final_bs_tbl = (
+        tracker.static_bias_table_q8
+        if (args.numeric_mode == 'fixed' and getattr(tracker, 'static_bias_table_q8', None) is not None)
+        else static_bias_table
+    )
+    bs_csv_path = None
+    if final_bs_tbl is not None:
+        bs_csv_path = os.path.join(out_dir, "static_bias_table.csv")
+        max_lag_bs = (final_bs_tbl.shape[0] - 1) // 2
+        bs_unit = "Q.8_fixed_int32" if args.numeric_mode == 'fixed' else "float32"
+        bs00_val = final_bs_tbl[max_lag_bs, max_lag_bs]
+        with open(bs_csv_path, "w", encoding="utf-8-sig", newline="\r\n") as f_bs:
+            f_bs.write(f"# RAW_SOURCE: {raw_path}\n")
+            f_bs.write(f"# NUMERIC_MODE: {args.numeric_mode} ({bs_unit})\n")
+            f_bs.write(f"# MAX_LAG: {max_lag_bs}, B_S(0,0): {bs00_val}, BG_CAL_LEVEL: {bg_cal_level}\n")
+            writer_bs = csv.writer(f_bs)
+            writer_bs.writerow(["dy\\dx"] + list(range(-max_lag_bs, max_lag_bs + 1)))
+            for r_idx in range(final_bs_tbl.shape[0]):
+                dy_val = r_idx - max_lag_bs
+                row_vals = [int(v) if args.numeric_mode == 'fixed' else round(float(v), 6) for v in final_bs_tbl[r_idx]]
+                writer_bs.writerow([dy_val] + row_vals)
+        print(f"[完成] 已匯出 CSBC 靜態偏置表: {bs_csv_path}")
 
     # 5. 儲存完整結構化元數據文件 (run_meta.json)
     meta_path = os.path.join(out_dir, "run_meta.json")
@@ -838,6 +879,8 @@ def main():
             "max_phys_v": float(max_phys_v),
             "max_accel": float(args.max_accel),
             "coast_decay_interval": int(args.coast_decay),
+            "coast_sharp_thd_q8": int(args.coast_sharp_thd),
+            "coast_exit_cnt": int(args.coast_exit_cnt),
             "zncc_coast_th": args.zncc_coast_th,
             "subpixel_method": args.fixed_subpixel if args.numeric_mode == 'fixed' else "analytical_2d_paraboloid",
             "subpixel_scale": 32,
@@ -862,7 +905,8 @@ def main():
             "mean_squal": round(float(np.mean(squals)), 1)
         },
         "stage_a_diagnostics": diag,
-        "fixed_point_stats": fp_stats
+        "fixed_point_stats": fp_stats,
+        "static_bias_table": (final_bs_tbl.tolist() if final_bs_tbl is not None else None)
     }
     with open(meta_path, "w", encoding="utf-8") as f:
         json.dump(meta_data, f, indent=2, ensure_ascii=False)
@@ -895,10 +939,23 @@ def main():
         plt.close()
         print(f"[完成] 已生成軌跡視覺化圖: {plot_path}")
 
+    # 6.5 產生一鍵定位原始 RAW 檔捷徑 (open_raw_folder.bat)
+    raw_link_bat = os.path.join(out_dir, "open_raw_folder.bat")
+    with open(raw_link_bat, "w", encoding="utf-8", newline="\r\n") as f_bat:
+        f_bat.write("@echo off\n")
+        f_bat.write("chcp 65001 >nul\n")
+        f_bat.write(f'explorer /select,"{raw_path}"\n')
+
     # 7. 同步 latest/ 目錄並追加版本索引至 runs_index.csv (不覆蓋任何歷史 run)
     if latest_dir:
         os.makedirs(latest_dir, exist_ok=True)
-        for src_p, dst_name in [(csv_target, "Track_B_NormalMode.csv"), (meta_path, "run_meta.json"), (plot_path, "Track_B_NormalMode_plot.png")]:
+        for src_p, dst_name in [
+            (csv_target, "Track_B_NormalMode.csv"),
+            (meta_path, "run_meta.json"),
+            (plot_path, "Track_B_NormalMode_plot.png"),
+            (bs_csv_path, "static_bias_table.csv"),
+            (raw_link_bat, "open_raw_folder.bat"),
+        ]:
             if src_p and os.path.exists(src_p):
                 try:
                     shutil.copy2(src_p, os.path.join(latest_dir, dst_name))
@@ -907,19 +964,26 @@ def main():
     if index_csv:
         new_file = not os.path.exists(index_csv) or os.path.getsize(index_csv) == 0
         try:
+            if not new_file:
+                with open(index_csv, "r", encoding="utf-8-sig", newline="") as f_chk:
+                    existing_rows = list(csv.reader(f_chk))
+                if existing_rows and "raw_path" not in existing_rows[0]:
+                    existing_rows[0].append("raw_path")
+                    with open(index_csv, "w", encoding="utf-8-sig", newline="") as f_upg:
+                        csv.writer(f_upg).writerows(existing_rows)
             with open(index_csv, "a", encoding="utf-8-sig", newline="") as f_idx:
                 writer = csv.writer(f_idx)
                 if new_file:
                     writer.writerow([
                         "timestamp", "run_id", "filter", "fpn_mode", "gain_norm",
                         "search_radius", "zncc_coast_th", "closure_error_px", "radius_px",
-                        "radial_rmse_px", "global_traj_rmse_px", "rmse_ref_type", "aspect_xy", "output_dir"
+                        "radial_rmse_px", "global_traj_rmse_px", "rmse_ref_type", "aspect_xy", "output_dir", "raw_path"
                     ])
                 writer.writerow([
                     now_iso, run_id, filter_type, fpn_mode, gain_norm_mode,
                     search_radius, "" if args.zncc_coast_th is None else args.zncc_coast_th,
                     f"{closure_error_px:.2f}", f"{r_est:.2f}", f"{radial_rmse_px:.2f}",
-                    f"{global_traj_rmse_px:.2f}", rmse_ref_type, f"{aspect_ratio_xy:.3f}", out_dir
+                    f"{global_traj_rmse_px:.2f}", rmse_ref_type, f"{aspect_ratio_xy:.3f}", out_dir, raw_path
                 ])
         except PermissionError:
             pass
@@ -947,6 +1011,7 @@ def main():
         print(f"  Stage B 定點統計  : {fp_stats['feature_bits']}b>>{fp_stats['feature_shift']} | Overflow={fp_stats['overflow_count']} | Sat={fp_stats['feature_sat_rate_pct']:.4f}% | MaxFiltAcc={fp_stats['max_filter_acc']} | MaxCorrAcc={fp_stats['max_corr_acc']} | FB1D={fp_stats['subpel_fallback_1d_count']}")
         print(f"  Stage C 自適應統計: AE={fp_stats['ae_scalar_mode']} scale=[{fp_stats['ae_scale_min_q8']}..{fp_stats['ae_scale_max_q8']}]/256 | CSBC={fp_stats['online_csbc_mode']} ({fp_stats['csbc_state']}) upd={fp_stats['csbc_updates']} rej={fp_stats['csbc_rejected']} warm={fp_stats['csbc_warmup_done_frame']} B00={fp_stats['final_bs00_q8']}")
         print(f"  Stage D 雙路徑統計: mode={fp_stats['surface_mode']}, active={fp_stats['active_surface']}, switches={fp_stats['surface_switches']}, glass_frames={fp_stats['glass_frames']}, desk_frames={fp_stats['desk_frames']}")
+        print(f"  Coast Sharp防呆統計: sharp_thd={fp_stats['coast_sharp_thd_q8']}, exit_cnt={fp_stats['coast_exit_cnt']}, sharp_rej={fp_stats['coast_sharp_rejects']}, exit_hold={fp_stats['coast_exit_holds']}")
         print(f"  Output 後處理統計 : sup_jtr={fp_stats['sup_jtr_mode']} (supp={fp_stats['jtr_suppressed_frames']}), hyster={fp_stats['hyster_mode']} (held={fp_stats['hyster_held_frames']}), rev_glitch={fp_stats['reversal_glitches_before']}->{fp_stats['reversal_glitches_after']}")
     print("=" * 75 + "\n")
 
