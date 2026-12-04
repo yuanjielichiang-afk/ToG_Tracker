@@ -5,13 +5,14 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + Leo 64×64 自動識別 + Coasting 銳利度防呆 (`Peak-to-Mean Sharpness`) + 消融隔離工作流已全數驗證通過（全程 `0 Overflow`）**。
-- **基準 Commit**：基於 `0220203`（本次將自動提交 `AGENTS.md`、`.agents/skills/tog-handoff/SKILL.md`、`cfg/tog_tracker.cfg`、`fixed_point_core.py`、`run_normal_mode.py`、`run_ablation.bat` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + Leo 64×64 自動識別 + Coasting 銳利度防呆 (`Peak-to-Mean Sharpness`) + Float non-CSBC Recenter 對齊 + Fixed `optnavi_ctrl_int` / `corner3x3` 獨立濾波與嚴格錯誤檢查全數驗證通過（全程 `0 Overflow`）**。
+- **基準 Commit**：基於 `64afae3`（本次將自動提交 `tracker_core.py`、`fixed_point_core.py`、`run_normal_mode.py` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
   - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（已支援第 0 區 `NumericMode`、`FpnMode`、`PredictorMode`，與 `CoastSharpThdQ8 : 128` / `CoastExitCount : 1` 全域最佳預設）。
-  - [`fixed_point_core.py`](fixed_point_core.py)：Bit-True 純整數引擎（含 `Peak-to-Mean Sharpness` 0 除法 Coasting 防呆、非 CSBC 路徑觸邊 `3×3` 重取樣修復、`OutputPostProcessor`、`CSBC` 與 `Stage D` 切換）。
-  - [`run_normal_mode.py`](run_normal_mode.py)：支援 `--out-root`（消融目錄隔離）、`64×64 = Leo (12,12,40,40)` 自動 ROI、自動產出 `open_raw_folder.bat`、`static_bias_table.csv` 與 `runs_index.csv` (`raw_path`)。
+  - [`fixed_point_core.py`](fixed_point_core.py)：Bit-True 純整數引擎（新增 0 乘法 `optnavi_ctrl_int` [`box2+saddle3+corner3x3_int(flat_bias=0)`]、支援獨立 `--filter corner3x3`、移除未知濾波器靜默 fallback 改拋 `ValueError`；含 `Peak-to-Mean Sharpness` 0 除法 Coasting 防呆與非 CSBC 觸邊重取樣）。
+  - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（補齊 non-CSBC 路徑觸邊 `3×3` 重取樣修復，與 Fixed 軌跡誤差 < 0.03 px；同步支援 `corner3x3`）。
+  - [`run_normal_mode.py`](run_normal_mode.py)：支援 `--filter corner3x3`、`--out-root`（消融目錄隔離）、`64×64 = Leo (12,12,40,40)` 自動 ROI、自動產出 `open_raw_folder.bat`、`static_bias_table.csv` 與 `runs_index.csv` (`raw_path`)。
   - [`run_ablation.bat`](run_ablation.bat)：一鍵執行 `fpn / filter / numeric / stagec / coast / postproc / surface / all` 七大軸線消融實驗（固定輸出至 `ablation_output\`）。
 
 ---
@@ -38,17 +39,24 @@
   - `Clean_1.0ips-1`：`E_close` **`9.10 -> 6.18 px`**、`RadRMSE` `4.99 -> 4.94 px`、`Glb` 維持 `18.99 px`（若誤開 `ExitCnt=3` 則高速 `E_close` 惡化至 `25.41 px`）。
   - `Dirty_0.1ips-1`：`RadRMSE` `7.85 -> 7.74 px`、`Glb` `13.22 -> 13.15 px`；`0.1in_0.005ips`：維持 `RadRMSE=1.03, Glb=13.74` 零退化。
   - `Leo_1.0in_4ips`：`E_close` **`366.44 -> 339.79 px`**、`RadRMSE` **`94.93 -> 88.51 px`**、`SharpRej=891`。
+- **Fixed 濾波器 A/B 實測 (`Clean Glass / P3950_Circle_0.5inch_1rev_1ips-1.raw`, 全程 `Overflow = 0`)**：
+  - `bandpass3x7 + csbc`（2 LineBuf）：`E_close = 6.18 px`、`RadRMSE = 4.94 px`、`Global_RMSE = 18.99 px`、`MaxFiltAcc = 13,294`。
+  - `optnavi_ctrl + csbc`（5 LineBuf，`box2+saddle3+corner`）：`E_close = 85.71 px`、`RadRMSE = 21.18 px`、`Global_RMSE = 68.41 px`、`MaxFiltAcc = 668`。
+  - `bandpass3x7 + none`：`E_close = 218.77 px`、`R = 171.01 px`、`Global_RMSE = 474.37 px`；`optnavi_ctrl + none`：`E_close = 224.04 px`、`R = 108.85 px`、`Global_RMSE = 464.55 px`。
+  - 傳入不支援濾波器（如 `bandpass7`、`bandpass5`、`none` 無 corner）於 `FixedPointTracker.__init__` 立即拋出 `ValueError`。
 - **白鼠墊 NG 序列實測 (`14_鋸齒不對稱(白鼠墊NG).raw`, `64×64 -> Leo 40×40`, `30,000` 幀)**：
-  - **`3×7 + none`（修復觸邊重取樣後）**：`recenter=2323`、`TL=0.0%`、`max_speed=0.322 px/frame`、直線極度平滑無鋸齒（修復前為 `recenter=0`、`max_speed=1.414` 三角毛刺）。
-  - **`3×7 + CSBC + Sharp128`**：因週期性鼠墊布紋產生負偏置 `B_S(0,0)=-21,344` 與雙峰平坦紋理，`CoastSharp=128` 誤擋 `10,768` 幀（`TL=35.9%`、`max_speed=1.390`），證實 CSBC / Sharpness 僅適用於玻璃紋理。
+  - **`3×7 + none`（Fixed 與 Float 皆已補齊觸邊重取樣）**：Fixed `recenter=2323`, `max_speed=0.322`, 終點 `(17.97, 6.44)`；Float 修復後 `recenter=2493`, `max_speed=0.309`, 終點 `(18.00, 6.44)`（修復前 Float 為 `recenter=0`, `max_speed=1.414` 劇烈毛刺）。
+  - **`3×7 + CSBC + Sharp128`**：因週期性鼠墊布紋產生負偏置與寬峰，`CoastSharp=128` 誤擋 `10,356~16,953` 幀，證實 CSBC / Sharpness 僅適用於玻璃紋理。
 - **既有黃金基準**：Leo 9 組半徑線性度 `1.000 : 1.203 : 1.424`（`Ovf=0`）；Stage E `SupJtr+Hys2` 靜止 `223/300 -> 0/300 (Drift=0)`、動態反向毛刺 `-83.5% ~ -97.4%`。
 
 ---
 
 ## 4. 未解決問題與踩坑紀錄（避免重蹈覆轍）
-1. **非 CSBC 路徑曾漏掉「觸邊 3×3 重取樣」的程式 Bug（已修復）**：
-   - 早期 `fixed_point_core.py` 的 `else`（`none`/桌面無 CSBC 分支）在峰值撞到 `3×3` 邊界時直接設 `sx=0, sy=0`，導致小幅度移動於鼠墊直線產生週期性鋸齒/三角毛刺；修復後純 `3×7 (fpn_mode=none)` 直線極平滑且完全不需 CSBC。
-2. **禁止對強紋理／週期性鼠墊套用「離線 CSBC」與「CoastSharp」**：
+1. **非 CSBC 路徑曾漏掉「觸邊 3×3 重取樣」的程式 Bug（Fixed 與 Float 均已修復）**：
+   - 早期 `fixed_point_core.py` 與 `tracker_core.py` 的 non-CSBC 分支在峰值撞到 `3×3` 邊界時直接設次像素為 `0`，導致慢速移動於鼠墊直線產生週期性鋸齒/三角毛刺；兩端修復後純 `3×7 (fpn_mode=none)` 直線極平滑且與 Float 一致。
+2. **`fixed` 模式靜默 fallback 回 `bandpass3x7` 的地雷（已移除）**：
+   - 過去 `preprocess_frame_int()` 將未知濾波器默默當成 `csd_bandpass3x7_int` 執行，造成消融實驗結果假性一致；現已支援 `bandpass3x7`、`optnavi_ctrl`、`corner3x3`，其餘一律 fail-fast 拋出 `ValueError`。
+3. **禁止對強紋理／週期性鼠墊套用「離線 CSBC」與「CoastSharp」**：
    - 高紋理週期白鼠墊 (`14_鋸齒不對稱`) 的離線 `B_S` 反映的是布紋週期負相關（`-48,986 ~ +11,795`, `B_S(0,0)=-21,344`）而非光學 FPN；在白鼠墊開 `CSBC` 與 `CoastSharp` 會同時遭遇 `Sat=16.6%` 與 `35.9%` 誤判滑行。鼠墊應走 `fpn_mode=none`（`3×7` 或 `4b Corner3×3`）。
 3. **Stereo `Uniqueness` 與 `CoastExitCount >= 2` 的高速風險**：
    - `Uniqueness=(best-2nd)/best` 在健康半畫素點 (`f=4040`) 會歸零誤殺；`ExitCnt=3` 在 `1~4 ips` 高速玻璃會把 `Coast%` 推高至 `8.7%~15.3%` 並拉壞圓度。

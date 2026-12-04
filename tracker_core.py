@@ -237,6 +237,8 @@ class NormalModeTracker:
         elif self.bandpass_type == 'optnavi_ctrl':
             flt = convolve2d(frame, self.k_optnavi_comb, mode='valid')
             return self.apply_corner_filter(flt, mode='valid', flat_bias=0.0)
+        elif self.bandpass_type == 'corner3x3':
+            return self.apply_corner_filter(frame, mode='valid')
         else:
             return frame
 
@@ -697,7 +699,12 @@ class NormalModeTracker:
                 dy_int = py + (v_idx - r)
                 int_peak = (int(dx_int), int(dy_int))
 
-                dx_sub, dy_sub = self.compute_subpixel_offset(surface, v_idx, u_idx)
+                if 0 < u_idx < 2*r and 0 < v_idx < 2*r:
+                    dx_sub, dy_sub = self.compute_subpixel_offset(surface, v_idx, u_idx)
+                else:
+                    self.stats['recenter_frames'] += 1
+                    surf_re = self.compute_correlation_surface(cur_frame, self.ref_frame, dx_int, dy_int)
+                    dx_sub, dy_sub = self.compute_subpixel_offset(surf_re, r, r)
 
                 dx_tot = dx_int + dx_sub
                 dy_tot = dy_int + dy_sub

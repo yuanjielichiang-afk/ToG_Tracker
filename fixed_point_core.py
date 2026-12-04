@@ -314,7 +314,7 @@ def csd_bandpass3x7_int(raw_frame, shift_bits=5, feat_bits=8):
     return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
 
 
-def corner3x3_int(raw_frame, shift_bits=2, feat_bits=4, flat_bias=2):
+def corner3x3_int(raw_frame, shift_bits=2, feat_bits=4, flat_bias=2, acc_bits=16):
     """
     純整數 OptNavi::xSurfaceAlignFilterCorner (0 乘法器):
       - 利用 0/45/90/135 四方向二階差分 (2*c - a - b，僅左移 <<1 與加減) 抑制重複條紋
@@ -340,14 +340,33 @@ def corner3x3_int(raw_frame, shift_bits=2, feat_bits=4, flat_bias=2):
     out = np.where(cond, min_abs, no_align).astype(np.int32)
 
     max_acc = int(np.max(np.abs(out)))
-    # S16 檢查 [-32768, +32767]
-    ovf_cnt = int(np.sum((out > 32767) | (out < -32768)))
+    # S{acc_bits} 累加器範圍檢查 (預設 S16: [-32768, +32767]；串聯級聯可用 S20)
+    acc_hi = (1 << (acc_bits - 1)) - 1
+    acc_lo = -(1 << (acc_bits - 1))
+    ovf_cnt = int(np.sum((out > acc_hi) | (out < acc_lo)))
 
     q = rrshift_arr(out, shift_bits)
     lim = (1 << (feat_bits - 1)) - 1
     sat_cnt = int(np.sum((q > lim) | (q < -lim)))
     q_clip = np.clip(q, -lim, lim).astype(np.int32)
     return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
+
+
+def optnavi_ctrl_int(raw_frame, shift_bits=5, feat_bits=8, flat_bias=0):
+    """
+    純整數 OptNavi 原廠對照組濾波器 (0 乘法器):
+      - Stage 1: box2 (2x2 純加法總和, valid -> (h-1, w-1))
+      - Stage 2: saddle3 ([[-1,0,1],[0,0,0],[1,0,-1]] 純加減, valid -> (h-3, w-3))
+      - Stage 3: corner3x3_int (4-Corner 抗鋸齒, flat_bias=0, valid -> (h-5, w-5), S20 累加器檢查)
+    硬體代價: 雙級串聯共需 5 條 Line Buffer (1+2+2)，0 乘法器。
+    回傳: (feat_int32, sat_cnt, total_pix, max_acc, ovf_cnt)
+    """
+    x = np.asarray(raw_frame, dtype=np.int32)
+    b = x[:-1, :-1] + x[:-1, 1:] + x[1:, :-1] + x[1:, 1:]
+    s = (b[:-2, 2:] + b[2:, :-2]) - (b[:-2, :-2] + b[2:, 2:])
+    return corner3x3_int(
+        s, shift_bits=shift_bits, feat_bits=feat_bits, flat_bias=flat_bias, acc_bits=20
+    )
 
 
 def compute_squal_laplacian_int(feat_int):
@@ -629,6 +648,24 @@ class FixedPointTracker:
             'max_mul_acc': 0,
             'subpel_fallback_1d_count': 0,
         }
+        self._validate_filter_config()
+
+    def _validate_filter_config(self):
+        """嚴格檢查定點數模式濾波器配置，禁止靜默 fallback 回 bandpass3x7"""
+        bt = str(self.bandpass_type).lower()
+        if bt == 'corner3x3':
+            return
+        if self.use_corner_filter and (not self.use_bandpass_filter) and bt == 'none':
+            return
+        if bt == 'optnavi_ctrl':
+            return
+        if self.use_bandpass_filter and bt == 'bandpass3x7':
+            return
+        raise ValueError(
+            f"FixedPointTracker 不支援的濾波器設定: bandpass_type={self.bandpass_type!r}, "
+            f"use_bandpass_filter={self.use_bandpass_filter}, use_corner_filter={self.use_corner_filter}。"
+            f"支援選項: 'bandpass3x7', 'optnavi_ctrl', 'corner3x3'。"
+        )
 
     def _apply_surface_profile(self, surf):
         """Stage D 共用硬體路徑切換: 切換 8b CSD 3x7+CSBC (玻璃) 或 4b Corner3x3+0B FPN (高紋理/重複條紋)"""
@@ -686,19 +723,25 @@ class FixedPointTracker:
         self.th_kf_var_q8 = (bs00 * 20) >> 8     # ~ 0.08 * bs00
 
     def preprocess_frame_int(self, raw_frame):
-        """純整數前處理 (CSD 3x7 或 Corner 3x3)，並統計飽和點數與峰值累加位寬"""
-        if self.use_corner_filter and not self.use_bandpass_filter:
+        """純整數前處理 (CSD 3x7 / OptNavi box2+saddle3+corner / 單級 Corner 3x3)，禁止靜默 fallback"""
+        bt = str(self.bandpass_type).lower()
+        if bt == 'corner3x3' or (self.use_corner_filter and not self.use_bandpass_filter and bt == 'none'):
             feat, sat_c, tot_p, m_acc, ovf = corner3x3_int(
                 raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits, flat_bias=self.corner_flat_bias
             )
-        elif self.use_bandpass_filter and self.bandpass_type in ('bandpass3x7', 'none'):
+        elif bt == 'optnavi_ctrl':
+            feat, sat_c, tot_p, m_acc, ovf = optnavi_ctrl_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits, flat_bias=0
+            )
+        elif self.use_bandpass_filter and bt == 'bandpass3x7':
             feat, sat_c, tot_p, m_acc, ovf = csd_bandpass3x7_int(
                 raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
             )
         else:
-            # fallback 3x7 CSD if unknown bandpass passed in fixed mode
-            feat, sat_c, tot_p, m_acc, ovf = csd_bandpass3x7_int(
-                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
+            raise ValueError(
+                f"FixedPointTracker 不支援的濾波器設定: bandpass_type={self.bandpass_type!r}, "
+                f"use_bandpass_filter={self.use_bandpass_filter}, use_corner_filter={self.use_corner_filter}。"
+                f"支援選項: 'bandpass3x7', 'optnavi_ctrl', 'corner3x3'。"
             )
 
         self.fp_stats['sat_pixels'] += sat_c
