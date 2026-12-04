@@ -54,7 +54,7 @@ def load_tracker_cfg(cfg_path):
             elif k in (
                 "RawShrinkBit", "FeatureBits", "FeatureShift", "CornerFlatBias",
                 "SearchRadius", "CoastDecayInterval", "CoastSharpThdQ8", "CoastExitCount",
-                "CsbcAdaptShift", "CsbcWarmupMin",
+                "CsbcAdaptShift", "CsbcWarmupMin", "CsbcScanLagsPerFrame",
                 "DeskEnterVarQ8", "DeskEnterMinQuadAct", "GlassEnterCoreE", "SurfaceDebounce",
                 "SupJtrMode", "SupJtrInThdQ8", "SupJtrOutThdQ8", "SupJtrInCount",
                 "HysterMode", "HysterStepThdQ8", "HysterDiagMinLenQ8",
@@ -484,6 +484,7 @@ class FixedPointTracker:
                  ae_scalar_mode='none', bg_cal_level=None,
                  online_csbc_mode='off', csbc_decorr_px=24.0,
                  csbc_adapt_shift=6, csbc_warmup_min=6, csbc_max_lag=4,
+                 csbc_scan_lags_per_frame=0,
                  surface_mode='manual', initial_surface='glass',
                  desk_enter_var_q8=350000, desk_enter_min_quad_act=140,
                  desk_enter_sat_pix=12,
@@ -514,6 +515,7 @@ class FixedPointTracker:
         self.csbc_decorr_d2_q16 = int(round((float(csbc_decorr_px) * 256.0) ** 2))
         self.csbc_adapt_shift = int(csbc_adapt_shift)
         self.csbc_warmup_min = int(csbc_warmup_min)
+        self.csbc_scan_lags_per_frame = max(0, int(csbc_scan_lags_per_frame))
 
         if self.online_csbc_mode == 'cold' and static_bias_table_q8 is None:
             L = int(csbc_max_lag)
@@ -559,6 +561,12 @@ class FixedPointTracker:
         self.csbc_updates = 0
         self.csbc_rejected = 0
         self.csbc_warmup_done_frame = -1
+        self.csbc_scan_active = False
+        self.csbc_scan_idx = 0
+        _scan_side = max(1, 2 * self.csbc_max_lag + 1)
+        self.csbc_obs_buf = np.zeros((_scan_side, _scan_side), dtype=np.int32)
+        self._frame_csbc_scan_evals = 0
+        self.max_corr_evals_per_frame = 0
 
         # 狀態變數全部以 Q.8 (1/256 px) 整數表示，避免慢速滑行累積捨去誤差
         self.max_phys_v_q8 = int(round(max_phys_v * 256.0))
@@ -947,7 +955,7 @@ class FixedPointTracker:
         return obs
 
     def _refresh_csbc_anchor(self, cur_frame, frame_idx, cur_var_q8=None):
-        """刷新線上 CSBC 因果錨點幀與累進位移計數器"""
+        """刷新線上 CSBC 因果錨點幀與累進位移計數器 (同時清空未完成的分時掃描狀態)"""
         self.anchor_feat = cur_frame.copy()
         self.anchor_bg = self.cur_bg_level
         self.anchor_frame = frame_idx
@@ -958,6 +966,9 @@ class FixedPointTracker:
         )
         self.anchor_dx_q8 = 0
         self.anchor_dy_q8 = 0
+        self.csbc_scan_active = False
+        self.csbc_scan_idx = 0
+        self.csbc_obs_buf.fill(0)
 
     def _update_online_csbc_fsm(self, cur_frame, frame_idx, fdx_q8, fdy_q8, is_coasting):
         """
@@ -1042,17 +1053,77 @@ class FixedPointTracker:
             self.csbc_state = 'FROZEN'
             return False
 
-        self.anchor_dx_q8 += fdx_q8
-        self.anchor_dy_q8 += fdy_q8
-        dist2_anchor = self.anchor_dx_q8 * self.anchor_dx_q8 + self.anchor_dy_q8 * self.anchor_dy_q8
-        if dist2_anchor < self.csbc_decorr_d2_q16:
-            self.csbc_state = 'FROZEN'
-            return False
+        side = 2 * L + 1
+        total_lags = side * side
 
-        self.csbc_state = 'ADAPT'
-        obs, is_clean_peak_sym = self._compute_sym_csbc_obs(
-            self.anchor_feat, cur_frame, self.anchor_bg, self.cur_bg_level, return_quality=True
-        )
+        if self.csbc_scan_lags_per_frame > 0:
+            # 跨幀分時掃描模式 (Time-Sliced Online CSBC)：每幀僅多算 K 個 lag，不卡正常 Pipeline
+            if not self.csbc_scan_active:
+                self.anchor_dx_q8 += fdx_q8
+                self.anchor_dy_q8 += fdy_q8
+                dist2_anchor = self.anchor_dx_q8 * self.anchor_dx_q8 + self.anchor_dy_q8 * self.anchor_dy_q8
+                if dist2_anchor < self.csbc_decorr_d2_q16:
+                    self.csbc_state = 'FROZEN'
+                    return False
+                self.csbc_scan_active = True
+                self.csbc_scan_idx = 0
+                if self.csbc_obs_buf.shape != (side, side):
+                    self.csbc_obs_buf = np.zeros((side, side), dtype=np.int32)
+                else:
+                    self.csbc_obs_buf.fill(0)
+
+            self.csbc_state = 'ADAPT'
+            use_ae_norm = (
+                self.ae_scalar_mode == 'raw_sum'
+                and self.bg_cal_level > 0
+                and self.anchor_bg > 0
+                and self.cur_bg_level > 0
+            )
+            if use_ae_norm:
+                ra = rrshift(self.bg_cal_level * compute_inv_q24(self.anchor_bg), 16)
+                rc2 = rrshift(self.bg_cal_level * compute_inv_q24(self.cur_bg_level), 16)
+                inv_sc_q8 = max(64, min(1024, rrshift(ra * rc2, 8)))
+            else:
+                inv_sc_q8 = 256
+
+            for _ in range(self.csbc_scan_lags_per_frame):
+                if self.csbc_scan_idx >= total_lags:
+                    break
+                row = self.csbc_scan_idx // side
+                col = self.csbc_scan_idx % side
+                dy = row - L
+                dx = col - L
+                val = self.eval_cov_fixed_q8(self.anchor_feat, cur_frame, dx, dy, apply_csbc=False)
+                if use_ae_norm:
+                    val = rrshift(int(val) * inv_sc_q8, 8)
+                self.csbc_obs_buf[row, col] = int(val)
+                self.csbc_scan_idx += 1
+                self._frame_csbc_scan_evals += 1
+
+            if self.csbc_scan_idx < total_lags:
+                return False
+
+            # 掃滿全部 81 個 lag：執行原點最大峰 + 對稱性 < 50% 閘門與 Huber >>6 IIR 更新
+            raw_obs = self.csbc_obs_buf
+            origin_val = int(raw_obs[L, L])
+            asym = int(np.max(np.abs(raw_obs - raw_obs[::-1, ::-1])))
+            is_clean_peak_sym = (origin_val > 0) and (origin_val >= int(np.max(raw_obs))) and (asym < (origin_val >> 1))
+            obs = rrshift_arr(raw_obs + raw_obs[::-1, ::-1], 1).astype(np.int32)
+        else:
+            # Burst 原做法 (K=0)：達去相關距離當幀一次算完 81 個 lag
+            self.anchor_dx_q8 += fdx_q8
+            self.anchor_dy_q8 += fdy_q8
+            dist2_anchor = self.anchor_dx_q8 * self.anchor_dx_q8 + self.anchor_dy_q8 * self.anchor_dy_q8
+            if dist2_anchor < self.csbc_decorr_d2_q16:
+                self.csbc_state = 'FROZEN'
+                return False
+
+            self.csbc_state = 'ADAPT'
+            obs, is_clean_peak_sym = self._compute_sym_csbc_obs(
+                self.anchor_feat, cur_frame, self.anchor_bg, self.cur_bg_level, return_quality=True
+            )
+            self._frame_csbc_scan_evals += total_lags
+
         obs00 = int(obs[L, L])
         b00 = max(1, int(self.static_bias_table_q8[L, L]))
         if (not is_clean_peak_sym) or obs00 < (b00 >> 1) or obs00 > ((b00 * 3) >> 1):
@@ -1066,7 +1137,7 @@ class FixedPointTracker:
                 self._update_csbc_thresholds(self.base_bs00_q8)
             self.csbc_updates += 1
 
-        # 無論通過或拒收皆刷新錨點，防止永久鎖死在髒錨點
+        # 無論通過或拒收皆刷新錨點並清空分時緩衝區，防止永久鎖死在髒錨點
         self._refresh_csbc_anchor(cur_frame, frame_idx)
         return False
 
@@ -1131,6 +1202,7 @@ class FixedPointTracker:
     def step(self, raw_frame, frame_idx):
         """單幀 Bit-True 純定點數追蹤主迴圈 (內部無任何浮點運算)"""
         self.stats['frames'] += 1
+        self._frame_csbc_scan_evals = 0
         if self.surface_mode == 'auto':
             if self.active_surface == 'glass':
                 self.glass_frames += 1
@@ -1349,6 +1421,11 @@ class FixedPointTracker:
             if self._check_auto_surface_switch(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
                 kf_updated = True
 
+        # 統計單幀相關引擎峰值負載 (主搜尋 (2r+1)^2 點 + 線上 CSBC 掃描 lag 數)
+        frame_corr_evals = (side * side) + self._frame_csbc_scan_evals
+        if frame_corr_evals > self.max_corr_evals_per_frame:
+            self.max_corr_evals_per_frame = frame_corr_evals
+
         # 輸出後處理 (OptNavi Jitter Suppression + Hysteresis; 預設關閉時 out==raw 完全位元相等)
         out_dx_q8, out_dy_q8 = self.post_proc.process(fdx_q8, fdy_q8, self.vx_q8, self.vy_q8)
         self.out_global_x_q8 += out_dx_q8
@@ -1414,6 +1491,8 @@ class FixedPointTracker:
             'csbc_updates': self.csbc_updates,
             'csbc_rejected': self.csbc_rejected,
             'csbc_warmup_done_frame': self.csbc_warmup_done_frame,
+            'csbc_scan_lags_per_frame': self.csbc_scan_lags_per_frame,
+            'max_corr_evals_per_frame': self.max_corr_evals_per_frame,
             'ae_scale_min_q8': self.ae_scale_min_q8,
             'ae_scale_max_q8': self.ae_scale_max_q8,
             'final_bs00_q8': final_bs00,

@@ -5,14 +5,14 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + Leo 64×64 自動識別 + Coasting 銳利度防呆 (`Peak-to-Mean Sharpness`) + Float non-CSBC Recenter 對齊 + Fixed `optnavi_ctrl_int` / `corner3x3` 獨立濾波與嚴格錯誤檢查全數驗證通過（全程 `0 Overflow`）**。
-- **基準 Commit**：基於 `64afae3`（本次將自動提交 `tracker_core.py`、`fixed_point_core.py`、`run_normal_mode.py` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + Float/Fixed Pure Cross-Correlation 1:1 統一 + 跨幀分時掃描線上 CSBC (`CsbcScanLagsPerFrame`, `K=0` Burst / `K>=1` TimeSlice) + Fixed `optnavi_ctrl_int`/`corner3x3` 嚴格檢查全數驗證通過（全程 `0 Overflow`）**。
+- **基準 Commit**：基於 `ed5a60a`（本次將自動提交 `tracker_core.py`、`fixed_point_core.py`、`cfg/tog_tracker.cfg`、`run_normal_mode.py` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
-  - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（已支援第 0 區 `NumericMode`、`FpnMode`、`PredictorMode`，與 `CoastSharpThdQ8 : 128` / `CoastExitCount : 1` 全域最佳預設）。
-  - [`fixed_point_core.py`](fixed_point_core.py)：Bit-True 純整數引擎（新增 0 乘法 `optnavi_ctrl_int` [`box2+saddle3+corner3x3_int(flat_bias=0)`]、支援獨立 `--filter corner3x3`、移除未知濾波器靜默 fallback 改拋 `ValueError`；含 `Peak-to-Mean Sharpness` 0 除法 Coasting 防呆與非 CSBC 觸邊重取樣）。
-  - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（補齊 non-CSBC 路徑觸邊 `3×3` 重取樣修復，與 Fixed 軌跡誤差 < 0.03 px；同步支援 `corner3x3`）。
-  - [`run_normal_mode.py`](run_normal_mode.py)：支援 `--filter corner3x3`、`--out-root`（消融目錄隔離）、`64×64 = Leo (12,12,40,40)` 自動 ROI、自動產出 `open_raw_folder.bat`、`static_bias_table.csv` 與 `runs_index.csv` (`raw_path`)。
+  - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（新增 `CsbcScanLagsPerFrame : 0` 支援分時掃描切換；預設保留 `0=Burst`）。
+  - [`fixed_point_core.py`](fixed_point_core.py)：Bit-True 純整數引擎（新增 `CsbcScanLagsPerFrame` 跨幀分時掃描線上 CSBC 狀態機與逐 lag 即時 AE 正規化、統計 `max_corr_evals_per_frame`；支援 `bandpass3x7` / `optnavi_ctrl` / `corner3x3` 並對未知濾波器拋 `ValueError`）。
+  - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（全面統一為 **Pure Cross-Correlation** 面積補償去均值互協方差，移除 ZNCC 與廢棄 `zncc_coast_th`，與 Fixed 達成 1:1 數學對照）。
+  - [`run_normal_mode.py`](run_normal_mode.py)：新增 `--csbc-scan-lags` CLI、更新 CSV 標頭為 Pure Cross-Correlation、支援 `--filter corner3x3`、`--out-root`、`64×64 = Leo (12,12,40,40)` 自動 ROI。
   - [`run_ablation.bat`](run_ablation.bat)：一鍵執行 `fpn / filter / numeric / stagec / coast / postproc / surface / all` 七大軸線消融實驗（固定輸出至 `ablation_output\`）。
 
 ---
@@ -34,6 +34,14 @@
 ---
 
 ## 3. 最新基準測試關鍵數據（全程 `Overflow = 0`）
+- **Float vs Fixed Pure Cross-Correlation 1:1 對齊實測**：
+  - `Clean_1.0ips-1 (csbc)`：Float vs Fixed 逐幀 `RMSE = 2.44 px`（`R=398.64` vs `398.29 px`，`Global_RMSE = 26.08` vs `26.14 px`）。
+  - `14_鋸齒不對稱(白鼠墊NG) (40×40, none)`：Float vs Fixed 逐幀 `RMSE = 0.08 px`（終點 `(17.97, 6.38)` vs `(17.97, 6.44)`）。
+- **Time-Sliced Online CSBC (`Burst K=0` vs `TimeSlice K=2` vs `K=1`, 全程 `Overflow = 0`)**：
+  - 單幀峰值相關計算量：`90 (9+81)` → **`11 (9+2, -87.8%)`** / **`10 (9+1, -88.9%)`**。
+  - `Clean_1.0ips (Normal)`：`Global_RMSE` **`22.76 -> 19.08 (K=2) / 19.81 (K=1) px`**、`cos` **`0.9994 -> 0.9999 / 1.0000`**。
+  - `Clean_1.0ips (AE_Step ±25%)`：`Global_RMSE` **`26.25 -> 20.88 (K=2) / 19.94 (K=1) px`**、`cos` **`0.9984 -> 0.9998 / 0.9999`**。
+  - `0.1in_Glass_0.005ips`：`Global_RMSE` `14.35 -> 18.11 (K=2) / 17.62 (K=1) px`（`cos = 0.9999`，超慢速下略有 `3.3~3.8 px` 微幅增加）。
 - **Coasting Sharpness (`128, 1`) 5 組資料集 A/B 實測 (`Fixed 8b>>5 + AE=raw_sum`)**：
   - `Clean_0.1ips-2`：`RadRMSE` **`18.55 -> 15.54 px`** (**-16.2%**)、`Glb` **`78.58 -> 69.20 px`** (**-11.9%**)、`E_close` **`116.90 -> 103.09 px`**。
   - `Clean_1.0ips-1`：`E_close` **`9.10 -> 6.18 px`**、`RadRMSE` `4.99 -> 4.94 px`、`Glb` 維持 `18.99 px`（若誤開 `ExitCnt=3` 則高速 `E_close` 惡化至 `25.41 px`）。

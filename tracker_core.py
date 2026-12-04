@@ -323,52 +323,12 @@ class NormalModeTracker:
         return cov
 
     def compute_correlation_surface(self, cur, ref, px, py):
-        """步驟 4: 局部受限搜尋與重疊區域互相關 (支援 CSBC 無影像 FPN 扣除模式 或 標準 ZNCC)"""
+        """步驟 4: 局部受限搜尋與重疊區域互相關 (統一採用面積補償去均值互協方差 Pure Cross-Correlation；CSBC 模式下扣除 B_S)"""
         r = self.r
         surface = np.zeros((2*r + 1, 2*r + 1), dtype=np.float32)
-
-        if self.static_bias_table is not None:
-            for dy in range(-r, r + 1):
-                for dx in range(-r, r + 1):
-                    surface[dy + r, dx + r] = self.eval_csbc_cov(ref, cur, px + dx, py + dy)
-            return surface
-
-        h, w = cur.shape
-        margin = r + 2
-        ry_s, rx_s = margin, margin
-        roi_h, roi_w = h - 2*margin, w - 2*margin
-        ref_roi = ref[ry_s:ry_s+roi_h, rx_s:rx_s+roi_w]
-
-        ref_zero = ref_roi - np.mean(ref_roi)
-        ref_std = np.std(ref_zero) + 1e-6
-        ref_norm = ref_zero / ref_std
-
         for dy in range(-r, r + 1):
             for dx in range(-r, r + 1):
-                cy_s = ry_s + py + dy
-                cx_s = rx_s + px + dx
-
-                y1 = max(0, cy_s)
-                y2 = min(h, cy_s + roi_h)
-                x1 = max(0, cx_s)
-                x2 = min(w, cx_s + roi_w)
-
-                if y2 <= y1 or x2 <= x1:
-                    surface[dy+r, dx+r] = -1.0
-                    continue
-
-                cur_sub = cur[y1:y2, x1:x2]
-                ry_off = y1 - cy_s
-                rx_off = x1 - cx_s
-                ref_sub_norm = ref_norm[ry_off:ry_off+(y2-y1), rx_off:rx_off+(x2-x1)]
-
-                cur_zero = cur_sub - np.mean(cur_sub)
-                cur_std = np.std(cur_zero) + 1e-6
-                cur_sub_norm = cur_zero / cur_std
-
-                score = np.mean(ref_sub_norm * cur_sub_norm)
-                surface[dy+r, dx+r] = score
-
+                surface[dy + r, dx + r] = self.eval_csbc_cov(ref, cur, px + dx, py + dy)
         return surface
 
     def parabolic_interpolate(self, s1, s2, s3):
@@ -672,60 +632,43 @@ class NormalModeTracker:
                 self.stats['keyframe_updates'] += 1
                 kf_updated = True
         else:
-            if self.zncc_coast_th is not None and best_score < self.zncc_coast_th:
-                frame_dx = self.v_x
-                frame_dy = self.v_y
-                dx_q = self.last_dx_rel + frame_dx
-                dy_q = self.last_dy_rel + frame_dy
-                self.update_velocity_filter(frame_dx, frame_dy, is_coasting=True)
-                self.global_x += frame_dx
-                self.global_y += frame_dy
-                self.last_dx_rel = dx_q
-                self.last_dy_rel = dy_q
-                if math.hypot(self.last_dx_rel, self.last_dy_rel) >= self.max_ref_dist:
-                    self.ref_frame = cur_frame
-                    self.ref_idx = frame_idx
-                    self.last_dx_rel = 0.0
-                    self.last_dy_rel = 0.0
-                    self.stats['keyframe_updates'] += 1
-                    kf_updated = True
+            # 非 CSBC 模式 (Pure Cross-Correlation，已統一移除 ZNCC；舊 zncc_coast_th 門檻在協方差尺度下已廢棄停用)
+            if u_idx == r and v_idx == r:
+                self.stats['center_hit_frames'] += 1
+            elif u_idx == 0 or u_idx == 2*r or v_idx == 0 or v_idx == 2*r:
+                self.stats['border_hit_frames'] += 1
+
+            dx_int = px + (u_idx - r)
+            dy_int = py + (v_idx - r)
+            int_peak = (int(dx_int), int(dy_int))
+
+            if 0 < u_idx < 2*r and 0 < v_idx < 2*r:
+                dx_sub, dy_sub = self.compute_subpixel_offset(surface, v_idx, u_idx)
             else:
-                if u_idx == r and v_idx == r:
-                    self.stats['center_hit_frames'] += 1
-                elif u_idx == 0 or u_idx == 2*r or v_idx == 0 or v_idx == 2*r:
-                    self.stats['border_hit_frames'] += 1
+                self.stats['recenter_frames'] += 1
+                surf_re = self.compute_correlation_surface(cur_frame, self.ref_frame, dx_int, dy_int)
+                dx_sub, dy_sub = self.compute_subpixel_offset(surf_re, r, r)
 
-                dx_int = px + (u_idx - r)
-                dy_int = py + (v_idx - r)
-                int_peak = (int(dx_int), int(dy_int))
+            dx_tot = dx_int + dx_sub
+            dy_tot = dy_int + dy_sub
 
-                if 0 < u_idx < 2*r and 0 < v_idx < 2*r:
-                    dx_sub, dy_sub = self.compute_subpixel_offset(surface, v_idx, u_idx)
-                else:
-                    self.stats['recenter_frames'] += 1
-                    surf_re = self.compute_correlation_surface(cur_frame, self.ref_frame, dx_int, dy_int)
-                    dx_sub, dy_sub = self.compute_subpixel_offset(surf_re, r, r)
+            dx_q = round(dx_tot * self.subpixel_scale) / self.subpixel_scale
+            dy_q = round(dy_tot * self.subpixel_scale) / self.subpixel_scale
 
-                dx_tot = dx_int + dx_sub
-                dy_tot = dy_int + dy_sub
+            frame_dx = dx_q - self.last_dx_rel
+            frame_dy = dy_q - self.last_dy_rel
 
-                dx_q = round(dx_tot * self.subpixel_scale) / self.subpixel_scale
-                dy_q = round(dy_tot * self.subpixel_scale) / self.subpixel_scale
+            # 更新速度濾波器 (防污染保護)
+            self.update_velocity_filter(frame_dx, frame_dy, is_coasting=False)
 
-                frame_dx = dx_q - self.last_dx_rel
-                frame_dy = dy_q - self.last_dy_rel
+            # 更新全局累積位置
+            self.global_x += frame_dx
+            self.global_y += frame_dy
+            self.last_dx_rel = dx_q
+            self.last_dy_rel = dy_q
 
-                # 更新速度濾波器 (防污染保護)
-                self.update_velocity_filter(frame_dx, frame_dy, is_coasting=False)
-
-                # 更新全局累積位置
-                self.global_x += frame_dx
-                self.global_y += frame_dy
-                self.last_dx_rel = dx_q
-                self.last_dy_rel = dy_q
-
-                # 更新 Keyframe
-                kf_updated = self.update_keyframe_if_needed(cur_frame, frame_idx, squal)
+            # 更新 Keyframe
+            kf_updated = self.update_keyframe_if_needed(cur_frame, frame_idx, squal)
 
         return {
             'frame': frame_idx,

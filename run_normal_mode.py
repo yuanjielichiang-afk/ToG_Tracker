@@ -367,7 +367,7 @@ def main():
     parser.add_argument("--gain-norm", default="none", choices=["none", "median", "mean"],
                         help="全幀曝光亮度增益正規化模式 (0 額外 LineBuf: none=關閉, median=中位數比例, mean=連續浮點均值比例)")
     parser.add_argument("--zncc-coast-th", type=float, default=None,
-                        help="ZNCC 無紋理慣性滑行門檻 (預設 None；Clean Glass 對照測試可設如 0.55)")
+                        help="[已廢棄] 原 ZNCC 無紋理滑行門檻；浮點版已統一為 Pure Cross-Correlation 協方差尺度，此參數不再生效")
     parser.add_argument("--predictor", default="shift_iir", choices=["shift_iir", "shift_fir4", "legacy_iir"],
                         help="Stage A 速度預測器 (預設 shift_iir: IC零乘法移位IIR; shift_fir4: OptNavi 4幀平均; legacy_iir: 浮點對照)")
     parser.add_argument("--max-phys-v", type=float, default=4.0,
@@ -396,6 +396,8 @@ def main():
                         help="Stage C 線上因果 CSBC 自校準狀態機 (off=離線靜態表, adapt=種子+移動自適應微調, cold=零種子冷開機)")
     parser.add_argument("--csbc-seed", default=None,
                         help="Stage C 外部跨表面出廠種子 .raw 路徑 (僅 --numeric-mode fixed 時使用)")
+    parser.add_argument("--csbc-scan-lags", type=int, default=0,
+                        help="線上 CSBC 跨幀分時掃描每幀額外 lag 數 (預設 0=Burst 單幀一次算完 81 lag; 1~2=分時掃描不卡 Pipeline)")
     parser.add_argument("--surface-mode", default="manual", choices=["manual", "auto"],
                         help="Stage D 雙路徑多材質切換模式 (manual=手動, auto=純影像四象限密度與能量自動切換)")
     parser.add_argument("--sup-jtr", type=int, default=0, choices=[0, 1],
@@ -432,6 +434,7 @@ def main():
             "CoastExitCount": "coast_exit_cnt",
             "AeScalarMode": "ae_scalar",
             "OnlineCsbcMode": "csbc_online",
+            "CsbcScanLagsPerFrame": "csbc_scan_lags",
             "SurfaceMode": "surface_mode",
             "SupJtrMode": "sup_jtr",
             "HysterMode": "hyster_mode",
@@ -682,6 +685,7 @@ def main():
             csbc_decorr_px=cfg_dict.get("CsbcDecorrPx", 24.0),
             csbc_adapt_shift=cfg_dict.get("CsbcAdaptShift", 6),
             csbc_warmup_min=cfg_dict.get("CsbcWarmupMin", 6),
+            csbc_scan_lags_per_frame=args.csbc_scan_lags,
             surface_mode=args.surface_mode,
             initial_surface=cfg_dict.get("InitialSurface", "glass"),
             desk_enter_var_q8=cfg_dict.get("DeskEnterVarQ8", 350000),
@@ -782,8 +786,8 @@ def main():
         f.write(f"#   1. FPN_Suppression_Mode: {fpn_mode.upper()} ({fpn_desc_map[fpn_mode]})\n")
         f.write(f"#   2. Single_Stage_Filter: {filter_type.upper()} ({hw_specs['desc']})\n")
         f.write(f"#   3. Corner_Filter: {'Enabled (OptNavi 4-Corner 0/45/90/135 deg)' if (use_corner_filter or filter_type == 'optnavi_ctrl') else 'Disabled (單級直出無串聯)'}\n")
-        f.write(f"#   4. SQUAL_&_Textureless_Gate: {'CSBC 純淨微塵能量檢測 + 無紋理慣性滑行 (Coasting)' if fpn_mode == 'csbc' else f'3x3 Laplacian Variance (閾值={squal_th_val}, ZNCC_Coast={args.zncc_coast_th})'}\n")
-        f.write(f"#   5. Correlation_Surface: {'CSBC 去靜態偏置協方差曲面' if fpn_mode == 'csbc' else 'ZNCC 面積補償相關曲面'} (搜尋半徑={search_radius}, {search_candidates} 點, CorrMAC~={corr_macs_per_frame}/frame)\n")
+        f.write(f"#   4. SQUAL_&_Textureless_Gate: {'CSBC 純淨微塵能量檢測 + 無紋理慣性滑行 (Coasting)' if fpn_mode == 'csbc' else f'3x3 Laplacian Variance (閾值={squal_th_val})'}\n")
+        f.write(f"#   5. Correlation_Surface: {'CSBC 去靜態偏置協方差曲面' if fpn_mode == 'csbc' else '面積補償去均值互協方差 (Pure Cross-Correlation)'} (搜尋半徑={search_radius}, {search_candidates} 點, CorrMAC~={corr_macs_per_frame}/frame)\n")
         f.write(f"#   6. Trajectory_Predictor: {args.predictor.upper()} (max_phys_v={max_phys_v}, max_accel={args.max_accel}, coast_decay={args.coast_decay}, numeric={args.numeric_mode})\n")
         f.write(f"#   7. Subpixel_Interpolation: {'定點數無除法 xDivision2 (' + args.fixed_subpixel + ', 1/32 px)' if args.numeric_mode == 'fixed' else '解析解 2D 橢圓拋物面峰值擬合 (+ 安全1D退避, 1/32 px)'}\n")
         f.write(f"# HARDWARE_RESOURCE: Line_Buffer={hw_specs['line_buffers']} 條 (視窗高={hw_specs['win_rows']}列, 節省 {hw_specs['sram_savings_pct']:.1f}%), FPN_Memory={fpn_mem_bytes} Bytes (節省 {fpn_mem_saving_pct:.1f}%), Filter={hw_specs['macs_per_pix']} MAC/pix, Corr={corr_macs_per_frame} MAC/frame\n")
