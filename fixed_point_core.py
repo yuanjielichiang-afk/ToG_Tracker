@@ -54,7 +54,7 @@ def load_tracker_cfg(cfg_path):
             elif k in (
                 "RawShrinkBit", "FeatureBits", "FeatureShift", "CornerFlatBias",
                 "SearchRadius", "CoastDecayInterval", "CoastSharpThdQ8", "CoastExitCount",
-                "CsbcAdaptShift", "CsbcWarmupMin", "CsbcScanLagsPerFrame",
+                "CsbcAdaptShift", "CsbcWarmupMin", "CsbcScanLagsPerFrame", "ZeroAnchorInitSamples",
                 "DeskEnterVarQ8", "DeskEnterMinQuadAct", "GlassEnterCoreE", "SurfaceDebounce",
                 "SupJtrMode", "SupJtrInThdQ8", "SupJtrOutThdQ8", "SupJtrInCount",
                 "HysterMode", "HysterStepThdQ8", "HysterDiagMinLenQ8",
@@ -484,7 +484,7 @@ class FixedPointTracker:
                  ae_scalar_mode='none', bg_cal_level=None,
                  online_csbc_mode='off', csbc_decorr_px=24.0,
                  csbc_adapt_shift=6, csbc_warmup_min=6, csbc_max_lag=4,
-                 csbc_scan_lags_per_frame=0,
+                 csbc_scan_lags_per_frame=0, zero_anchor_init_samples=1,
                  surface_mode='manual', initial_surface='glass',
                  desk_enter_var_q8=350000, desk_enter_min_quad_act=140,
                  desk_enter_sat_pix=12,
@@ -516,8 +516,22 @@ class FixedPointTracker:
         self.csbc_adapt_shift = int(csbc_adapt_shift)
         self.csbc_warmup_min = int(csbc_warmup_min)
         self.csbc_scan_lags_per_frame = max(0, int(csbc_scan_lags_per_frame))
+        self.zero_anchor_init_samples = max(1, int(zero_anchor_init_samples))
+        self.bs_valid = False
+        self.cold_blind_frames = 0
+        self._init_calib_ref_var_q8 = 0
+        self.tl_csbc_updates = 0
+        self.tl_csbc_rejected = 0
 
-        if self.online_csbc_mode == 'cold' and static_bias_table_q8 is None:
+        if self.online_csbc_mode == 'zero_anchor_cold':
+            L = int(csbc_max_lag)
+            self.static_bias_table_q8 = np.zeros((2 * L + 1, 2 * L + 1), dtype=np.int32)
+            self.csbc_max_lag = L
+            self.base_bs00_q8 = 0
+            self.csbc_bs00_q8 = 1
+            self.csbc_state = 'INIT_CALIB'
+            self.bs_valid = False
+        elif self.online_csbc_mode == 'cold' and static_bias_table_q8 is None:
             L = int(csbc_max_lag)
             self.static_bias_table_q8 = np.zeros((2 * L + 1, 2 * L + 1), dtype=np.int32)
             self.csbc_max_lag = L
@@ -529,6 +543,7 @@ class FixedPointTracker:
             self.csbc_max_lag = (self.static_bias_table_q8.shape[0] - 1) // 2
             self.base_bs00_q8 = max(1, int(self.static_bias_table_q8[self.csbc_max_lag, self.csbc_max_lag]))
             self.csbc_bs00_q8 = self.base_bs00_q8
+            self.bs_valid = True
             if self.online_csbc_mode == 'adapt':
                 self.csbc_state = 'ADAPT'
             elif self.online_csbc_mode == 'cold':
@@ -541,7 +556,7 @@ class FixedPointTracker:
             self.base_bs00_q8 = 0
             self.csbc_bs00_q8 = 0
             self.csbc_state = 'OFF'
-            if self.online_csbc_mode != 'cold':
+            if self.online_csbc_mode not in ('cold', 'zero_anchor_cold'):
                 self.online_csbc_mode = 'off'
 
         self.bg_cal_level = int(bg_cal_level) if bg_cal_level is not None and int(bg_cal_level) > 0 else 0
@@ -567,6 +582,7 @@ class FixedPointTracker:
         self.csbc_obs_buf = np.zeros((_scan_side, _scan_side), dtype=np.int32)
         self._frame_csbc_scan_evals = 0
         self.max_corr_evals_per_frame = 0
+        self.max_steady_corr_evals_per_frame = 0
 
         # 狀態變數全部以 Q.8 (1/256 px) 整數表示，避免慢速滑行累積捨去誤差
         self.max_phys_v_q8 = int(round(max_phys_v * 256.0))
@@ -699,7 +715,9 @@ class FixedPointTracker:
             self.static_bias_table_q8 = self._glass_bias_table_q8
             if self.static_bias_table_q8 is not None:
                 self.csbc_max_lag = (self.static_bias_table_q8.shape[0] - 1) // 2
-                if self.online_csbc_mode == 'cold' and self.csbc_warmup_done_frame < 0:
+                if (self.online_csbc_mode == 'cold' and self.csbc_warmup_done_frame < 0) or (
+                    self.online_csbc_mode == 'zero_anchor_cold' and (not self.bs_valid)
+                ):
                     self.base_bs00_q8 = 0
                     self._update_csbc_thresholds(1)
                 else:
@@ -970,12 +988,219 @@ class FixedPointTracker:
         self.csbc_scan_idx = 0
         self.csbc_obs_buf.fill(0)
 
-    def _update_online_csbc_fsm(self, cur_frame, frame_idx, fdx_q8, fdy_q8, is_coasting):
+    def on_lift_land(self):
+        """
+        真實產品生命週期介面 — 抬起滑鼠再放下 (Lift-off -> Land):
+        重置 ref_frame 與追蹤瞬態並中斷未完成的 TL 分時掃描，但完整保留 B_S 與 bs_valid，實現落地 0 延遲。
+        """
+        self.ref_frame = None
+        self.ref_idx = -1
+        self.ref_bg_level = 0
+        self.last_dx_q8 = 0
+        self.last_dy_q8 = 0
+        self.vx_q8 = 0
+        self.vy_q8 = 0
+        self.consec_coast = 0
+        self.in_coasting = False
+        self.coast_recover_cnt = 0
+        self.csbc_scan_active = False
+        self.csbc_scan_idx = 0
+        self.csbc_obs_buf.fill(0)
+
+    def on_sleep_wake(self, deep_sleep=False):
+        """
+        真實產品生命週期介面 — 休眠喚醒 (Light Sleep vs Deep Sleep):
+          - deep_sleep=False (Light Sleep): 假設 123B B_S 置於 Retention Reg，保留 B_S 與 bs_valid，喚醒 0 延遲。
+          - deep_sleep=True  (Deep Sleep) : 全斷電清空 B_S 與 bs_valid=False，喚醒後重新執行冷啟動。
+        """
+        self.on_lift_land()
+        if deep_sleep and self.static_bias_table_q8 is not None:
+            self.static_bias_table_q8.fill(0)
+            self.base_bs00_q8 = 0
+            self.csbc_bs00_q8 = 1
+            self._update_csbc_thresholds(1)
+            self.bg_cal_level = 0
+            self.inv_bg_cal_q24 = 0
+            self.bs_valid = False
+            self.csbc_updates = 0
+            self.csbc_rejected = 0
+            self.tl_csbc_updates = 0
+            self.tl_csbc_rejected = 0
+            self.csbc_warmup_done_frame = -1
+            self.cold_blind_frames = 0
+            self._init_calib_ref_var_q8 = 0
+            if self.online_csbc_mode == 'zero_anchor_cold':
+                self.csbc_state = 'INIT_CALIB'
+            elif self.online_csbc_mode == 'cold':
+                self.csbc_state = 'COLD_WARMUP'
+
+    def _step_zero_anchor_init_calib(self, cur_frame, frame_idx, cur_raw_var_q8):
+        """
+        方案 B 階段一 (INIT_CALIB, 0 Anchor SRAM):
+        在玻璃模式且 bs_valid == False 時，凍結現有 ref_frame 當暫時錨點並將輸出壓為 (0, 0)。
+        偵測使用者滑動去相關並通過對稱閘門後，寫入初始 B_S 與 bg_cal_level；
+        集滿 zero_anchor_init_samples 筆即設 bs_valid=True 並立刻將 ref_frame 歸還正常追蹤。
+        """
+        L = self.csbc_max_lag
+        side = 2 * L + 1
+        total_lags = side * side
+        self.csbc_state = 'INIT_CALIB'
+        self.cold_blind_frames += 1
+
+        if (frame_idx - self.ref_idx) >= 15:
+            obs00 = self.eval_cov_fixed_q8(self.ref_frame, cur_frame, 0, 0, apply_csbc=False)
+            min_var = min(self._init_calib_ref_var_q8, int(cur_raw_var_q8))
+            if obs00 > 0 and obs00 < rrshift(min_var * 192, 8):
+                obs, is_clean_peak_sym = self._compute_sym_csbc_obs(
+                    self.ref_frame, cur_frame, self.ref_bg_level, self.cur_bg_level, return_quality=True
+                )
+                self._frame_csbc_scan_evals += total_lags
+                if is_clean_peak_sym:
+                    if self.csbc_updates == 0:
+                        if self.ae_scalar_mode == 'raw_sum' and self.bg_cal_level <= 0 and self.ref_bg_level > 0:
+                            self.bg_cal_level = self.ref_bg_level
+                            self.inv_bg_cal_q24 = compute_inv_q24(self.bg_cal_level)
+                            if self.cur_bg_level > 0:
+                                ra = rrshift(self.bg_cal_level * compute_inv_q24(self.ref_bg_level), 16)
+                                rc2 = rrshift(self.bg_cal_level * compute_inv_q24(self.cur_bg_level), 16)
+                                inv_sc_q8 = max(64, min(1024, rrshift(ra * rc2, 8)))
+                                obs = rrshift_arr(obs.astype(np.int64) * inv_sc_q8, 8).astype(np.int32)
+                        self.static_bias_table_q8[:] = obs
+                        self.base_bs00_q8 = max(1, int(self.static_bias_table_q8[L, L]))
+                        self._update_csbc_thresholds(self.base_bs00_q8)
+                        self.csbc_updates += 1
+                    else:
+                        obs00_sym = int(obs[L, L])
+                        if 0 < obs00_sym <= ((self.base_bs00_q8 * 3) >> 1):
+                            self.static_bias_table_q8[:] = self.static_bias_table_q8 + rrshift_arr(
+                                obs - self.static_bias_table_q8, 1
+                            )
+                            self.base_bs00_q8 = max(1, int(self.static_bias_table_q8[L, L]))
+                            self._update_csbc_thresholds(self.base_bs00_q8)
+                            self.csbc_updates += 1
+                        else:
+                            self.csbc_rejected += 1
+
+                    # 刷新凍結的 ref_frame（或歸還給正常追蹤）
+                    self.ref_frame = cur_frame
+                    self.ref_idx = frame_idx
+                    self.ref_bg_level = self.cur_bg_level
+                    self._init_calib_ref_var_q8 = int(cur_raw_var_q8)
+                    self.last_dx_q8 = 0
+                    self.last_dy_q8 = 0
+                    self.vx_q8 = 0
+                    self.vy_q8 = 0
+
+                    if self.csbc_updates >= self.zero_anchor_init_samples:
+                        self.bs_valid = True
+                        self.csbc_state = 'TL_ADAPT'
+                        if self.csbc_warmup_done_frame < 0:
+                            self.csbc_warmup_done_frame = frame_idx
+                        return True
+        return False
+
+    def _update_zero_anchor_tl_adapt(self, cur_frame, frame_idx, raw_energy_ok, tl_ref_frame, tl_ref_bg, tl_ref_idx):
+        """
+        方案 B 階段二 (TL_ADAPT, 0 Anchor SRAM):
+        嚴格套用兩道防污染閘門:
+          1. 僅限純低能量 TL 幀觸發 (not raw_energy_ok，即 best_score < th_coast_sc 或 cur_var < th_coast_var；
+             嚴禁在 raw_energy_ok 且僅由 sharp_rej 觸發的滑行幀執行，避免將微塵學進 B_S)
+          2. 非靜止保護 (|vx_q8| + |vy_q8| > 0) 且確保跨幀 (tl_ref_idx != frame_idx)
+        支援跨多次 TL 區段的跨幀分時掃描 (CsbcScanLagsPerFrame = K)，離開 TL 時保留 csbc_obs_buf 與進度。
+        """
+        if (not self.bs_valid) or self.static_bias_table_q8 is None or tl_ref_frame is None:
+            return
+        if tl_ref_idx == frame_idx:
+            return
+        # 閘門 1: 僅純低能量 TL 幀 (排除 sharp_rej)；閘門 2: 非靜止
+        if raw_energy_ok or (abs(self.vx_q8) + abs(self.vy_q8) == 0):
+            return
+
+        L = self.csbc_max_lag
+        side = 2 * L + 1
+        total_lags = side * side
+        self.csbc_state = 'TL_ADAPT'
+
+        if self.csbc_scan_lags_per_frame > 0:
+            if not self.csbc_scan_active:
+                self.csbc_scan_active = True
+                self.csbc_scan_idx = 0
+                if self.csbc_obs_buf.shape != (side, side):
+                    self.csbc_obs_buf = np.zeros((side, side), dtype=np.int32)
+                else:
+                    self.csbc_obs_buf.fill(0)
+
+            use_ae_norm = (
+                self.ae_scalar_mode == 'raw_sum'
+                and self.bg_cal_level > 0
+                and tl_ref_bg > 0
+                and self.cur_bg_level > 0
+            )
+            if use_ae_norm:
+                ra = rrshift(self.bg_cal_level * compute_inv_q24(tl_ref_bg), 16)
+                rc2 = rrshift(self.bg_cal_level * compute_inv_q24(self.cur_bg_level), 16)
+                inv_sc_q8 = max(64, min(1024, rrshift(ra * rc2, 8)))
+            else:
+                inv_sc_q8 = 256
+
+            for _ in range(self.csbc_scan_lags_per_frame):
+                if self.csbc_scan_idx >= total_lags:
+                    break
+                row = self.csbc_scan_idx // side
+                col = self.csbc_scan_idx % side
+                dy = row - L
+                dx = col - L
+                val = self.eval_cov_fixed_q8(tl_ref_frame, cur_frame, dx, dy, apply_csbc=False)
+                if use_ae_norm:
+                    val = rrshift(int(val) * inv_sc_q8, 8)
+                self.csbc_obs_buf[row, col] = int(val)
+                self.csbc_scan_idx += 1
+                self._frame_csbc_scan_evals += 1
+
+            if self.csbc_scan_idx < total_lags:
+                return
+
+            raw_obs = self.csbc_obs_buf
+            origin_val = int(raw_obs[L, L])
+            asym = int(np.max(np.abs(raw_obs - raw_obs[::-1, ::-1])))
+            is_clean_peak_sym = (origin_val > 0) and (origin_val >= int(np.max(raw_obs))) and (asym < (origin_val >> 1))
+            obs = rrshift_arr(raw_obs + raw_obs[::-1, ::-1], 1).astype(np.int32)
+            self.csbc_scan_active = False
+            self.csbc_scan_idx = 0
+            self.csbc_obs_buf.fill(0)
+        else:
+            obs, is_clean_peak_sym = self._compute_sym_csbc_obs(
+                tl_ref_frame, cur_frame, tl_ref_bg, self.cur_bg_level, return_quality=True
+            )
+            self._frame_csbc_scan_evals += total_lags
+
+        obs00 = int(obs[L, L])
+        b00 = max(1, int(self.static_bias_table_q8[L, L]))
+        if (not is_clean_peak_sym) or obs00 < (b00 >> 1) or obs00 > ((b00 * 3) >> 1):
+            self.csbc_rejected += 1
+            self.tl_csbc_rejected += 1
+        else:
+            lim = max(256, b00 >> 3)
+            diff = np.clip(obs - self.static_bias_table_q8, -lim, lim)
+            self.static_bias_table_q8[:] = self.static_bias_table_q8 + rrshift_arr(diff, self.csbc_adapt_shift)
+            self.base_bs00_q8 = max(1, int(self.static_bias_table_q8[L, L]))
+            if self.ae_scalar_mode == 'none':
+                self._update_csbc_thresholds(self.base_bs00_q8)
+            self.csbc_updates += 1
+            self.tl_csbc_updates += 1
+
+    def _update_online_csbc_fsm(self, cur_frame, frame_idx, fdx_q8, fdy_q8, is_coasting,
+                                raw_energy_ok=True, tl_ref_frame=None, tl_ref_bg=0, tl_ref_idx=-1):
         """
         線上因果 CSBC 自校準狀態機 (僅於位移去相關後取樣，完全不依賴未來幀且 0% 靜止污染)
         回傳 True 表示 COLD_WARMUP 首筆初始化重置了參考幀。
         """
         if self.online_csbc_mode == 'off' or self.static_bias_table_q8 is None:
+            return False
+        if self.online_csbc_mode == 'zero_anchor_cold':
+            self._update_zero_anchor_tl_adapt(
+                cur_frame, frame_idx, raw_energy_ok, tl_ref_frame, tl_ref_bg, tl_ref_idx
+            )
             return False
 
         L = self.csbc_max_lag
@@ -1194,7 +1419,13 @@ class FixedPointTracker:
                 self.surface_debounce_cnt = 0
                 self.surface_switches += 1
                 self.stats['keyframe_updates'] += 1
-                if self.online_csbc_mode != 'off':
+                if self.online_csbc_mode == 'zero_anchor_cold':
+                    if not self.bs_valid:
+                        self._init_calib_ref_var_q8 = self.eval_cov_fixed_q8(new_ref, new_ref, 0, 0, apply_csbc=False)
+                        self.csbc_state = 'INIT_CALIB'
+                    else:
+                        self.csbc_state = 'TL_ADAPT'
+                elif self.online_csbc_mode != 'off':
                     self._refresh_csbc_anchor(new_ref, frame_idx)
                 return True
         return False
@@ -1220,28 +1451,76 @@ class FixedPointTracker:
             self.ref_bg_level = self.cur_bg_level
             if (
                 self.static_bias_table_q8 is not None
-                and self.online_csbc_mode != 'cold'
+                and self.online_csbc_mode not in ('cold', 'zero_anchor_cold')
                 and self.bg_cal_level <= 0
                 and self.cur_bg_level > 0
             ):
                 self.bg_cal_level = self.cur_bg_level
                 self.inv_bg_cal_q24 = compute_inv_q24(self.bg_cal_level)
-            if self.online_csbc_mode != 'off':
+            if self.online_csbc_mode == 'zero_anchor_cold':
+                if not self.bs_valid:
+                    self._init_calib_ref_var_q8 = self.eval_cov_fixed_q8(cur_frame, cur_frame, 0, 0, apply_csbc=False)
+            elif self.online_csbc_mode != 'off':
                 self._refresh_csbc_anchor(cur_frame, frame_idx)
             return {
                 'frame': frame_idx,
-                'est_x': 0.0,
-                'est_y': 0.0,
+                'est_x': self.out_global_x_q8 / 256.0,
+                'est_y': self.out_global_y_q8 / 256.0,
                 'est_dx': 0.0,
                 'est_dy': 0.0,
-                'pred_x': 0.0,
-                'pred_y': 0.0,
+                'pred_x': self.global_x_q8 / 256.0,
+                'pred_y': self.global_y_q8 / 256.0,
                 'score': 0,
                 'squal': 0.0,
                 'ref_idx': self.ref_idx,
                 'int_peak': None,
                 'kf_updated': False,
             }
+
+        # 方案 B (zero_anchor_cold) 階段一：在玻璃模式且 bs_valid == False 時借用 ref_frame 建初始表
+        if (
+            self.online_csbc_mode == 'zero_anchor_cold'
+            and self.static_bias_table_q8 is not None
+            and (not self.bs_valid)
+        ):
+            cur_raw_var_q8 = self.eval_cov_fixed_q8(cur_frame, cur_frame, 0, 0, apply_csbc=False)
+            # 先檢核 Stage D 表面切換：若放在滑鼠墊上開機，立即切入 desk 模式 0 延遲追蹤
+            if not self._check_auto_surface_switch(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
+                kf_upd = self._step_zero_anchor_init_calib(cur_frame, frame_idx, cur_raw_var_q8)
+                if self._frame_csbc_scan_evals > self.max_corr_evals_per_frame:
+                    self.max_corr_evals_per_frame = self._frame_csbc_scan_evals
+                inv256 = 1.0 / 256.0
+                return {
+                    'frame': frame_idx,
+                    'est_x': self.out_global_x_q8 * inv256,
+                    'est_y': self.out_global_y_q8 * inv256,
+                    'est_dx': 0.0,
+                    'est_dy': 0.0,
+                    'pred_x': self.global_x_q8 * inv256,
+                    'pred_y': self.global_y_q8 * inv256,
+                    'score': 0,
+                    'squal': 0.0,
+                    'ref_idx': self.ref_idx,
+                    'int_peak': None,
+                    'kf_updated': kf_upd,
+                }
+            else:
+                # 剛切至 desk 模式：立即以 desk ref_frame 回傳本幀 (下一幀即正常追蹤)
+                inv256 = 1.0 / 256.0
+                return {
+                    'frame': frame_idx,
+                    'est_x': self.out_global_x_q8 * inv256,
+                    'est_y': self.out_global_y_q8 * inv256,
+                    'est_dx': 0.0,
+                    'est_dy': 0.0,
+                    'pred_x': self.global_x_q8 * inv256,
+                    'pred_y': self.global_y_q8 * inv256,
+                    'score': 0,
+                    'squal': 0.0,
+                    'ref_idx': self.ref_idx,
+                    'int_peak': None,
+                    'kf_updated': True,
+                }
 
         # AE 純量連動：每幀以純整數縮放自相關與滑行/KF門檻 (僅當基準表已建立時生效)
         if self.ae_scalar_mode == 'raw_sum' and self.bg_cal_level > 0 and self.base_bs00_q8 > 0:
@@ -1356,6 +1635,10 @@ class FixedPointTracker:
             self.last_dx_q8 = dx_q8
             self.last_dy_q8 = dy_q8
 
+            tl_ref_frame = self.ref_frame
+            tl_ref_bg = self.ref_bg_level
+            tl_ref_idx = self.ref_idx
+
             dist2_q16 = self.last_dx_q8 * self.last_dx_q8 + self.last_dy_q8 * self.last_dy_q8
             if (dist2_q16 >= self.kf_d2_q16 and cur_var_q8 >= self.th_kf_var_q8) or (dist2_q16 >= self.max_d2_q16):
                 self.ref_frame = cur_frame
@@ -1369,7 +1652,10 @@ class FixedPointTracker:
             # Stage D 多材質切換檢核; 若未切換再執行 Stage C 線上 CSBC 更新
             if self._check_auto_surface_switch(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
                 kf_updated = True
-            elif self._update_online_csbc_fsm(cur_frame, frame_idx, fdx_q8, fdy_q8, is_coasting):
+            elif self._update_online_csbc_fsm(
+                cur_frame, frame_idx, fdx_q8, fdy_q8, is_coasting,
+                raw_energy_ok=raw_energy_ok, tl_ref_frame=tl_ref_frame, tl_ref_bg=tl_ref_bg, tl_ref_idx=tl_ref_idx
+            ):
                 kf_updated = True
         else:
             # 非 CSBC 路徑 (如 4-bit Corner3x3 滑鼠墊): 0 乘法/0 除法協方差匹配
@@ -1425,6 +1711,8 @@ class FixedPointTracker:
         frame_corr_evals = (side * side) + self._frame_csbc_scan_evals
         if frame_corr_evals > self.max_corr_evals_per_frame:
             self.max_corr_evals_per_frame = frame_corr_evals
+        if frame_corr_evals > self.max_steady_corr_evals_per_frame:
+            self.max_steady_corr_evals_per_frame = frame_corr_evals
 
         # 輸出後處理 (OptNavi Jitter Suppression + Hysteresis; 預設關閉時 out==raw 完全位元相等)
         out_dx_q8, out_dy_q8 = self.post_proc.process(fdx_q8, fdy_q8, self.vx_q8, self.vy_q8)
@@ -1490,9 +1778,14 @@ class FixedPointTracker:
             'csbc_state': self.csbc_state,
             'csbc_updates': self.csbc_updates,
             'csbc_rejected': self.csbc_rejected,
+            'tl_csbc_updates': self.tl_csbc_updates,
+            'tl_csbc_rejected': self.tl_csbc_rejected,
+            'bs_valid': self.bs_valid,
+            'cold_blind_frames': self.cold_blind_frames,
             'csbc_warmup_done_frame': self.csbc_warmup_done_frame,
             'csbc_scan_lags_per_frame': self.csbc_scan_lags_per_frame,
             'max_corr_evals_per_frame': self.max_corr_evals_per_frame,
+            'max_steady_corr_evals_per_frame': self.max_steady_corr_evals_per_frame,
             'ae_scale_min_q8': self.ae_scale_min_q8,
             'ae_scale_max_q8': self.ae_scale_max_q8,
             'final_bs00_q8': final_bs00,

@@ -5,14 +5,14 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + Float/Fixed Pure Cross-Correlation 1:1 統一 + 跨幀分時掃描線上 CSBC (`CsbcScanLagsPerFrame`, `K=0` Burst / `K>=1` TimeSlice) + Fixed `optnavi_ctrl_int`/`corner3x3` 嚴格檢查全數驗證通過（全程 `0 Overflow`）**。
-- **基準 Commit**：基於 `ed5a60a`（本次將自動提交 `tracker_core.py`、`fixed_point_core.py`、`cfg/tog_tracker.cfg`、`run_normal_mode.py` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + 方案 A (`cold` + `K=2` TimeSlice) vs 方案 B (`zero_anchor_cold`, 0 NVM + 0 Anchor SRAM + 生命週期 API) 完整對照與壓力測試全數完成（全程 `0 Overflow`）**。
+- **基準 Commit**：基於 `e178222`（本次將自動提交 `fixed_point_core.py`、`cfg/tog_tracker.cfg`、`run_normal_mode.py` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
-  - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（新增 `CsbcScanLagsPerFrame : 0` 支援分時掃描切換；預設保留 `0=Burst`）。
-  - [`fixed_point_core.py`](fixed_point_core.py)：Bit-True 純整數引擎（新增 `CsbcScanLagsPerFrame` 跨幀分時掃描線上 CSBC 狀態機與逐 lag 即時 AE 正規化、統計 `max_corr_evals_per_frame`；支援 `bandpass3x7` / `optnavi_ctrl` / `corner3x3` 並對未知濾波器拋 `ValueError`）。
+  - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（新增 `ZeroAnchorInitSamples : 1` 與 `OnlineCsbcMode` 支援 `zero_anchor_cold`；預設維持 `off` 不破壞既有腳本）。
+  - [`fixed_point_core.py`](fixed_point_core.py)：Bit-True 純整數引擎（新增 `online_csbc_mode='zero_anchor_cold'` 兩階段狀態機 `INIT_CALIB` + `TL_ADAPT`、生命週期介面 `on_lift_land()` / `on_sleep_wake(deep_sleep)`、以及 `CsbcScanLagsPerFrame` 跨幀分時掃描）。
   - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（全面統一為 **Pure Cross-Correlation** 面積補償去均值互協方差，移除 ZNCC 與廢棄 `zncc_coast_th`，與 Fixed 達成 1:1 數學對照）。
-  - [`run_normal_mode.py`](run_normal_mode.py)：新增 `--csbc-scan-lags` CLI、更新 CSV 標頭為 Pure Cross-Correlation、支援 `--filter corner3x3`、`--out-root`、`64×64 = Leo (12,12,40,40)` 自動 ROI。
+  - [`run_normal_mode.py`](run_normal_mode.py)：`--csbc-online` 新增 `zero_anchor_cold`、支援 `--csbc-scan-lags`、`--filter corner3x3`、`--out-root`、`64×64 = Leo (12,12,40,40)` 自動 ROI。
   - [`run_ablation.bat`](run_ablation.bat)：一鍵執行 `fpn / filter / numeric / stagec / coast / postproc / surface / all` 七大軸線消融實驗（固定輸出至 `ablation_output\`）。
 
 ---
@@ -34,6 +34,13 @@
 ---
 
 ## 3. 最新基準測試關鍵數據（全程 `Overflow = 0`）
+- **0 NVM 方案 A (`cold, K=2`, `2.36~2.91 KB` SRAM) vs 方案 B (`zero_anchor_cold`, `1.34~1.62 KB` SRAM) A/B 實測**：
+  - `Clean_1.0ips (Normal)`：方案 A `Glb = 28.52 px, Rad = 12.16 px, cos = 0.9991`（穩態峰值 `11` 次/幀）；方案 B (`n=1, K=0/2`) `Glb = 156.94 / 192.92 px, cos = 0.9982 / 0.9920`（移動後僅 `18 幀` 建表，但單筆初始表在大空洞易脫軌）。
+  - `Clean_1.0ips (AE_Step ±25%)`：方案 A `Glb = 23.44 px, cos = 0.9989`；方案 B (`n=2, K=2`) `Glb = 26.91 px, cos = 0.9971`（`n=1` 仍為 `239.77 px`）。
+  - `Clean_0.1ips-2`：方案 A `Glb = 84.03 px, cos = 0.9993` vs 方案 B `Glb = 166.07 ~ 521.39 px`。
+  - `Dirty_0.1ips-1` / `Leo_1.0in_4ips`：方案 A `Rad = 7.45 / 52.58 px` 全面優於方案 B（`Dirty n=1` 可用 `17.34 px`，但 `n=2` 盲區暴增至 `4,755` 幀；`Leo` 方案 B `Rad = 115~195 px`）。
+  - **產品生命週期驗證（方案 B 全 PASS）**：靜止 300 幀 `±1 LSB` 雜訊 `upd = 0`（零污染）；Lift / Light Sleep 保留 `123 B` `B_S` 實現 **0 延遲恢復**；Deep Sleep 清空後移動段僅 **`18 幀`（`@2kHz = 9 ms`）**重暖機；`SurfaceMode=auto` 滑鼠墊開機直接走 `desk` 0 延遲、切進玻璃才觸發一次 `INIT_CALIB`。
+  - **PM 決策建議**：在 0 NVM 前提下，主力 ToG SKU **強烈建議定案方案 A（保留 1 KB `anchor_feat` + `cold` + `K=2`）**；方案 B 僅適合極低成本、對乾淨玻璃精度要求較寬鬆之 SKU。
 - **Float vs Fixed Pure Cross-Correlation 1:1 對齊實測**：
   - `Clean_1.0ips-1 (csbc)`：Float vs Fixed 逐幀 `RMSE = 2.44 px`（`R=398.64` vs `398.29 px`，`Global_RMSE = 26.08` vs `26.14 px`）。
   - `14_鋸齒不對稱(白鼠墊NG) (40×40, none)`：Float vs Fixed 逐幀 `RMSE = 0.08 px`（終點 `(17.97, 6.38)` vs `(17.97, 6.44)`）。

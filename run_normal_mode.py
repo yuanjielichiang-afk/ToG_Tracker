@@ -392,8 +392,8 @@ def main():
                         help="定點數無除法次像素演算法 (xDivision2 2D橢圓拋物面 或 OptNavi 3x3)")
     parser.add_argument("--ae-scalar", default="none", choices=["none", "raw_sum"],
                         help="Stage C 零像素增益 AE 純量 B_S 連動模式 (none=關閉, raw_sum=複用AE總和純量縮放B_S與門檻)")
-    parser.add_argument("--csbc-online", default="off", choices=["off", "adapt", "cold"],
-                        help="Stage C 線上因果 CSBC 自校準狀態機 (off=離線靜態表, adapt=種子+移動自適應微調, cold=零種子冷開機)")
+    parser.add_argument("--csbc-online", default="off", choices=["off", "adapt", "cold", "zero_anchor_cold"],
+                        help="Stage C 線上因果 CSBC 自校準狀態機 (off=離線靜態表, adapt=種子+移動自適應, cold=Full Anchor 盲冷開機, zero_anchor_cold=0 Anchor 借用ref_feat冷啟動+TL分時微調)")
     parser.add_argument("--csbc-seed", default=None,
                         help="Stage C 外部跨表面出廠種子 .raw 路徑 (僅 --numeric-mode fixed 時使用)")
     parser.add_argument("--csbc-scan-lags", type=int, default=0,
@@ -605,8 +605,8 @@ def main():
                 subpixel_mode=args.fixed_subpixel,
             )
             max_lag_csbc = max(4, search_radius + 3)
-            if args.csbc_online == 'cold':
-                print("[1/3] 啟動 Stage C 零種子線上盲冷啟動 CSBC 狀態機 (初始 B_S=0, AE 純量連動=" + args.ae_scalar.upper() + ")...")
+            if args.csbc_online in ('cold', 'zero_anchor_cold'):
+                print(f"[1/3] 啟動 Stage C 零種子線上盲冷啟動 CSBC 狀態機 (mode={args.csbc_online}, 初始 B_S=0, AE 純量連動={args.ae_scalar.upper()})...")
                 static_bias_table = None
                 bg_cal_level = None
             elif args.csbc_seed:
@@ -686,6 +686,7 @@ def main():
             csbc_adapt_shift=cfg_dict.get("CsbcAdaptShift", 6),
             csbc_warmup_min=cfg_dict.get("CsbcWarmupMin", 6),
             csbc_scan_lags_per_frame=args.csbc_scan_lags,
+            zero_anchor_init_samples=cfg_dict.get("ZeroAnchorInitSamples", 1),
             surface_mode=args.surface_mode,
             initial_surface=cfg_dict.get("InitialSurface", "glass"),
             desk_enter_var_q8=cfg_dict.get("DeskEnterVarQ8", 350000),
