@@ -798,7 +798,9 @@ def main():
             f.write(
                 f"# FIXED_POINT_STATS: bits={fp_stats['feature_bits']}b>>{fp_stats['feature_shift']}, subpixel={fp_stats['subpixel_mode']}, "
                 f"overflow={fp_stats['overflow_count']}, sat_rate={fp_stats['feature_sat_rate_pct']:.4f}%, "
-                f"max_filt_acc={fp_stats['max_filter_acc']}, max_corr_acc={fp_stats['max_corr_acc']}, fb1d={fp_stats['subpel_fallback_1d_count']}, "
+                f"max_filt_acc={fp_stats['max_filter_acc']}, max_corr_acc={fp_stats['max_corr_acc']}, "
+                f"max_subpel_det={fp_stats['max_subpel_det']}, max_corr_evals={fp_stats['max_corr_evals_per_frame']}, "
+                f"fb1d={fp_stats['subpel_fallback_1d_count']}, "
                 f"ae_scalar={fp_stats['ae_scalar_mode']}, csbc_online={fp_stats['online_csbc_mode']}, state={fp_stats['csbc_state']}, "
                 f"csbc_upd={fp_stats['csbc_updates']}, csbc_rej={fp_stats['csbc_rejected']}, warm_frame={fp_stats['csbc_warmup_done_frame']}, "
                 f"ae_scale_q8=[{fp_stats['ae_scale_min_q8']},{fp_stats['ae_scale_max_q8']}], "
@@ -1017,7 +1019,7 @@ def main():
     print(f"  Stage A 預測統計  : PP中心命中={diag['pp_center_hit_pct']:.1f}%, 觸邊={diag['border_hit_pct']:.1f}% (重取樣={diag['recenter_frames']}), TL滑行={diag['coast_ratio_pct']:.1f}%, Ref換幀={diag['keyframe_updates']}, 突波鉗位={diag['spike_clamped_frames']}")
     print(f"  相關搜尋估算算力  : r={search_radius} ({search_candidates} 點), CorrMAC ~ {corr_macs_per_frame}/frame")
     if fp_stats is not None:
-        print(f"  Stage B 定點統計  : {fp_stats['feature_bits']}b>>{fp_stats['feature_shift']} | Overflow={fp_stats['overflow_count']} | Sat={fp_stats['feature_sat_rate_pct']:.4f}% | MaxFiltAcc={fp_stats['max_filter_acc']} | MaxCorrAcc={fp_stats['max_corr_acc']} | FB1D={fp_stats['subpel_fallback_1d_count']}")
+        print(f"  Stage B 定點統計  : {fp_stats['feature_bits']}b>>{fp_stats['feature_shift']} | Overflow={fp_stats['overflow_count']} | Sat={fp_stats['feature_sat_rate_pct']:.4f}% | MaxFiltAcc={fp_stats['max_filter_acc']} | MaxCorrAcc={fp_stats['max_corr_acc']} | MaxDet={fp_stats['max_subpel_det']} | MaxCorrEvals={fp_stats['max_corr_evals_per_frame']} | FB1D={fp_stats['subpel_fallback_1d_count']}")
         print(f"  Stage C 自適應統計: AE={fp_stats['ae_scalar_mode']} scale=[{fp_stats['ae_scale_min_q8']}..{fp_stats['ae_scale_max_q8']}]/256 | CSBC={fp_stats['online_csbc_mode']} ({fp_stats['csbc_state']}) upd={fp_stats['csbc_updates']} rej={fp_stats['csbc_rejected']} warm={fp_stats['csbc_warmup_done_frame']} B00={fp_stats['final_bs00_q8']}")
         print(f"  Stage D 雙路徑統計: mode={fp_stats['surface_mode']}, active={fp_stats['active_surface']}, switches={fp_stats['surface_switches']}, glass_frames={fp_stats['glass_frames']}, desk_frames={fp_stats['desk_frames']}")
         print(f"  Coast Sharp防呆統計: sharp_thd={fp_stats['coast_sharp_thd_q8']}, exit_cnt={fp_stats['coast_exit_cnt']}, sharp_rej={fp_stats['coast_sharp_rejects']}, exit_hold={fp_stats['coast_exit_holds']}")

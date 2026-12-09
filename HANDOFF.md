@@ -5,14 +5,14 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + 方案 A (`cold` + `K=2` TimeSlice) vs 方案 B (`zero_anchor_cold`, 0 NVM + 0 Anchor SRAM + 生命週期 API) 完整對照與壓力測試全數完成（全程 `0 Overflow`）**。
-- **基準 Commit**：基於 `e178222`（本次將自動提交 `fixed_point_core.py`、`cfg/tog_tracker.cfg`、`run_normal_mode.py` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + RTL 硬體位寬與排程全面硬化（`subpel_parabolic_2d` CLZ `S13` 13×13 乘法 / `S28 det`、0 執行期通用除法 `compute_ratio_q8_fixed`、41 格中心對稱成對掃描 `123 B`、暖機分時 + Recenter 重疊點複用確保全生命週期 `<= 14` 次/幀、全域 `Overflow = 0` 監控）全數驗證通過**。
+- **基準 Commit**：基於 `b3c12ae`（本次將自動提交 `fixed_point_core.py`、`cfg/tog_tracker.cfg`、`run_normal_mode.py` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
-  - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（新增 `ZeroAnchorInitSamples : 1` 與 `OnlineCsbcMode` 支援 `zero_anchor_cold`；預設維持 `off` 不破壞既有腳本）。
-  - [`fixed_point_core.py`](fixed_point_core.py)：Bit-True 純整數引擎（新增 `online_csbc_mode='zero_anchor_cold'` 兩階段狀態機 `INIT_CALIB` + `TL_ADAPT`、生命週期介面 `on_lift_land()` / `on_sleep_wake(deep_sleep)`、以及 `CsbcScanLagsPerFrame` 跨幀分時掃描）。
-  - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（全面統一為 **Pure Cross-Correlation** 面積補償去均值互協方差，移除 ZNCC 與廢棄 `zncc_coast_th`，與 Fixed 達成 1:1 數學對照）。
-  - [`run_normal_mode.py`](run_normal_mode.py)：`--csbc-online` 新增 `zero_anchor_cold`、支援 `--csbc-scan-lags`、`--filter corner3x3`、`--out-root`、`64×64 = Leo (12,12,40,40)` 自動 ROI。
+  - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（已註記 `parabolic_2d` CLZ `S13`/13×13 乘法與 41 格對稱成對掃描 `123 B` 規格）。
+  - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型（0 通用除法器、13×13 次像素乘法 + `S28 det`、`S24` `B_S` / `S16` `vx,vy` / `S32` `sharp_req` / `S32/S40` `SQUAL` 全面溢位監控、41 格對稱成對掃描 `123 B` + 暖機分時 + Recenter 3~5 點補算 + `<= 14` 次/幀背壓排程）。
+  - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（全面統一為 **Pure Cross-Correlation** 面積補償去均值互協方差，與 Fixed 達成 1:1 數學對照）。
+  - [`run_normal_mode.py`](run_normal_mode.py)：終端機摘要與 CSV `# FIXED_POINT_STATS` 同步匯出 `max_subpel_det` 與 `max_corr_evals`；支援 `--csbc-online zero_anchor_cold`、`--csbc-scan-lags`、`--filter corner3x3`。
   - [`run_ablation.bat`](run_ablation.bat)：一鍵執行 `fpn / filter / numeric / stagec / coast / postproc / surface / all` 七大軸線消融實驗（固定輸出至 `ablation_output\`）。
 
 ---
@@ -34,6 +34,10 @@
 ---
 
 ## 3. 最新基準測試關鍵數據（全程 `Overflow = 0`）
+- **RTL 硬體硬化回歸（5 大資料集 9 組，全組 `Overflow = 0`、`0` 次執行期 `//` 除法、全生命週期 `MaxCorrEvals = 14 <= 14`、`MaxDet <= 66.86M < S28`）**：
+  - `Clean_1.0ips`：Offline `Glb = 18.75 px`（原 `18.99`）；`AE_Step ±25%` `Glb = 20.61 px`（原 `20.63`）；PlanA `cold K=2` `Glb = 38.70 px, cos = 0.9979`；PlanB `zero_a K=2` `Glb` 由 `192.92` 大幅改善至 **`80.65 px`**（`Rad = 10.33 px`, `MaxCorrEvals = 81 -> 14`）。
+  - `Dirty_0.1ips-1 (PlanA cold K=2)`：`Glb = 15.03 px, cos = 0.9501`；`Leo_1.0in_4ips (PlanA cold K=2)`：`cos` 提升至 `0.9658`（原 `0.9480`）；`14_MousePad_NG (40×40 none)`：`Glb = 7.52 px`（原 `7.53`，`SQUAL >>2` 0 溢位）。
+  - **誠實揭露差異**：`Clean_0.1ips-2` 因 `CLZ S13` 與 `Q.8` 比例 ±1 LSB 差異及暖機分時化，Offline `Glb` 為 `85.12 px`（原 `69.20`），`PlanA cold K=2` 為 `176.74 px`（原 `84.03`，`cos = 0.9991`）。
 - **0 NVM 方案 A (`cold, K=2`, `2.36~2.91 KB` SRAM) vs 方案 B (`zero_anchor_cold`, `1.34~1.62 KB` SRAM) A/B 實測**：
   - `Clean_1.0ips (Normal)`：方案 A `Glb = 28.52 px, Rad = 12.16 px, cos = 0.9991`（穩態峰值 `11` 次/幀）；方案 B (`n=1, K=0/2`) `Glb = 156.94 / 192.92 px, cos = 0.9982 / 0.9920`（移動後僅 `18 幀` 建表，但單筆初始表在大空洞易脫軌）。
   - `Clean_1.0ips (AE_Step ±25%)`：方案 A `Glb = 23.44 px, cos = 0.9989`；方案 B (`n=2, K=2`) `Glb = 26.91 px, cos = 0.9971`（`n=1` 仍為 `239.77 px`）。
