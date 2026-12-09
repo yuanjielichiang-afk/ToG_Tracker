@@ -177,6 +177,7 @@ def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpas
         'bandpass5': 'bp5',
         'bandpass5_sep': 'bp5sep',
         'optnavi_ctrl': 'optnavi',
+        'box2_saddle3': 'b2s3',
         'corner3x3': 'cor3x3',
         'none': 'none',
     }
@@ -360,8 +361,8 @@ def main():
     parser.add_argument("--radius", "-r", type=int, default=None, help="搜尋半徑 (預設: 36x36/40x40 ROI 為 1)")
     parser.add_argument("--plot", action="store_true", default=True, help="是否生成 2D 軌跡折線圖 (預設開啟)")
     parser.add_argument("--filter", default="bandpass3x7", 
-                        choices=["bandpass3x7", "bandpass3x7_r0", "bandpass5x7", "bandpass7", "bandpass5", "bandpass5_sep", "optnavi_ctrl", "corner3x3", "none"],
-                        help="單級前處理濾波器 (預設: bandpass3x7 扁長方形核，IC 僅需 2 條 Line Buffer；optnavi_ctrl 為 OptNavi box2+saddle3+corner 對照組；corner3x3 為單級 3x3 4-Corner)")
+                        choices=["bandpass3x7", "bandpass3x7_r0", "bandpass5x7", "bandpass7", "bandpass5", "bandpass5_sep", "optnavi_ctrl", "box2_saddle3", "corner3x3", "none"],
+                        help="單級前處理濾波器 (預設: bandpass3x7 扁長方形核，IC 僅需 2 條 Line Buffer；optnavi_ctrl=box2+saddle3+corner；box2_saddle3=2602 無 corner 對照組；corner3x3=單級 3x3 4-Corner)")
     parser.add_argument("--bandpass", action="store_true", default=True, help="啟用帶通濾波器前處理 (相容舊參數)")
     parser.add_argument("--no-bandpass", dest="bandpass", action="store_false", help="關閉帶通濾波器")
     parser.add_argument("--gain-norm", default="none", choices=["none", "median", "mean"],
@@ -388,8 +389,9 @@ def main():
                         help="定點數 Feature Map 位元深度 (預設: bandpass3x7 為 8-bit, corner3x3 為 4-bit)")
     parser.add_argument("--feature-shift", type=int, default=None,
                         help="定點數前處理對稱右移位元數 (預設: bandpass3x7 為 >>5, corner3x3 為 >>2)")
-    parser.add_argument("--fixed-subpixel", default="parabolic_2d", choices=["parabolic_2d", "optnavi_3x3"],
-                        help="定點數無除法次像素演算法 (xDivision2 2D橢圓拋物面 或 OptNavi 3x3)")
+    parser.add_argument("--fixed-subpixel", default="parabolic_2d",
+                        choices=["parabolic_2d", "parabolic_2d_decomp", "parabolic_2d_approx", "parabolic_1d_proj", "optnavi_3x3"],
+                        help="定點數無除法次像素演算法 (parabolic_2d=CLZ S13 13x13, parabolic_2d_decomp=先除後乘精確2D 7x7, parabolic_2d_approx=1步近似2D, parabolic_1d_proj=3x3投影1D 0乘法, optnavi_3x3)")
     parser.add_argument("--ae-scalar", default="none", choices=["none", "raw_sum"],
                         help="Stage C 零像素增益 AE 純量 B_S 連動模式 (none=關閉, raw_sum=複用AE總和純量縮放B_S與門檻)")
     parser.add_argument("--csbc-online", default="off", choices=["off", "adapt", "cold", "zero_anchor_cold"],
@@ -460,20 +462,21 @@ def main():
         filter_type = 'none'
 
     # 滑鼠墊預設採用單級 3x3 Corner (共用 2 條 Line Buffer，不串聯前端帶通，避免多級 Line Buffer 浪費！)
-    # 若明確指定 optnavi_ctrl (box2+saddle3+corner 對照組)，則交由濾波器內部完整執行，不重複疊加
+    # 若明確指定 optnavi_ctrl / box2_saddle3，則交由濾波器內部完整執行，不重複疊加
     # 若明確指定 corner3x3，獨立呼叫單級 3x3 4-Corner
-    use_corner_filter = (filter_type == 'corner3x3') or (is_mousepad and (filter_type != 'optnavi_ctrl'))
+    use_corner_filter = (filter_type == 'corner3x3') or (is_mousepad and (filter_type not in ('optnavi_ctrl', 'box2_saddle3')))
     if is_mousepad and args.filter == "bandpass3x7":
         filter_type = 'none'
 
     fpn_mode = 'full' if args.fpn else args.fpn_mode.lower()
     gain_norm_mode = args.gain_norm.lower()
-    if is_mousepad and fpn_mode == 'csbc' and filter_type != 'optnavi_ctrl' and args.fpn_mode == 'csbc':
+    if is_mousepad and fpn_mode == 'csbc' and filter_type not in ('optnavi_ctrl', 'box2_saddle3') and args.fpn_mode == 'csbc':
         # 布質滑鼠墊紋理極強，單級 3x3 Corner 在 0-Byte 無 FPN 下免背景儲存即可追蹤
         fpn_mode = 'none'
 
     is_standalone_corner = (filter_type == 'corner3x3') or (use_corner_filter and filter_type == 'none')
-    resolved_feat_bits = args.feature_bits if args.feature_bits is not None else (4 if is_standalone_corner else 8)
+    is_4bit_default = is_standalone_corner or (filter_type == 'box2_saddle3')
+    resolved_feat_bits = args.feature_bits if args.feature_bits is not None else (4 if is_4bit_default else 8)
     resolved_feat_shift = args.feature_shift if args.feature_shift is not None else (2 if is_standalone_corner else 5)
     if args.numeric_mode == 'fixed' and fpn_mode == 'full':
         print("  [提示] 定點數模式 (--numeric-mode fixed) 採用無影像 FPN 的 CSBC 架構，已自動切換為 csbc。")
@@ -524,6 +527,7 @@ def main():
         'bandpass5':      {'win_rows': 5, 'line_buffers': 4, 'macs_per_pix': 25, 'sram_savings_pct': 33.3, 'mac_savings_pct': 49.0, 'desc': '5x5 同心零均值帶通核 (4條LineBuf, 總和=0.0)'},
         'bandpass5_sep':  {'win_rows': 5, 'line_buffers': 4, 'macs_per_pix': 10, 'sram_savings_pct': 33.3, 'mac_savings_pct': 79.6, 'desc': '5x5 可分離 1D+1D 卷積 (4條LineBuf, 極簡低功耗)'},
         'optnavi_ctrl':   {'win_rows': 6, 'line_buffers': 5, 'macs_per_pix': 28, 'sram_savings_pct': 16.7, 'mac_savings_pct': 42.9, 'desc': 'OptNavi 對照組: box2 + saddle3 + 4-Corner (雙級串聯需 5 條LineBuf)'},
+        'box2_saddle3':   {'win_rows': 4, 'line_buffers': 3, 'macs_per_pix': 16, 'sram_savings_pct': 50.0, 'mac_savings_pct': 67.3, 'desc': '2602 對照組: box2 + saddle3 (無 4-Corner, 僅 3 條LineBuf, 0乘法)'},
         'corner3x3':      {'win_rows': 3, 'line_buffers': 2, 'macs_per_pix': 12, 'sram_savings_pct': 66.7, 'mac_savings_pct': 75.5, 'desc': '單級 3x3 4-Corner 抗鋸齒核 (僅2條LineBuf, 0乘法)'},
         'none':           {'win_rows': (3 if use_corner_filter else 1), 'line_buffers': (2 if use_corner_filter else 0), 'macs_per_pix': (12 if use_corner_filter else 0), 'sram_savings_pct': (66.7 if use_corner_filter else 100.0), 'mac_savings_pct': (75.5 if use_corner_filter else 100.0), 'desc': ('單級 3x3 4-Corner 抗鋸齒核 (共用2條LineBuf, 免串聯)' if use_corner_filter else '無濾波器')}
     }[filter_type]

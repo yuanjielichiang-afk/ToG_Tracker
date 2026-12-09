@@ -5,14 +5,14 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + RTL 硬體位寬與排程全面硬化（`subpel_parabolic_2d` CLZ `S13` 13×13 乘法 / `S28 det`、0 執行期通用除法 `compute_ratio_q8_fixed`、41 格中心對稱成對掃描 `123 B`、暖機分時 + Recenter 重疊點複用確保全生命週期 `<= 14` 次/幀、全域 `Overflow = 0` 監控）全數驗證通過**。
-- **基準 Commit**：基於 `b3c12ae`（本次將自動提交 `fixed_point_core.py`、`cfg/tog_tracker.cfg`、`run_normal_mode.py` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 對照濾波器 (`box2_saddle3` 4-bit, 無 corner) 與「先除後乘」無大乘法器三階梯次像素 (`parabolic_1d_proj` / `parabolic_2d_approx` / `parabolic_2d_decomp`) 全數驗證通過（全程 `0 Overflow`）**。
+- **基準 Commit**：基於 `703c30e`（本次將自動提交 `fixed_point_core.py`、`tracker_core.py`、`cfg/tog_tracker.cfg`、`run_normal_mode.py` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
-  - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（已註記 `parabolic_2d` CLZ `S13`/13×13 乘法與 41 格對稱成對掃描 `123 B` 規格）。
-  - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型（0 通用除法器、13×13 次像素乘法 + `S28 det`、`S24` `B_S` / `S16` `vx,vy` / `S32` `sharp_req` / `S32/S40` `SQUAL` 全面溢位監控、41 格對稱成對掃描 `123 B` + 暖機分時 + Recenter 3~5 點補算 + `<= 14` 次/幀背壓排程）。
-  - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（全面統一為 **Pure Cross-Correlation** 面積補償去均值互協方差，與 Fixed 達成 1:1 數學對照）。
-  - [`run_normal_mode.py`](run_normal_mode.py)：終端機摘要與 CSV `# FIXED_POINT_STATS` 同步匯出 `max_subpel_det` 與 `max_corr_evals`；支援 `--csbc-online zero_anchor_cold`、`--csbc-scan-lags`、`--filter corner3x3`。
+  - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（新增 `box2_saddle3` 2602 對照與 `parabolic_2d_decomp` / `parabolic_2d_approx` / `parabolic_1d_proj` 次像素選項說明）。
+  - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型（新增 `box2_saddle3_int` [3 LB, 0 乘法] 與「先除後乘」無大乘法器三階梯次像素：`parabolic_1d_proj` [0 乘法]、`parabolic_2d_approx` [2×7b]、`parabolic_2d_decomp` [3×7b / 可 6-cycle 0 乘法]，以及 CLZ S13 13×13 `parabolic_2d`）。
+  - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（同步支援 `box2_saddle3` 浮點對照與 Pure Cross-Correlation 1:1 數學口徑）。
+  - [`run_normal_mode.py`](run_normal_mode.py)：新增 `--filter box2_saddle3` 與 `--fixed-subpixel parabolic_2d_decomp / parabolic_2d_approx / parabolic_1d_proj`。
   - [`run_ablation.bat`](run_ablation.bat)：一鍵執行 `fpn / filter / numeric / stagec / coast / postproc / surface / all` 七大軸線消融實驗（固定輸出至 `ablation_output\`）。
 
 ---
@@ -34,6 +34,10 @@
 ---
 
 ## 3. 最新基準測試關鍵數據（全程 `Overflow = 0`）
+- **2602 對照組（`box2_saddle3` 4-bit, 無 corner, 3 LB）5 向次像素 A/B（`14_MousePad_NG` / `13_MousePad_NG` / `Clean_1.0ips-1`, 全程 `Overflow = 0`）**：
+  - **`optnavi_3x3`（2601 舊法）與 `Tier 1 (parabolic_1d_proj, 0 乘法)`**：均**無法消除方波凹凸鋸齒**（`14` 號 `std_dd = 0.0837 / 0.0777`、`13` 號 `0.1060 / 0.0971`，與 Full 2D 誤差達 `1.65 ~ 6.05 px`），證實 2D 交叉項 $a_5$ 是抹平方波的關鍵。
+  - **`Tier 2 (parabolic_2d_approx, 2×7b)`**：方波大幅消失（`std_dd` 砍半至 `0.0486 / 0.0605`，與 Full 2D 誤差 `0.91 ~ 0.97 px`）。
+  - **`Tier 3 (parabolic_2d_decomp, 3×7b / 可 6-cycle 0 乘法)`**：**方波凹凸徹底抹平，與 Full 2D 肉眼無差異**（`14` 號 `Diff vs Full 2D = 0.0510 px`、`13` 號 `0.1253 px`、`Clean_1.0ips` `Glb = 18.80 vs 18.75 px`，`MaxDet <= 4,096`）。
 - **RTL 硬體硬化回歸（5 大資料集 9 組，全組 `Overflow = 0`、`0` 次執行期 `//` 除法、全生命週期 `MaxCorrEvals = 14 <= 14`、`MaxDet <= 66.86M < S28`）**：
   - `Clean_1.0ips`：Offline `Glb = 18.75 px`（原 `18.99`）；`AE_Step ±25%` `Glb = 20.61 px`（原 `20.63`）；PlanA `cold K=2` `Glb = 38.70 px, cos = 0.9979`；PlanB `zero_a K=2` `Glb` 由 `192.92` 大幅改善至 **`80.65 px`**（`Rad = 10.33 px`, `MaxCorrEvals = 81 -> 14`）。
   - `Dirty_0.1ips-1 (PlanA cold K=2)`：`Glb = 15.03 px, cos = 0.9501`；`Leo_1.0in_4ips (PlanA cold K=2)`：`cos` 提升至 `0.9658`（原 `0.9480`）；`14_MousePad_NG (40×40 none)`：`Glb = 7.52 px`（原 `7.53`，`SQUAL >>2` 0 溢位）。

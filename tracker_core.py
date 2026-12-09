@@ -237,6 +237,8 @@ class NormalModeTracker:
         elif self.bandpass_type == 'optnavi_ctrl':
             flt = convolve2d(frame, self.k_optnavi_comb, mode='valid')
             return self.apply_corner_filter(flt, mode='valid', flat_bias=0.0)
+        elif self.bandpass_type == 'box2_saddle3':
+            return convolve2d(frame, self.k_optnavi_comb, mode='valid')
         elif self.bandpass_type == 'corner3x3':
             return self.apply_corner_filter(frame, mode='valid')
         else:

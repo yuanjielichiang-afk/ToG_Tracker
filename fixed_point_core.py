@@ -385,6 +385,29 @@ def corner3x3_int(raw_frame, shift_bits=2, feat_bits=4, flat_bias=2, acc_bits=16
     return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
 
 
+def box2_saddle3_int(raw_frame, shift_bits=5, feat_bits=4):
+    """
+    2602 對照組濾波器: 純整數 box2 + saddle3 (無 4-Corner, 0 乘法器):
+      - Stage 1: box2 (2x2 純加法總和, valid -> (h-1, w-1))
+      - Stage 2: saddle3 ([[-1,0,1],[0,0,0],[1,0,-1]] 純加減, valid -> (h-3, w-3), S16 累加器檢查)
+    硬體代價: 僅需 3 條 Line Buffer (1+2)，省去 4 組 Corner 濾波器，0 乘法器。
+    回傳: (feat_int32, sat_cnt, total_pix, max_acc, ovf_cnt)
+    """
+    x = np.asarray(raw_frame, dtype=np.int32)
+    b = x[:-1, :-1] + x[:-1, 1:] + x[1:, :-1] + x[1:, 1:]
+    s = (b[:-2, 2:] + b[2:, :-2]) - (b[:-2, :-2] + b[2:, 2:])
+
+    max_acc = int(np.max(np.abs(s)))
+    # S16 檢查 [-32768, +32767] (10-bit 像素理論上限 8184)
+    ovf_cnt = int(np.sum((s > 32767) | (s < -32768)))
+
+    q = rrshift_arr(s, shift_bits)
+    lim = (1 << (feat_bits - 1)) - 1
+    sat_cnt = int(np.sum((q > lim) | (q < -lim)))
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
+
+
 def optnavi_ctrl_int(raw_frame, shift_bits=5, feat_bits=8, flat_bias=0):
     """
     純整數 OptNavi 原廠對照組濾波器 (0 乘法器):
@@ -499,6 +522,109 @@ def subpel_parabolic_2d_fixed(patch_int, subpel_bit=5, return_meta=False):
     if return_meta:
         return dx_out, dy_out, False, abs(det), ovf
     return dx_out, dy_out, False
+
+
+def _extract_parabolic_2d_coeffs(z):
+    """
+    提取 3x3 曲面之 2D 拋物面純加減移位係數 (0 乘法器):
+      Dx = -2*a3 (>0 凹向下), Dy = -2*a4 (>0 凹向下), a1, a2, a5
+    """
+    a1 = (int(z[0, 2]) - int(z[0, 0]) + int(z[1, 2]) - int(z[1, 0]) + int(z[2, 2]) - int(z[2, 0])) << 1
+    a2 = (int(z[2, 0]) - int(z[0, 0]) + int(z[2, 1]) - int(z[0, 1]) + int(z[2, 2]) - int(z[0, 2])) << 1
+    dx_sum = (
+        (2 * int(z[0, 1]) - int(z[0, 2]) - int(z[0, 0]))
+        + (2 * int(z[1, 1]) - int(z[1, 2]) - int(z[1, 0]))
+        + (2 * int(z[2, 1]) - int(z[2, 2]) - int(z[2, 0]))
+    )
+    dy_sum = (
+        (2 * int(z[1, 0]) - int(z[2, 0]) - int(z[0, 0]))
+        + (2 * int(z[1, 1]) - int(z[2, 1]) - int(z[0, 1]))
+        + (2 * int(z[1, 2]) - int(z[2, 2]) - int(z[0, 2]))
+    )
+    d_x = dx_sum << 2
+    d_y = dy_sum << 2
+    d_diag = int(z[2, 2]) - int(z[2, 0]) - int(z[0, 2]) + int(z[0, 0])
+    a5 = (d_diag << 1) + d_diag
+    return a1, a2, d_x, d_y, a5
+
+
+def subpel_parabolic_1d_proj_fixed(patch_int, subpel_bit=5):
+    """
+    2602 化簡階梯 1: 3x3 投影 1D 拋物線 (拿掉交叉項 a5，0 乘法器，僅 2 次 xdivision2，~500 gates)
+      x = a1 / D_x,  y = a2 / D_y
+    """
+    a1, a2, d_x, d_y, _ = _extract_parabolic_2d_coeffs(patch_int)
+    lim = 1 << (subpel_bit - 1)
+    dx_q = max(-lim, min(lim, xdivision2_round(a1, d_x, out_frac_bit=subpel_bit))) if d_x > 0 else 0
+    dy_q = max(-lim, min(lim, xdivision2_round(a2, d_y, out_frac_bit=subpel_bit))) if d_y > 0 else 0
+    return dx_q, dy_q, False
+
+
+def subpel_parabolic_2d_approx_fixed(patch_int, subpel_bit=5):
+    """
+    2602 化簡階梯 2: 「先除後乘」1 步近似 2D 修正 (0 大乘法器，僅 2 次 7x7 或 6-cycle 移位加減，4 次 xdivision2)
+      x0 = a1/Dx, y0 = a2/Dy, kx = a5/Dx, ky = a5/Dy (皆 Q.6 7-bit)
+      x = x0 + kx * y0,  y = y0 + ky * x   (Gauss-Seidel 1-step，略去分母 1 - kx*ky)
+    """
+    a1, a2, d_x, d_y, a5 = _extract_parabolic_2d_coeffs(patch_int)
+    lim = 1 << (subpel_bit - 1)
+    q_shift = max(0, 6 - subpel_bit)
+    x0_q6 = xdivision2_round(a1, d_x, out_frac_bit=6) if d_x > 0 else 0
+    y0_q6 = xdivision2_round(a2, d_y, out_frac_bit=6) if d_y > 0 else 0
+    if d_x <= 0 or d_y <= 0 or abs(a5) >= d_x or abs(a5) >= d_y:
+        dx_fb = max(-lim, min(lim, rrshift(x0_q6, q_shift)))
+        dy_fb = max(-lim, min(lim, rrshift(y0_q6, q_shift)))
+        return dx_fb, dy_fb, True
+
+    kx_q6 = xdivision2_round(a5, d_x, out_frac_bit=6)
+    ky_q6 = xdivision2_round(a5, d_y, out_frac_bit=6)
+    x_q6 = x0_q6 + rrshift(kx_q6 * y0_q6, 6)
+    y_q6 = y0_q6 + rrshift(ky_q6 * x_q6, 6)
+    dx_q = max(-lim, min(lim, rrshift(x_q6, q_shift)))
+    dy_q = max(-lim, min(lim, rrshift(y_q6, q_shift)))
+    return dx_q, dy_q, False
+
+
+def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False):
+    """
+    2602 化簡階梯 3: 「先除後乘」精確分解 2D 拋物面 (與完整 parabolic_2d 數學 100% 等價！)
+      - 0 通用除法器、0 大乘法器 (僅 3 次 7x7 小乘法，乘積 <= 4096 僅 13-bit，亦可用 6-cycle 移位加減取代)
+      - 0 乘法凹向防呆: D_x > 0, D_y > 0 且 |a5| < min(D_x, D_y) 自動保證 1 - kx*ky > 0
+      x = (x0 + kx*y0) / (1 - kx*ky),  y = (y0 + ky*x0) / (1 - kx*ky)
+    """
+    a1, a2, d_x, d_y, a5 = _extract_parabolic_2d_coeffs(patch_int)
+    lim = 1 << (subpel_bit - 1)
+    q_shift = max(0, 6 - subpel_bit)
+    x0_q6 = xdivision2_round(a1, d_x, out_frac_bit=6) if d_x > 0 else 0
+    y0_q6 = xdivision2_round(a2, d_y, out_frac_bit=6) if d_y > 0 else 0
+
+    if d_x <= 0 or d_y <= 0 or abs(a5) >= d_x or abs(a5) >= d_y:
+        dx_fb = max(-lim, min(lim, rrshift(x0_q6, q_shift)))
+        dy_fb = max(-lim, min(lim, rrshift(y0_q6, q_shift)))
+        if return_meta:
+            return dx_fb, dy_fb, True, 0, 0
+        return dx_fb, dy_fb, True
+
+    kx_q6 = xdivision2_round(a5, d_x, out_frac_bit=6)
+    ky_q6 = xdivision2_round(a5, d_y, out_frac_bit=6)
+    # 7x7 小乘法 (最大 64*63 = 4032 < 2^12)
+    nx_q12 = (x0_q6 << 6) + kx_q6 * y0_q6
+    ny_q12 = (y0_q6 << 6) + ky_q6 * x0_q6
+    den_q12 = (1 << 12) - kx_q6 * ky_q6
+    # 顯式 S16 檢查 (理論上限 <= 8192)
+    ovf = 1 if (abs(nx_q12) > 32767 or abs(ny_q12) > 32767 or den_q12 <= 0 or den_q12 > 32767) else 0
+    if den_q12 <= 0:
+        dx_fb = max(-lim, min(lim, rrshift(x0_q6, q_shift)))
+        dy_fb = max(-lim, min(lim, rrshift(y0_q6, q_shift)))
+        if return_meta:
+            return dx_fb, dy_fb, True, abs(den_q12), ovf
+        return dx_fb, dy_fb, True
+
+    dx_q = max(-lim, min(lim, xdivision2_round(nx_q12, den_q12, out_frac_bit=subpel_bit)))
+    dy_q = max(-lim, min(lim, xdivision2_round(ny_q12, den_q12, out_frac_bit=subpel_bit)))
+    if return_meta:
+        return dx_q, dy_q, False, abs(den_q12), ovf
+    return dx_q, dy_q, False
 
 
 def subpel_optnavi_3x3_fixed(patch_int, subpel_bit=5):
@@ -783,12 +909,14 @@ class FixedPointTracker:
             return
         if bt == 'optnavi_ctrl':
             return
+        if bt == 'box2_saddle3':
+            return
         if self.use_bandpass_filter and bt == 'bandpass3x7':
             return
         raise ValueError(
             f"FixedPointTracker 不支援的濾波器設定: bandpass_type={self.bandpass_type!r}, "
             f"use_bandpass_filter={self.use_bandpass_filter}, use_corner_filter={self.use_corner_filter}。"
-            f"支援選項: 'bandpass3x7', 'optnavi_ctrl', 'corner3x3'。"
+            f"支援選項: 'bandpass3x7', 'optnavi_ctrl', 'box2_saddle3', 'corner3x3'。"
         )
 
     def _apply_surface_profile(self, surf):
@@ -859,6 +987,10 @@ class FixedPointTracker:
             feat, sat_c, tot_p, m_acc, ovf = optnavi_ctrl_int(
                 raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits, flat_bias=0
             )
+        elif bt == 'box2_saddle3':
+            feat, sat_c, tot_p, m_acc, ovf = box2_saddle3_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
+            )
         elif self.use_bandpass_filter and bt == 'bandpass3x7':
             feat, sat_c, tot_p, m_acc, ovf = csd_bandpass3x7_int(
                 raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
@@ -867,7 +999,7 @@ class FixedPointTracker:
             raise ValueError(
                 f"FixedPointTracker 不支援的濾波器設定: bandpass_type={self.bandpass_type!r}, "
                 f"use_bandpass_filter={self.use_bandpass_filter}, use_corner_filter={self.use_corner_filter}。"
-                f"支援選項: 'bandpass3x7', 'optnavi_ctrl', 'corner3x3'。"
+                f"支援選項: 'bandpass3x7', 'optnavi_ctrl', 'box2_saddle3', 'corner3x3'。"
             )
 
         self.fp_stats['sat_pixels'] += sat_c
@@ -1028,6 +1160,25 @@ class FixedPointTracker:
     def _compute_subpixel(self, patch_int):
         if self.subpixel_mode == 'optnavi_3x3':
             dx_q, dy_q, _ = subpel_optnavi_3x3_fixed(patch_int, subpel_bit=self.subpel_bit)
+            return dx_q, dy_q
+        if self.subpixel_mode == 'parabolic_1d_proj':
+            dx_q, dy_q, _ = subpel_parabolic_1d_proj_fixed(patch_int, subpel_bit=self.subpel_bit)
+            return dx_q, dy_q
+        if self.subpixel_mode == 'parabolic_2d_approx':
+            dx_q, dy_q, fb1d = subpel_parabolic_2d_approx_fixed(patch_int, subpel_bit=self.subpel_bit)
+            if fb1d:
+                self.fp_stats['subpel_fallback_1d_count'] += 1
+            return dx_q, dy_q
+        if self.subpixel_mode == 'parabolic_2d_decomp':
+            dx_q, dy_q, fb1d, abs_den, ovf = subpel_parabolic_2d_decomp_fixed(
+                patch_int, subpel_bit=self.subpel_bit, return_meta=True
+            )
+            if abs_den > self.fp_stats['max_subpel_det']:
+                self.fp_stats['max_subpel_det'] = abs_den
+            if ovf > 0:
+                self.fp_stats['overflow_count'] += ovf
+            if fb1d:
+                self.fp_stats['subpel_fallback_1d_count'] += 1
             return dx_q, dy_q
         dx_q, dy_q, fb1d, abs_det, ovf = subpel_parabolic_2d_fixed(
             patch_int, subpel_bit=self.subpel_bit, return_meta=True
