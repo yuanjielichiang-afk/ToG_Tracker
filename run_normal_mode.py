@@ -709,6 +709,8 @@ def main():
             hyster_mode=args.hyster_mode,
             hyster_step_thd_q8=args.hyster_thd,
             hyster_diag_min_len_q8=cfg_dict.get("HysterDiagMinLenQ8", 64),
+            raw_bits=bit_depth,
+            roi_shape=(roi_h, roi_w),
         )
     else:
         print(f"[2/3] 初始化 NormalModeTracker (搜尋半徑: {search_radius} [{search_candidates}點], predictor={args.predictor}, max_phys_v={max_phys_v}, 次像素: 解析解 2D 橢圓拋物面)...")
@@ -774,6 +776,7 @@ def main():
     matched_gth = find_matched_gth_xy(raw_path, len(xs))
     diag = tracker.get_diagnostics()
     fp_stats = tracker.get_fixed_point_stats() if args.numeric_mode == 'fixed' else None
+    bw_report = tracker.get_bitwidth_report() if args.numeric_mode == 'fixed' else None
     squal_th_val = getattr(tracker, 'squal_th', getattr(tracker, 'squal_th_int', 5.0))
 
     # 4. 儲存標準 CSV 輸出 (含 Metadata Header 與 Feature Generation 完整配置，使用 utf-8-sig 防止 Excel 亂碼)
@@ -926,6 +929,7 @@ def main():
         },
         "stage_a_diagnostics": diag,
         "fixed_point_stats": fp_stats,
+        "bitwidth_report": bw_report,
         "static_bias_table": (final_bs_tbl.tolist() if final_bs_tbl is not None else None)
     }
     with open(meta_path, "w", encoding="utf-8") as f:
@@ -1033,6 +1037,9 @@ def main():
         print(f"  Stage D 雙路徑統計: mode={fp_stats['surface_mode']}, active={fp_stats['active_surface']}, switches={fp_stats['surface_switches']}, glass_frames={fp_stats['glass_frames']}, desk_frames={fp_stats['desk_frames']}")
         print(f"  Coast Sharp防呆統計: sharp_thd={fp_stats['coast_sharp_thd_q8']}, exit_cnt={fp_stats['coast_exit_cnt']}, sharp_rej={fp_stats['coast_sharp_rejects']}, exit_hold={fp_stats['coast_exit_holds']}")
         print(f"  Output 後處理統計 : sup_jtr={fp_stats['sup_jtr_mode']} (supp={fp_stats['jtr_suppressed_frames']}), hyster={fp_stats['hyster_mode']} (held={fp_stats['hyster_held_frames']}), rev_glitch={fp_stats['reversal_glitches_before']}->{fp_stats['reversal_glitches_after']}")
+        if bw_report is not None:
+            print("-" * 75)
+            print(tracker.format_bitwidth_report())
     print("=" * 75 + "\n")
 
 if __name__ == '__main__':

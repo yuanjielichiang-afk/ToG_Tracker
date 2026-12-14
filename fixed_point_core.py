@@ -16,34 +16,57 @@ ToG Tracker Core (Stage B): Bit-True Pure-Integer Fixed-Point Golden Model
   4. 0 乘法移位速度預測器 shift_iir (Q.8 = 1/256 px) 與 0 開根號平方距離 Keyframe 更新
   5. 全程禁止任何 float32/float64 參與推論計算，並即時記錄溢位 (overflow) 與飽和 (saturation) 計數
 
-Hardware Q-Format & Bit-Width Specification (Parameterized by FeatureBits = N, e.g., N=8 Glass / N=4 2602):
-  Notation: S<W> (1s+Ii+Ff) = signed W-bit, U<W> (0s+Ii+Ff) = unsigned W-bit;
-            TRUNC = truncate, SYM_ROUND = symmetric round-half-up (sym_round_rshift), SAT = saturate clip.
+Hardware Q-Format & Bit-Width Specification (Single Source of Truth, Stage 0 ~ Stage 6):
+  Base Parameters:
+    - P_in   : RAW pixel input bit-depth (P3950: 8-bit U8, Leo: 10-bit U10)
+    - W x H  : ROI dimensions (column x row; P3950: 36x36, Leo: 40x40)
+    - W_f x H_f : Valid feature map size after filter (bp3x7: (W-6)x(H-2), b2s3: (W-3)x(H-3), corner3x3: (W-2)x(H-2))
+                  A_max = W_f * H_f, B_A = ceil(log2(A_max)) (10 or 11), B_H = ceil(log2(H_f)) (6)
+    - N      : FeatureBits (defined in cfg; signed symmetric clip [-(2^(N-1)-1), +(2^(N-1)-1)])
+    - P      : 3x3 correlation patch_int bit-width (Q.8, determined by Stage 2, passed to Stage 4)
+  Notation:
+    - S<W> (1s+Ii+Ff) = signed W-bit fixed-point; U<W> (0s+Ii+Ff) = unsigned W-bit fixed-point
+    - TRUNC = bit truncation, SYM_ROUND = symmetric round-half-up (sym_round_rshift), SAT = saturate clip
 
-  [1] Storage / Memory Buffers:
-    - Line Buffer (3x7 / Corner) : 2 lines x W_roi x U10 (P3950 36x2=72B @U8 / Leo 40x2=100B @U10)
-    - Line Buffer (box2_saddle3) : 3 lines x W_roi x U10 (1+2 lines; 2602 no-corner mode)
-    - Ref Feature SRAM           : (H_eff x W_eff) x S<N> (N=8: 1,020B P3950 / 1,292B Leo; N=4: 510B / 646B)
-    - Anchor Feature SRAM (opt.) : same as Ref SRAM (only for Plan A online='adapt'/'cold'; 0B for 'off'/'zero_anchor_cold')
-    - INV_Q16 Reciprocal ROM     : 36..40 entries x U14 (72B..80B ROM, Rounded Q.16 area reciprocal)
-    - CSBC Static Bias Table B_S : 41 entries x S24 (1s+15i+8f) = 123B (N=4 can shrink to 41 x S16 = 82B)
-    - CSBC Time-Slice Scan Buf   : 41 entries x S24 = 123B + 3 scalar regs (max_raw, max_asym, pair_tmp)
+  [Table A] Storage / Memory Buffers (SRAM / ROM / Line Buffers):
+  Stage | Buffer / Register           | Depth (column x row)            | Width Formula                | N=4 (40x40 U10, b2s3)        | N=8 (36x36 U8, bp3x7)       | Notes
+  ------+-----------------------------+---------------------------------+------------------------------+------------------------------+-----------------------------+----------------------------------------
+  S1    | Filter Line Buffer          | bp3x7/corner: 2 x W             | U(P_in)                      | 1x40xU10 + 2x39xU12          | 2x36xU8                     | Streaming shift-reg, no full RAW SRAM
+        |                             | b2s3: 1xW + 2x(W-1)             | b2s3 stage2: U(P_in+2)       | (~167 B, 3 LB)               | (72 B, 2 LB)                |
+  S1    | ref_frame SRAM              | W_f x H_f                       | S(N) (1s+(N-1)i+0f)          | 37x37 x 4b = 685 B           | 30x34 x 8b = 1,020 B        | Halves SRAM at N=4 (Leo bp3x7: 1,292 B)
+  S1    | anchor_feat SRAM (opt.)     | W_f x H_f                       | S(N) (1s+(N-1)i+0f)          | 685 B (Plan A) / 0 B (B)     | 1,020 B (Plan A) / 0 B (B)  | Only for online_csbc='adapt'/'cold'
+  S2    | INV_Q16 Reciprocal ROM      | W_f entries (valid i=8..W_f)    | U14 (0s+0i+14f)              | 37 x 14b (~65 B)             | 36 x 14b (72 B @16b)        | 1D area reciprocal LUT (max 8192)
+  S2    | surface / patch reg         | 3 x 3 (9 entries)               | S(P) (1s+(P-9)i+8f)          | no-CSBC: 9xS15; CSBC: 9xS17  | CSBC 1x: 9xS24; 4x: 9xS26   | Shared by search & subpixel input
+  S3    | static_bias_table_q8 (B_S)  | 41 entries (center-sym half)    | S(2N+8) (1s+(2N-1)i+8f)      | 41 x S16 = 82 B              | 41 x S24 = 123 B            | max_lag=4 folded to 41 scalars
+  S3    | csbc_obs_buf (time-slice)   | 41 entries + 3 scalar regs      | S(2N+8)                      | 82 B                         | 123 B                       | Only when csbc_scan_lags > 0
+  S5    | State regs (last_d, v, bg)  | ~8 scalars                      | S16 (1s+7i+8f) / U17         | ~16 B                        | ~16 B                       | Cross-frame displacement & velocity
+  S6    | OutputPostProcessor regs    | rem_x/y + sign/cnt              | S16 (1s+7i+8f)               | < 8 B                        | < 8 B                       | Preserves Q.8 remainder, 0 drift
 
-  [2] Datapath Signals (FeatureBits = N, e.g., N=8 -> lim=127, N=4 -> lim=7):
-    - RAW pixel input            : U8 (0s+8i+0f) P3950 / U10 (0s+10i+0f) Leo
-    - Filter acc (3x7 / optnavi) : S20 (1s+19i+0f) -> SYM_ROUND(>>FeatureShift) + SAT -> S<N> (1s+(N-1)i+0f)
-    - Filter acc (b2s3 / corner) : S16 (1s+15i+0f) -> SYM_ROUND(>>FeatureShift) + SAT -> S<N> (1s+(N-1)i+0f)
-    - Corr sum_rc = sum(R*C)     : S26 (1s+25i+0f) (N=8 max ~20.8M < 33.5M; N=4 max ~63.3K <= S17)
-    - Area norm mul_w (sum*iw)   : S40 (1s+39i+0f) -> SYM_ROUND(>>12)*ih -> SYM_ROUND(>>12) -> Q.8 cov S24 (1s+15i+8f)
-    - AE scalar ratio (1x/frame) : ratio_q8_clamp_2x -> U10 (0s+2i+8f) [128..512], reuse frac_div_sat1_round (5 cycles)
-    - Subpel coeffs (1x/frame)   : a1/a2/a5: S(W_cov+4), d_x/d_y: S(W_cov+6) (pure shift-add, 0 mul)
-    - Subpel parabolic_2d (1x/f) : CLZ SYM_ROUND+SAT -> S13 (1s+12i+0f) -> 13x13 mul (6 cycles reuse) -> det S28 (1s+27i+0f)
-    - Subpel decomp (1x/frame)   : x0/y0/kx/ky Q.6 S8 (1s+1i+6f) [-64,+64] (8x8 mul; or SAT ±63 -> S7 7x7 mul) -> den S16
-    - Subpel approx 2-step (1x/f): x0/y0/kx/ky Q.6 S8 -> 2-step x_q6/y_q6 S10 (1s+3i+6f) (no ±63 clamp)
-    - Subpel output (1x/frame)   : frac_div_sat1_round -> SAT ±0.5 px -> S6 (1s+0i+5f, Q.5 = 1/32 px)
-    - Velocity / Rel Disp        : S16 (1s+7i+8f, Q.8 = 1/256 px) -> Global Pos S32 (1s+23i+8f, Q.8)
-    - Sharpness gate (1x/frame)  : sharp_margin / sharp_req S32 (1s+31i+0f), 0 mul / 0 div
-    - Non-CSBC SQUAL (1x/frame)  : lap SYM_ROUND(>>2) -> sum_l2 S32 -> mul_l2 S40 -> Q.8 U24
+  [Table B] Datapath Wires / Accumulators (Stage 0 ~ Stage 6):
+  Stage | Signal / Variable           | Width Formula (P_in, N, P)      | N=4 (40x40 U10, b2s3)        | N=8 (36x36 U8, bp3x7)       | Rounding / Saturation & Rate
+  ------+-----------------------------+---------------------------------+------------------------------+-----------------------------+----------------------------------------
+  S0    | ae_sum (sum of RAW)         | U(P_in + ceil(log2(W*H)))       | U21 (0s+21i+0f)              | U19 (0s+19i+0f)             | 1x/frame (reuse existing AE_SUM)
+  S0    | bg_sum_shr4 (cur_bg_level)  | U(P_in + ceil(log2(W*H)) - 4)   | U17 (0s+17i+0f)              | U15 (0s+15i+0f)             | TRUNC >>4; 1x/frame
+  S1    | filter_acc (bp3x7/b2s3/cor) | bp3x7: S(P_in+9), b2s3:S(P_in+4)| b2s3: S14 (chk S16)          | bp3x7: S17 (chk S20)        | 0 mul; SYM_ROUND >>FeatureShift + SAT
+        |                             | cor: S(P_in+2), ctrl: S(P_in+6) | cor: S12, bp3x7: S19         | b2s3: S12, cor: S10         | -> feature_map S(N) (1s+(N-1)i+0f)
+  S2    | Pixel prod (subR * subC)    | S(2N - 1) (1s+(2N-2)i+0f)       | S7 ([-49, +49])              | S15 ([-16129, +16129])      | 4x4 vs 8x8 MAC
+  S2    | corr_sum_rc = sum(R * C)    | S(2N - 1 + B_A)                 | S18 (37x37: <=67,081)        | S26 (38x34: <=20.84M)       | Exact acc (chk S26), 9..14x/frame
+  S2    | Zero-mean sum_r, sum_c      | S(N + B_A)                      | S15 (<=9,583)                | S19 (<=164,084)             | Only when zero_mean_cov=True
+  S2    | corr_mul_w (sum_rc * iw)    | S(2N + 15 + B_H) [tight bound]  | S29 (<=118.8M, chk S40)      | S37 (<=40.17G, chk S40)     | SYM_ROUND >>12 twice; 9..14x/frame
+  S2    | patch_cov_q8 (patch_int, P) | no-CSBC: S(2N+7)                | no-CSBC: S15 (<=12,544)      | no-CSBC: S23 (<=4.13M)      | Q.8 (1s+(P-9)i+8f); 9..14x/frame
+        |                             | CSBC 1x: S(2N+8), 4x: S(2N+9/10)| CSBC 1x: S16, 4x: S17        | CSBC 1x: S24, 4x: S26       |
+  S3    | AE ratio rc,rr / ae_scale   | U10 (0s+2i+8f) / U11 (0s+3i+8f) | U10 [128..512] / U11 [64..1k]| U10 [128..512] / U11        | SAT; reuse frac_div (5 cyc), 1x/frame
+  S3    | sharp_margin / sharp_req    | S(P + 4) / S(P + 3)             | S21 / S20 (chk S32)          | S28 / S27 (chk S32)         | 0 mul / 0 div; 1x/frame
+  S4    | subpel a1,a2,a5 / d_x,d_y   | S(P + 4) / S(P + 6)             | no-CSBC: S19/S21; 4x:S21/S23 | CSBC 1x: S28/S30; 4x:S30/S32| Pure shift-add (0 mul); 1x/frame
+  S4    | parabolic_2d (CLZ S13)      | a1..a5: S13 / det,num: S28      | S13 / S28 (indep. of N)      | S13 / S28 (indep. of N)     | 13x13 mul reused 6 cyc; 1x/frame
+  S4    | decomp / approx intermed.   | x0,y0,kx,ky: S8 (1s+1i+6f)      | S8 (SAT +-63 -> S7 7x7 mul)  | S8 (SAT +-63 -> S7 7x7 mul) | decomp den/num: S16 (U13/S15); 1x/f
+        |                             | approx 2-step x,y: S10(1s+3i+6f)| S10 (no +-63 clamp)          | S10 (no +-63 clamp)         | 1x/frame
+  S4    | frac_div_sat1_round rem     | U(W_denom + fb) (fb=6/8/10)     | U29 (Q.6, no-CSBC)           | U38 (Q.6) / U34 (CLZ)       | 2-bit/cycle shift-subtractor
+  S4    | subpel_out_q5 (sx, sy)      | S6 (1s+0i+5f)                   | S6 ([-16, +16] = +-0.5 px)   | S6 ([-16, +16] = +-0.5 px)  | SAT [-16, +16]; 1x/frame
+  S5    | vel_q8 (vx, vy, last_d)     | S16 (1s+7i+8f)                  | S16                          | S16                         | SYM_ROUND >>2/>>4 + SAT; 1x/frame
+  S5    | dist2_q16 (keyframe dist^2) | U24 (0s+8i+16f) (<8 px)         | U24                          | U24                         | 0 sqrt, compare squared; 1x/frame
+  S5    | global_x_q8, global_y_q8    | S32 (1s+23i+8f)                 | S32                          | S32                         | Cumulative Q.8 position; 1x/frame
+  S6    | postproc rem_q8, out_d_q8   | S16 (1s+7i+8f)                  | S16                          | S16                         | Exact remainder; 1x/frame
 ========================================================================================
 """
 
@@ -195,8 +218,8 @@ class OutputPostProcessor:
             if (out_x == 0 and acc_x != 0) or (out_y == 0 and acc_y != 0):
                 self.hyster_held_frames += 1
 
-        self.rem_x_q8 = acc_x - out_x
-        self.rem_y_q8 = acc_y - out_y
+        self.rem_x_q8 = acc_x - out_x  # S16 (1s+7i+8f) | exact Q.8 remainder (0 drift)
+        self.rem_y_q8 = acc_y - out_y  # S16 (1s+7i+8f) | exact Q.8 remainder (0 drift)
         if out_x != 0:
             self.prev_sign_x = -1 if out_x < 0 else 1
         if out_y != 0:
@@ -220,7 +243,8 @@ INV_Q16 = [0] + [((1 << 16) + (i >> 1)) // i for i in range(1, 65)]
 
 def compute_bg_sum_shr4(raw_frame):
     """純整數全幀像素總和右移 4 位 (複用 IC 現有 AE_SUM 全幀累加器，非單像素平均；0 除法、0 乘法、0 額外 LineBuf)"""
-    return max(1, int(np.sum(raw_frame, dtype=np.int32)) >> 4)
+    ae_sum = int(np.sum(raw_frame, dtype=np.int32))  # U(P_in+ceil(log2(W*H))) | exact AE_SUM (40x40 U10: U21, 36x36 U8: U19)
+    return max(1, ae_sum >> 4)                       # U(P_in+ceil(log2(W*H))-4) | TRUNC >>4 (40x40 U10: U17, 36x36 U8: U15)
 
 
 def ratio_q8_clamp_2x(num, den):
@@ -347,16 +371,16 @@ def csd_bandpass3x7_int(raw_frame, shift_bits=5, feat_bits=8):
     t15 = (s15 << 4) - s15
     t17 = (s17 << 4) + s17
     t116 = (s116 << 7) - (s116 << 3) - (s116 << 2)
-    acc = t116 + t7 - s1 - t11 - t15 - t17
+    acc = t116 + t7 - s1 - t11 - t15 - t17  # S(P_in+9) (1s+(P_in+8)i+0f) | exact CSD acc (U8: S17, U10: S19, chk S20)
 
     max_acc = int(np.max(np.abs(acc)))
     # S20 累加器範圍檢查 [-524288, +524287]
     ovf_cnt = int(np.sum((acc > ((1 << 19) - 1)) | (acc < -(1 << 19))))
 
-    q = sym_round_rshift_arr(acc, shift_bits)
+    q = sym_round_rshift_arr(acc, shift_bits)        # S(P_in+9-shift) | SYM_ROUND >>FeatureShift
     lim = (1 << (feat_bits - 1)) - 1
     sat_cnt = int(np.sum((q > lim) | (q < -lim)))
-    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)  # S(N) (1s+(N-1)i+0f) | SAT [-lim, +lim]
     return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
 
 
@@ -383,7 +407,7 @@ def corner3x3_int(raw_frame, shift_bits=2, feat_bits=4, flat_bias=2, acc_bits=16
     min_abs = np.min(abs_stack, axis=-1)
 
     cond = (max_abs - min_abs) > (np.abs(no_align) + int(flat_bias))
-    out = np.where(cond, min_abs, no_align).astype(np.int32)
+    out = np.where(cond, min_abs, no_align).astype(np.int32)  # S(P_in+2) (standalone) / S(P_in+6) (ctrl) | exact 2nd-diff
 
     max_acc = int(np.max(np.abs(out)))
     # S{acc_bits} 累加器範圍檢查 (預設 S16: [-32768, +32767]；串聯級聯可用 S20)
@@ -391,10 +415,10 @@ def corner3x3_int(raw_frame, shift_bits=2, feat_bits=4, flat_bias=2, acc_bits=16
     acc_lo = -(1 << (acc_bits - 1))
     ovf_cnt = int(np.sum((out > acc_hi) | (out < acc_lo)))
 
-    q = sym_round_rshift_arr(out, shift_bits)
+    q = sym_round_rshift_arr(out, shift_bits)        # S(acc-shift) | SYM_ROUND >>FeatureShift
     lim = (1 << (feat_bits - 1)) - 1
     sat_cnt = int(np.sum((q > lim) | (q < -lim)))
-    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)  # S(N) (1s+(N-1)i+0f) | SAT [-lim, +lim]
     return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
 
 
@@ -407,17 +431,17 @@ def box2_saddle3_int(raw_frame, shift_bits=5, feat_bits=4):
     回傳: (feat_int32, sat_cnt, total_pix, max_acc, ovf_cnt)
     """
     x = np.asarray(raw_frame, dtype=np.int32)
-    b = x[:-1, :-1] + x[:-1, 1:] + x[1:, :-1] + x[1:, 1:]
-    s = (b[:-2, 2:] + b[2:, :-2]) - (b[:-2, :-2] + b[2:, 2:])
+    b = x[:-1, :-1] + x[:-1, 1:] + x[1:, :-1] + x[1:, 1:]    # U(P_in+2) (0s+(P_in+2)i+0f) | exact 2x2 box sum (1 LB)
+    s = (b[:-2, 2:] + b[2:, :-2]) - (b[:-2, :-2] + b[2:, 2:])  # S(P_in+4) (1s+(P_in+3)i+0f) | exact saddle3 (2 LB, chk S16)
 
     max_acc = int(np.max(np.abs(s)))
     # S16 檢查 [-32768, +32767] (10-bit 像素理論上限 8184)
     ovf_cnt = int(np.sum((s > 32767) | (s < -32768)))
 
-    q = sym_round_rshift_arr(s, shift_bits)
+    q = sym_round_rshift_arr(s, shift_bits)          # S(P_in+4-shift) | SYM_ROUND >>FeatureShift
     lim = (1 << (feat_bits - 1)) - 1
     sat_cnt = int(np.sum((q > lim) | (q < -lim)))
-    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)  # S(N) (1s+(N-1)i+0f) | SAT [-lim, +lim]
     return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
 
 
@@ -466,7 +490,7 @@ def compute_squal_lap_var_q8(feat_int, return_ovf=False):
     return (val, ovf) if return_ovf else val
 
 
-def subpel_parabolic_2d_fixed(patch_int, subpel_bit=5, return_meta=False):
+def subpel_parabolic_2d_fixed(patch_int, subpel_bit=5, return_meta=False, bw_out=None):
     """
     全整數 2D 橢圓拋物面最小平方法次像素峰值求解 (0 通用除法器, CLZ S13 13x13-bit 乘法 -> S28 det -> frac_div_sat1_round):
       數學公式對應 (浮點最小平方法係數全部同乘 12 免除 /6 與 /4)：
@@ -481,31 +505,36 @@ def subpel_parabolic_2d_fixed(patch_int, subpel_bit=5, return_meta=False):
       return_meta=True : (dx_q, dy_q, used_fallback_1d, abs_det, ovf_cnt)
     """
     z = patch_int
-    a1 = 2 * int(z[0, 2] - z[0, 0] + z[1, 2] - z[1, 0] + z[2, 2] - z[2, 0])
-    a2 = 2 * int(z[2, 0] - z[0, 0] + z[2, 1] - z[0, 1] + z[2, 2] - z[0, 2])
+    a1 = 2 * int(z[0, 2] - z[0, 0] + z[1, 2] - z[1, 0] + z[2, 2] - z[2, 0])  # S(P+4) (1s+(P-5)i+8f) | exact 0-mul
+    a2 = 2 * int(z[2, 0] - z[0, 0] + z[2, 1] - z[0, 1] + z[2, 2] - z[0, 2])  # S(P+4) (1s+(P-5)i+8f) | exact 0-mul
     a3 = 2 * int(
         (int(z[0, 2]) + int(z[0, 0]) - 2 * int(z[0, 1]))
         + (int(z[1, 2]) + int(z[1, 0]) - 2 * int(z[1, 1]))
         + (int(z[2, 2]) + int(z[2, 0]) - 2 * int(z[2, 1]))
-    )
+    )  # S(P+5) (1s+(P-4)i+8f) | exact 0-mul (d_x = -2*a3: S(P+6))
     a4 = 2 * int(
         (int(z[2, 0]) + int(z[0, 0]) - 2 * int(z[1, 0]))
         + (int(z[2, 1]) + int(z[0, 1]) - 2 * int(z[1, 1]))
         + (int(z[2, 2]) + int(z[0, 2]) - 2 * int(z[1, 2]))
-    )
-    a5 = 3 * int(int(z[2, 2]) - int(z[2, 0]) - int(z[0, 2]) + int(z[0, 0]))
+    )  # S(P+5) (1s+(P-4)i+8f) | exact 0-mul (d_y = -2*a4: S(P+6))
+    a5 = 3 * int(int(z[2, 2]) - int(z[2, 0]) - int(z[0, 2]) + int(z[0, 0]))  # S(P+4) (1s+(P-5)i+8f) | exact 0-mul
+    if bw_out is not None:
+        bw_out['a1_a2_a5'] = max(abs(a1), abs(a2), abs(a5))
+        bw_out['dx_dy'] = max(abs(a3) << 1, abs(a4) << 1)
 
     # CLZ 動態正規化：將 a1..a5 壓進 S13 ([-4095, +4095])，乘法器由 29x29 縮至 13x13-bit
     m = max(abs(a1), abs(a2), abs(a3), abs(a4), abs(a5))
     sh = max(0, m.bit_length() - 12)
     if sh > 0:
-        a1 = max(-4095, min(4095, sym_round_rshift(a1, sh)))
-        a2 = max(-4095, min(4095, sym_round_rshift(a2, sh)))
-        a3 = max(-4095, min(4095, sym_round_rshift(a3, sh)))
-        a4 = max(-4095, min(4095, sym_round_rshift(a4, sh)))
-        a5 = max(-4095, min(4095, sym_round_rshift(a5, sh)))
+        a1 = max(-4095, min(4095, sym_round_rshift(a1, sh)))  # S13 (1s+12i+0f) | SYM_ROUND >>sh + SAT
+        a2 = max(-4095, min(4095, sym_round_rshift(a2, sh)))  # S13 (1s+12i+0f) | SYM_ROUND >>sh + SAT
+        a3 = max(-4095, min(4095, sym_round_rshift(a3, sh)))  # S13 (1s+12i+0f) | SYM_ROUND >>sh + SAT
+        a4 = max(-4095, min(4095, sym_round_rshift(a4, sh)))  # S13 (1s+12i+0f) | SYM_ROUND >>sh + SAT
+        a5 = max(-4095, min(4095, sym_round_rshift(a5, sh)))  # S13 (1s+12i+0f) | SYM_ROUND >>sh + SAT
 
-    det = 4 * a3 * a4 - a5 * a5
+    det = 4 * a3 * a4 - a5 * a5  # S28 (1s+27i+0f) | 13x13 mul (reused 6 cyc)
+    if bw_out is not None:
+        bw_out['det_or_den'] = abs(det)
     lim = 1 << (subpel_bit - 1)  # ±0.5 px in Q.subpel_bit
     s28_hi = (1 << 27) - 1
     s28_lo = -(1 << 27)
@@ -527,16 +556,18 @@ def subpel_parabolic_2d_fixed(patch_int, subpel_bit=5, return_meta=False):
             return dx_fb, dy_fb, True, abs(det), ovf
         return dx_fb, dy_fb, True
 
-    num_x = -2 * a4 * a1 + a5 * a2
-    num_y = -2 * a3 * a2 + a5 * a1
+    num_x = -2 * a4 * a1 + a5 * a2  # S28 (1s+27i+0f) | 13x13 mul
+    num_y = -2 * a3 * a2 + a5 * a1  # S28 (1s+27i+0f) | 13x13 mul
+    if bw_out is not None:
+        bw_out['det_or_den'] = max(abs(det), abs(num_x), abs(num_y))
     if num_x > s28_hi or num_x < s28_lo:
         ovf += 1
     if num_y > s28_hi or num_y < s28_lo:
         ovf += 1
-    dx_q = frac_div_sat1_round(num_x, det, frac_bits=subpel_bit)
-    dy_q = frac_div_sat1_round(num_y, det, frac_bits=subpel_bit)
-    dx_out = max(-lim, min(lim, dx_q))
-    dy_out = max(-lim, min(lim, dy_q))
+    dx_q = frac_div_sat1_round(num_x, det, frac_bits=subpel_bit)  # S7 (1s+1i+5f) | 2b/cyc shift-sub
+    dy_q = frac_div_sat1_round(num_y, det, frac_bits=subpel_bit)  # S7 (1s+1i+5f) | 2b/cyc shift-sub
+    dx_out = max(-lim, min(lim, dx_q))  # S6 (1s+0i+5f) | SAT [-16, +16] (+-0.5 px)
+    dy_out = max(-lim, min(lim, dy_q))  # S6 (1s+0i+5f) | SAT [-16, +16] (+-0.5 px)
     if return_meta:
         return dx_out, dy_out, False, abs(det), ovf
     return dx_out, dy_out, False
@@ -555,8 +586,8 @@ def _extract_parabolic_linear_sys(z):
         - a1 / a2 / a5 最壞位寬: S(N+4)
         - d_x / d_y 最壞位寬   : S(N+6)
     """
-    a1 = (int(z[0, 2]) - int(z[0, 0]) + int(z[1, 2]) - int(z[1, 0]) + int(z[2, 2]) - int(z[2, 0])) << 1
-    a2 = (int(z[2, 0]) - int(z[0, 0]) + int(z[2, 1]) - int(z[0, 1]) + int(z[2, 2]) - int(z[0, 2])) << 1
+    a1 = (int(z[0, 2]) - int(z[0, 0]) + int(z[1, 2]) - int(z[1, 0]) + int(z[2, 2]) - int(z[2, 0])) << 1  # S(P+4) | exact 0-mul
+    a2 = (int(z[2, 0]) - int(z[0, 0]) + int(z[2, 1]) - int(z[0, 1]) + int(z[2, 2]) - int(z[0, 2])) << 1  # S(P+4) | exact 0-mul
     dx_sum = (
         (2 * int(z[0, 1]) - int(z[0, 2]) - int(z[0, 0]))
         + (2 * int(z[1, 1]) - int(z[1, 2]) - int(z[1, 0]))
@@ -567,61 +598,72 @@ def _extract_parabolic_linear_sys(z):
         + (2 * int(z[1, 1]) - int(z[2, 1]) - int(z[0, 1]))
         + (2 * int(z[1, 2]) - int(z[2, 2]) - int(z[0, 2]))
     )
-    d_x = dx_sum << 2
-    d_y = dy_sum << 2
+    d_x = dx_sum << 2                                                     # S(P+6) | exact 0-mul (-2*a3)
+    d_y = dy_sum << 2                                                     # S(P+6) | exact 0-mul (-2*a4)
     d_diag = int(z[2, 2]) - int(z[2, 0]) - int(z[0, 2]) + int(z[0, 0])
-    a5 = (d_diag << 1) + d_diag
+    a5 = (d_diag << 1) + d_diag                                           # S(P+4) | exact 0-mul (3*d_diag)
     return a1, a2, d_x, d_y, a5
 
 
-def subpel_parabolic_1d_proj_fixed(patch_int, subpel_bit=5):
+def subpel_parabolic_1d_proj_fixed(patch_int, subpel_bit=5, bw_out=None):
     """
     2602 化簡階梯 1: 3x3 投影 1D 拋物線 (略去交叉項 a5，0 乘法器，僅 2 次 frac_div_sat1_round，~500 gates)
       - 係數來源: _extract_parabolic_linear_sys (浮點最小平方法同乘 12，d_x=-2*a3_fixed, d_y=-2*a4_fixed)
       - 計算式: x = a1 / d_x,  y = a2 / d_y
-      - 位寬: 輸入 N-bit -> a1/a2: S(N+4), d_x/d_y: S(N+6) -> 輸出 Q.5 ([-16, +16] = S6: 1s+0i+5f)
+      - 位寬: 輸入 P-bit -> a1/a2: S(P+4), d_x/d_y: S(P+6) -> 輸出 Q.5 ([-16, +16] = S6: 1s+0i+5f)
     """
-    a1, a2, d_x, d_y, _ = _extract_parabolic_linear_sys(patch_int)
+    a1, a2, d_x, d_y, a5 = _extract_parabolic_linear_sys(patch_int)
+    if bw_out is not None:
+        bw_out['a1_a2_a5'] = max(abs(a1), abs(a2), abs(a5))
+        bw_out['dx_dy'] = max(abs(d_x), abs(d_y))
+        bw_out['det_or_den'] = max(abs(d_x), abs(d_y))
     lim = 1 << (subpel_bit - 1)
-    dx_q = max(-lim, min(lim, frac_div_sat1_round(a1, d_x, frac_bits=subpel_bit))) if d_x > 0 else 0
-    dy_q = max(-lim, min(lim, frac_div_sat1_round(a2, d_y, frac_bits=subpel_bit))) if d_y > 0 else 0
+    dx_q = max(-lim, min(lim, frac_div_sat1_round(a1, d_x, frac_bits=subpel_bit))) if d_x > 0 else 0  # S6 (1s+0i+5f) | SAT
+    dy_q = max(-lim, min(lim, frac_div_sat1_round(a2, d_y, frac_bits=subpel_bit))) if d_y > 0 else 0  # S6 (1s+0i+5f) | SAT
     return dx_q, dy_q, False
 
 
-def subpel_parabolic_2d_approx_fixed(patch_int, subpel_bit=5):
+def subpel_parabolic_2d_approx_fixed(patch_int, subpel_bit=5, bw_out=None):
     """
     2602 化簡階梯 2: 「先除後乘」2 步 Gauss-Seidel 近似 2D 修正 (0 大乘法器，4 次小乘法或移位加減，4 次 frac_div_sat1_round)
-      - 係數來源: _extract_parabolic_linear_sys (同乘 12，d_x=-2*a3_fixed, d_y=-2*a4_fixed; a1/a2/a5: S(N+4), d_x/d_y: S(N+6))
+      - 係數來源: _extract_parabolic_linear_sys (同乘 12，d_x=-2*a3_fixed, d_y=-2*a4_fixed; a1/a2/a5: S(P+4), d_x/d_y: S(P+6))
       - 計算式: x0 = a1/d_x, y0 = a2/d_y, kx = a5/d_x, ky = a5/d_y (Q.6);
         執行 2 步 Gauss-Seidel 迭代 (x = x0 + kx*y, y = y0 + ky*x 連續兩輪，略去顯式分母 1 - kx*ky)
       - 位寬: x0/y0/kx/ky 為 Q.6 ([-64, +64] = S8: 1s+1i+6f)；無 ±63 夾限下 2 步中間值 x_q6/y_q6 最壞位寬為 S10 (1s+3i+6f)；
         最終輸出為 Q.5 ([-16, +16] = S6: 1s+0i+5f)
     """
     a1, a2, d_x, d_y, a5 = _extract_parabolic_linear_sys(patch_int)
+    if bw_out is not None:
+        bw_out['a1_a2_a5'] = max(abs(a1), abs(a2), abs(a5))
+        bw_out['dx_dy'] = max(abs(d_x), abs(d_y))
     lim = 1 << (subpel_bit - 1)
     q_shift = max(0, 6 - subpel_bit)
-    x0_q6 = frac_div_sat1_round(a1, d_x, frac_bits=6) if d_x > 0 else 0
-    y0_q6 = frac_div_sat1_round(a2, d_y, frac_bits=6) if d_y > 0 else 0
+    x0_q6 = frac_div_sat1_round(a1, d_x, frac_bits=6) if d_x > 0 else 0  # S8 (1s+1i+6f) | [-64,+64]
+    y0_q6 = frac_div_sat1_round(a2, d_y, frac_bits=6) if d_y > 0 else 0  # S8 (1s+1i+6f) | [-64,+64]
     if d_x <= 0 or d_y <= 0 or abs(a5) >= d_x or abs(a5) >= d_y:
-        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))
-        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))
+        if bw_out is not None:
+            bw_out['det_or_den'] = max(abs(x0_q6), abs(y0_q6))
+        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))    # S6 (1s+0i+5f) | SYM_ROUND + SAT
+        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))    # S6 (1s+0i+5f) | SYM_ROUND + SAT
         return dx_fb, dy_fb, True
 
-    kx_q6 = frac_div_sat1_round(a5, d_x, frac_bits=6)
-    ky_q6 = frac_div_sat1_round(a5, d_y, frac_bits=6)
-    x_q6 = x0_q6 + sym_round_rshift(kx_q6 * y0_q6, 6)
-    y_q6 = y0_q6 + sym_round_rshift(ky_q6 * x_q6, 6)
-    x_q6 = x0_q6 + sym_round_rshift(kx_q6 * y_q6, 6)
-    y_q6 = y0_q6 + sym_round_rshift(ky_q6 * x_q6, 6)
-    dx_q = max(-lim, min(lim, sym_round_rshift(x_q6, q_shift)))
-    dy_q = max(-lim, min(lim, sym_round_rshift(y_q6, q_shift)))
+    kx_q6 = frac_div_sat1_round(a5, d_x, frac_bits=6)                    # S8 (1s+1i+6f) | [-64,+64]
+    ky_q6 = frac_div_sat1_round(a5, d_y, frac_bits=6)                    # S8 (1s+1i+6f) | [-64,+64]
+    x_q6 = x0_q6 + sym_round_rshift(kx_q6 * y0_q6, 6)                    # S9 (1s+2i+6f) | SYM_ROUND >>6
+    y_q6 = y0_q6 + sym_round_rshift(ky_q6 * x_q6, 6)                     # S10 (1s+3i+6f)| SYM_ROUND >>6
+    x_q6 = x0_q6 + sym_round_rshift(kx_q6 * y_q6, 6)                     # S10 (1s+3i+6f)| SYM_ROUND >>6
+    y_q6 = y0_q6 + sym_round_rshift(ky_q6 * x_q6, 6)                     # S10 (1s+3i+6f)| SYM_ROUND >>6
+    if bw_out is not None:
+        bw_out['det_or_den'] = max(abs(x_q6), abs(y_q6))
+    dx_q = max(-lim, min(lim, sym_round_rshift(x_q6, q_shift)))          # S6 (1s+0i+5f) | SYM_ROUND + SAT
+    dy_q = max(-lim, min(lim, sym_round_rshift(y_q6, q_shift)))          # S6 (1s+0i+5f) | SYM_ROUND + SAT
     return dx_q, dy_q, False
 
 
-def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False):
+def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False, bw_out=None):
     """
     2602 化簡階梯 3: 「先除後乘」精確分解 2D 拋物面 (與完整 parabolic_2d 數學 100% 等價！)
-      - 係數來源: _extract_parabolic_linear_sys (同乘 12，d_x=-2*a3_fixed, d_y=-2*a4_fixed; a1/a2/a5: S(N+4), d_x/d_y: S(N+6))
+      - 係數來源: _extract_parabolic_linear_sys (同乘 12，d_x=-2*a3_fixed, d_y=-2*a4_fixed; a1/a2/a5: S(P+4), d_x/d_y: S(P+6))
       - 0 通用除法器、0 大乘法器：
         無額外夾限時 x0/y0/kx/ky 範圍 [-64, +64] 為 S8 (1s+1i+6f)，需 3 次 8x8 小乘法 (最大 64*64=4096)；
         若 RTL 額外對 Q.6 夾限於 ±63，則可縮為 S7 (1s+0i+6f) 與 7x7 小乘法 (或 6-cycle 移位加減 = 0 乘法器)
@@ -630,55 +672,66 @@ def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False)
       - 位寬: x0/y0/kx/ky 為 S8 (1s+1i+6f, Q.6)；nx_q12/ny_q12/den_q12 嚴格落於 S16；最終輸出為 Q.5 ([-16, +16] = S6: 1s+0i+5f)
     """
     a1, a2, d_x, d_y, a5 = _extract_parabolic_linear_sys(patch_int)
+    if bw_out is not None:
+        bw_out['a1_a2_a5'] = max(abs(a1), abs(a2), abs(a5))
+        bw_out['dx_dy'] = max(abs(d_x), abs(d_y))
     lim = 1 << (subpel_bit - 1)
     q_shift = max(0, 6 - subpel_bit)
-    x0_q6 = frac_div_sat1_round(a1, d_x, frac_bits=6) if d_x > 0 else 0
-    y0_q6 = frac_div_sat1_round(a2, d_y, frac_bits=6) if d_y > 0 else 0
+    x0_q6 = frac_div_sat1_round(a1, d_x, frac_bits=6) if d_x > 0 else 0  # S8 (1s+1i+6f) | [-64,+64]
+    y0_q6 = frac_div_sat1_round(a2, d_y, frac_bits=6) if d_y > 0 else 0  # S8 (1s+1i+6f) | [-64,+64]
 
     if d_x <= 0 or d_y <= 0 or abs(a5) >= d_x or abs(a5) >= d_y:
-        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))
-        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))
+        if bw_out is not None:
+            bw_out['det_or_den'] = 0
+        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))    # S6 (1s+0i+5f) | SYM_ROUND + SAT
+        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))    # S6 (1s+0i+5f) | SYM_ROUND + SAT
         if return_meta:
             return dx_fb, dy_fb, True, 0, 0
         return dx_fb, dy_fb, True
 
-    kx_q6 = frac_div_sat1_round(a5, d_x, frac_bits=6)
-    ky_q6 = frac_div_sat1_round(a5, d_y, frac_bits=6)
+    kx_q6 = frac_div_sat1_round(a5, d_x, frac_bits=6)                    # S8 (1s+1i+6f) | [-64,+64]
+    ky_q6 = frac_div_sat1_round(a5, d_y, frac_bits=6)                    # S8 (1s+1i+6f) | [-64,+64]
     # 8x8 小乘法 (無 ±63 夾限時 S8 [-64,+64] 最大 64*64=4096；加 ±63 夾限則為 S7 7x7 乘法)
-    nx_q12 = (x0_q6 << 6) + kx_q6 * y0_q6
-    ny_q12 = (y0_q6 << 6) + ky_q6 * x0_q6
-    den_q12 = (1 << 12) - kx_q6 * ky_q6
+    nx_q12 = (x0_q6 << 6) + kx_q6 * y0_q6                                # S15 (1s+2i+12f)| 8x8 mul (max 8192, chk S16)
+    ny_q12 = (y0_q6 << 6) + ky_q6 * x0_q6                                # S15 (1s+2i+12f)| 8x8 mul (max 8192, chk S16)
+    den_q12 = (1 << 12) - kx_q6 * ky_q6                                  # U13 (0s+1i+12f)| 8x8 mul (max 4096, chk S16)
+    if bw_out is not None:
+        bw_out['det_or_den'] = max(abs(nx_q12), abs(ny_q12), abs(den_q12))
     # 顯式 S16 檢查 (理論上限 <= 8192)
     ovf = 1 if (abs(nx_q12) > 32767 or abs(ny_q12) > 32767 or den_q12 <= 0 or den_q12 > 32767) else 0
     if den_q12 <= 0:
-        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))
-        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))
+        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))    # S6 (1s+0i+5f) | SYM_ROUND + SAT
+        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))    # S6 (1s+0i+5f) | SYM_ROUND + SAT
         if return_meta:
             return dx_fb, dy_fb, True, abs(den_q12), ovf
         return dx_fb, dy_fb, True
 
-    dx_q = max(-lim, min(lim, frac_div_sat1_round(nx_q12, den_q12, frac_bits=subpel_bit)))
-    dy_q = max(-lim, min(lim, frac_div_sat1_round(ny_q12, den_q12, frac_bits=subpel_bit)))
+    dx_q = max(-lim, min(lim, frac_div_sat1_round(nx_q12, den_q12, frac_bits=subpel_bit)))  # S6 (1s+0i+5f) | SAT
+    dy_q = max(-lim, min(lim, frac_div_sat1_round(ny_q12, den_q12, frac_bits=subpel_bit)))  # S6 (1s+0i+5f) | SAT
     if return_meta:
         return dx_q, dy_q, False, abs(den_q12), ovf
     return dx_q, dy_q, False
 
 
-def subpel_optnavi_3x3_fixed(patch_int, subpel_bit=5):
+def subpel_optnavi_3x3_fixed(patch_int, subpel_bit=5, bw_out=None):
     """
     基準對照組: 3x3 (1,2,1)>>2 投影 1D 次像素內插 + frac_div_sat1_round (外加 2*c - l - r > 0 凹向保護)，
     適合做極簡次像素架構 A/B 對比。
     """
     z = patch_int
-    vl = (int(z[0, 0]) + 2 * int(z[1, 0]) + int(z[2, 0])) >> 2
-    vc = (int(z[0, 1]) + 2 * int(z[1, 1]) + int(z[2, 1])) >> 2
-    vr = (int(z[0, 2]) + 2 * int(z[1, 2]) + int(z[2, 2])) >> 2
+    vl = (int(z[0, 0]) + 2 * int(z[1, 0]) + int(z[2, 0])) >> 2  # S(P) (Q.8) | TRUNC >>2
+    vc = (int(z[0, 1]) + 2 * int(z[1, 1]) + int(z[2, 1])) >> 2  # S(P) (Q.8) | TRUNC >>2
+    vr = (int(z[0, 2]) + 2 * int(z[1, 2]) + int(z[2, 2])) >> 2  # S(P) (Q.8) | TRUNC >>2
 
-    ht = (int(z[0, 0]) + 2 * int(z[0, 1]) + int(z[0, 2])) >> 2
-    hc = (int(z[1, 0]) + 2 * int(z[1, 1]) + int(z[1, 2])) >> 2
-    hb = (int(z[2, 0]) + 2 * int(z[2, 1]) + int(z[2, 2])) >> 2
+    ht = (int(z[0, 0]) + 2 * int(z[0, 1]) + int(z[0, 2])) >> 2  # S(P) (Q.8) | TRUNC >>2
+    hc = (int(z[1, 0]) + 2 * int(z[1, 1]) + int(z[1, 2])) >> 2  # S(P) (Q.8) | TRUNC >>2
+    hb = (int(z[2, 0]) + 2 * int(z[2, 1]) + int(z[2, 2])) >> 2  # S(P) (Q.8) | TRUNC >>2
 
     lim = 1 << (subpel_bit - 1)
+    if bw_out is not None:
+        bw_out['a1_a2_a5'] = max(abs(vr - vl), abs(hb - ht))
+        bw_out['dx_dy'] = max(abs(2 * vc - vl - vr), abs(2 * hc - ht - hb))
+        bw_out['det_or_den'] = max(abs(vc - min(vl, vr)), abs(hc - min(ht, hb)))
 
     def _interp(l, c, r):
         if (2 * c - l - r) <= 0:
@@ -688,10 +741,10 @@ def subpel_optnavi_3x3_fixed(patch_int, subpel_bit=5):
         y_plus = c - min_v
         if y_plus <= 0 or y == 0:
             return 0
-        res = frac_div_sat1_round(y, y_plus, frac_bits=subpel_bit)
+        res = frac_div_sat1_round(y, y_plus, frac_bits=subpel_bit)  # S7 (1s+1i+5f) | 2b/cyc shift-sub
         if l > r:
             res = -res
-        return max(-lim, min(lim, res))
+        return max(-lim, min(lim, res))                             # S6 (1s+0i+5f) | SAT [-16, +16]
 
     return _interp(vl, vc, vr), _interp(ht, hc, hb), False
 
@@ -722,7 +775,8 @@ class FixedPointTracker:
                  glass_enter_core_e=6000, surface_debounce=24,
                  sup_jtr_mode=0, sup_jtr_in_thd_q8=48, sup_jtr_out_thd_q8=48,
                  sup_jtr_in_cnt=10, hyster_mode=0, hyster_step_thd_q8=32,
-                 hyster_diag_min_len_q8=64):
+                 hyster_diag_min_len_q8=64,
+                 raw_bits=None, roi_shape=None):
         self.r = int(search_radius)
         # subpixel_scale=32 -> subpel_bit=5
         self.subpixel_scale = int(subpixel_scale)
@@ -910,8 +964,187 @@ class FixedPointTracker:
             'subpel_fallback_1d_count': 0,
         }
         self._validate_filter_config()
+        self._bw_raw_bits = int(raw_bits) if raw_bits is not None else None
+        self._bw_roi_shape = tuple(roi_shape) if roi_shape is not None else None  # (H_rows, W_cols)
+        self._bw_specs = {}
+        self._bw_max = {}
+        self._bw_ovf = {}
+        self._bw_initialized = False
+        self._init_bitwidth_specs()
         if self.static_bias_table_q8 is not None:
             self._check_bs_s24_overflow()
+            bs_max = int(np.max(np.abs(self.static_bias_table_q8)))
+            self._bw_record('csbc_bs_q8', bs_max)
+
+    def _init_bitwidth_specs(self, raw_frame=None):
+        """依當下 (P_in, W x H, N, bandpass_type, apply_csbc) 動態計算整條 Pipeline 16 個關鍵節點之理論安全位寬"""
+        if raw_frame is not None:
+            h, w = raw_frame.shape
+            self._bw_roi_shape = (int(h), int(w))
+            if self._bw_raw_bits is None:
+                if raw_frame.dtype == np.uint8:
+                    self._bw_raw_bits = 8
+                else:
+                    max_pix = int(np.max(raw_frame)) if raw_frame.size > 0 else 0
+                    self._bw_raw_bits = 10 if (max_pix > 255 or (h == 40 and w == 40)) else 8
+        P_in = self._bw_raw_bits if self._bw_raw_bits is not None else 8
+        if self._bw_roi_shape is not None:
+            H, W = self._bw_roi_shape
+        else:
+            H, W = (40, 40) if P_in >= 10 else (36, 36)
+
+        bt = str(self.bandpass_type).lower()
+        if bt == 'corner3x3' or (self.use_corner_filter and not self.use_bandpass_filter and bt == 'none'):
+            W_f, H_f = max(8, W - 2), max(8, H - 2)
+            filt_bits, filt_formula = P_in + 2, "S(P_in+2)"
+        elif bt == 'box2_saddle3':
+            W_f, H_f = max(8, W - 3), max(8, H - 3)
+            filt_bits, filt_formula = P_in + 4, "S(P_in+4)"
+        elif bt == 'optnavi_ctrl':
+            W_f, H_f = max(8, W - 5), max(8, H - 5)
+            filt_bits, filt_formula = P_in + 6, "S(P_in+6)"
+        else:
+            W_f, H_f = max(8, W - 6), max(8, H - 2)
+            filt_bits, filt_formula = P_in + 9, "S(P_in+9)"
+
+        N = int(self.feat_bits)
+        lim = (1 << (N - 1)) - 1
+        B_wh = (W * H - 1).bit_length() if (W * H) > 1 else 1
+        B_A = (W_f * H_f - 1).bit_length() if (W_f * H_f) > 1 else 1
+        B_H = (H_f - 1).bit_length() if H_f > 1 else 1
+        has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
+
+        if not has_csbc:
+            P = 2 * N + 7
+            patch_formula = "S(2N+7)"
+        elif self.ae_scalar_mode == 'none':
+            P = 2 * N + 8
+            patch_formula = "S(2N+8)"
+        else:
+            P = ((5 * lim * lim) << 8).bit_length() + 1
+            patch_formula = "S(2N+9/10)"
+
+        sm = self.subpixel_mode
+        if sm == 'parabolic_2d':
+            det_bits, det_formula = 28, "S28 (CLZ S13)"
+        elif sm == 'parabolic_2d_decomp':
+            det_bits, det_formula = 16, "S16 (Q.12)"
+        elif sm == 'parabolic_2d_approx':
+            det_bits, det_formula = 10, "S10 (2-step Q.6)"
+        else:
+            det_bits, det_formula = P + 6, "S(P+6)"
+
+        specs = [
+            ('ae_sum',            'S0', False, P_in + B_wh,      "U(P_in+ceil(log2(W*H)))"),
+            ('bg_sum_shr4',       'S0', False, P_in + B_wh - 4,  "U(P_in+ceil(log2(W*H))-4)"),
+            ('filter_acc',        'S1', True,  filt_bits,        filt_formula),
+            ('feature_map',       'S1', True,  N,                "S(N)"),
+            ('corr_sum_rc',       'S2', True,  2 * N - 1 + B_A,  "S(2N-1+B_A)"),
+            ('corr_mul_w',        'S2', True,  2 * N + 15 + B_H, "S(2N+15+B_H)"),
+            ('patch_cov_q8',      'S2', True,  P,                patch_formula),
+            ('csbc_bs_q8',        'S3', True,  2 * N + 8,        "S(2N+8)"),
+            ('sharp_margin',      'S3', True,  P + 4,            "S(P+4)"),
+            ('subpel_a1_a2_a5',   'S4', True,  P + 4,            "S(P+4)"),
+            ('subpel_dx_dy',      'S4', True,  P + 6,            "S(P+6)"),
+            ('subpel_det_or_den', 'S4', True,  det_bits,         det_formula),
+            ('subpel_out_q5',     'S4', True,  self.subpel_bit + 1, "S6 (1s+0i+5f)"),
+            ('vel_q8',            'S5', True,  16,               "S16 (1s+7i+8f)"),
+            ('dist2_q16',         'S5', False, 24,               "U24 (0s+8i+16f)"),
+            ('postproc_rem_q8',   'S6', True,  16,               "S16 (1s+7i+8f)"),
+        ]
+        self._bw_order = [s[0] for s in specs]
+        self._bw_params = {
+            'raw_bits': P_in,
+            'roi_w': W,
+            'roi_h': H,
+            'feat_w': W_f,
+            'feat_h': H_f,
+            'feat_bits': N,
+            'bandpass_type': bt,
+            'subpixel_mode': sm,
+            'has_csbc': has_csbc,
+            'patch_bits_P': P,
+        }
+        for name, stage, signed, bits, formula in specs:
+            lim_val = ((1 << (bits - 1)) - 1) if signed else ((1 << bits) - 1)
+            self._bw_specs[name] = {
+                'stage': stage,
+                'signed': signed,
+                'spec_bits': bits,
+                'formula': formula,
+                'limit': lim_val,
+            }
+            if name not in self._bw_max:
+                self._bw_max[name] = 0
+                self._bw_ovf[name] = 0
+        if raw_frame is not None:
+            self._bw_initialized = True
+
+    def _bw_record(self, name, abs_val):
+        """輕量單節點位寬探針 (記錄實測最大絕對值與理論位寬溢位次數，不改動任何數值)"""
+        v = int(abs_val)
+        if v > self._bw_max[name]:
+            self._bw_max[name] = v
+        if v > self._bw_specs[name]['limit']:
+            self._bw_ovf[name] += 1
+
+    def get_bitwidth_report(self):
+        """
+        回傳全 Pipeline 動態位寬體檢報告 (供 run_meta.json 與終端機摘要輸出):
+          每個節點含 spec_bits, measured_max_abs, used_bits, margin_bits, ovf_count。
+        """
+        nodes = []
+        total_ovf = 0
+        for name in self._bw_order:
+            sp = self._bw_specs[name]
+            m_abs = int(self._bw_max[name])
+            signed = sp['signed']
+            prefix = 'S' if signed else 'U'
+            if m_abs == 0:
+                used_bits = 1
+            else:
+                used_bits = (m_abs.bit_length() + 1) if signed else m_abs.bit_length()
+            spec_bits = int(sp['spec_bits'])
+            margin_bits = spec_bits - used_bits
+            ovf = int(self._bw_ovf[name])
+            total_ovf += ovf
+            nodes.append({
+                'name': name,
+                'stage': sp['stage'],
+                'signed': signed,
+                'formula': sp['formula'],
+                'spec_bits': spec_bits,
+                'spec_fmt': f"{prefix}{spec_bits}",
+                'measured_max_abs': m_abs,
+                'used_bits': used_bits,
+                'used_fmt': f"{prefix}{used_bits}",
+                'margin_bits': margin_bits,
+                'ovf_count': ovf,
+            })
+        return {
+            'params': dict(self._bw_params),
+            'nodes': nodes,
+            'total_ovf_count': total_ovf,
+        }
+
+    def format_bitwidth_report(self):
+        """格式化精簡終端機位寬體檢表"""
+        rep = self.get_bitwidth_report()
+        p = rep['params']
+        lines = [
+            f"  [Bit-Width 體檢表] P_in=U{p['raw_bits']}, ROI={p['roi_w']}x{p['roi_h']} (col x row), "
+            f"Feat={p['feat_w']}x{p['feat_h']} S{p['feat_bits']}, Filter={p['bandpass_type']}, "
+            f"Subpel={p['subpixel_mode']}, CSBC={'ON' if p['has_csbc'] else 'OFF'} (P=S{p['patch_bits_P']})",
+            "  Stage | Signal / Buffer   | Formula                   | Spec |   Measured Max | Used | Margin | Ovf",
+            "  ------+-------------------+---------------------------+------+----------------+------+--------+----",
+        ]
+        for nd in rep['nodes']:
+            lines.append(
+                f"  {nd['stage']:<5s} | {nd['name']:<17s} | {nd['formula']:<25s} | "
+                f"{nd['spec_fmt']:<4s} | {nd['measured_max_abs']:>14,d} | {nd['used_fmt']:<4s} | "
+                f"{nd['margin_bits']:>+4d} b | {nd['ovf_count']:>3d}"
+            )
+        return "\n".join(lines)
 
     def _check_bs_s24_overflow(self):
         """顯式檢查 static_bias_table_q8 是否超出 S24 ([-8388608, +8388607])"""
@@ -923,6 +1156,8 @@ class FixedPointTracker:
         if ovf > 0:
             self.fp_stats['overflow_count'] += ovf
             np.clip(self.static_bias_table_q8, s24_lo, s24_hi, out=self.static_bias_table_q8)
+        if hasattr(self, '_bw_specs') and 'csbc_bs_q8' in self._bw_specs:
+            self._bw_record('csbc_bs_q8', int(np.max(np.abs(self.static_bias_table_q8))))
 
     def _reset_csbc_scan_state(self):
         """清空 41 格中心對稱掃描緩衝區與 3 個純量暫存器"""
@@ -1044,6 +1279,9 @@ class FixedPointTracker:
         if m_acc > self.fp_stats['max_filter_acc']:
             self.fp_stats['max_filter_acc'] = m_acc
         self.fp_stats['overflow_count'] += ovf
+        self._bw_record('filter_acc', m_acc)
+        if feat.size > 0:
+            self._bw_record('feature_map', int(np.max(np.abs(feat))))
         return feat
 
     def eval_cov_fixed_q8(self, ref_i, cur_i, ux, uy, apply_csbc=False):
@@ -1061,39 +1299,43 @@ class FixedPointTracker:
         subR = ref_i[y1:y2, x1:x2]
         subC = cur_i[y1 + uy:y2 + uy, x1 + ux:x2 + ux]
 
-        sum_rc = int(np.sum(subR * subC))
+        sum_rc = int(np.sum(subR * subC))  # S(2N-1+B_A) (1s+(2N+B_A-2)i+0f) | exact acc (4b:S18, 8b:S26)
         abs_rc = abs(sum_rc)
         if abs_rc > self.fp_stats['max_corr_acc']:
             self.fp_stats['max_corr_acc'] = abs_rc
+        self._bw_record('corr_sum_rc', abs_rc)
         # 嚴格依檔頭硬體規格 S26 ([-33554432, +33554431]) 檢查相關累加器溢位
         if sum_rc > ((1 << 25) - 1) or sum_rc < -(1 << 25):
             self.fp_stats['overflow_count'] += 1
 
-        iw, ih = INV_Q16[rw], INV_Q16[rh]
-        mul_w = sum_rc * iw
-        if abs(mul_w) > self.fp_stats['max_mul_acc']:
-            self.fp_stats['max_mul_acc'] = abs(mul_w)
-        if abs(mul_w) > ((1 << 39) - 1):
+        iw, ih = INV_Q16[rw], INV_Q16[rh]  # U14 (0s+0i+14f) | 1D area reciprocal ROM
+        mul_w = sum_rc * iw                # S(2N+15+B_H) | exact mul (4b:S29, 8b:S37, chk S40)
+        abs_mul_w = abs(mul_w)
+        if abs_mul_w > self.fp_stats['max_mul_acc']:
+            self.fp_stats['max_mul_acc'] = abs_mul_w
+        self._bw_record('corr_mul_w', abs_mul_w)
+        if abs_mul_w > ((1 << 39) - 1):
             self.fp_stats['overflow_count'] += 1
 
         # (sum_rc << 8) / (rw*rh) = sym_round_rshift(sym_round_rshift(sum_rc * INV_Q16[rw], 12) * INV_Q16[rh], 12)
-        avg_rc_q8 = sym_round_rshift(sym_round_rshift(mul_w, 12) * ih, 12)
+        avg_rc_q8 = sym_round_rshift(sym_round_rshift(mul_w, 12) * ih, 12)  # S(2N+7) (Q.8) | SYM_ROUND >>12 x2
         if self.zero_mean_cov:
-            sum_r = int(np.sum(subR))
-            sum_c = int(np.sum(subC))
-            avg_r_q8 = sym_round_rshift(sym_round_rshift(sum_r * iw, 12) * ih, 12)
-            avg_c_q8 = sym_round_rshift(sym_round_rshift(sum_c * iw, 12) * ih, 12)
-            cov_q8 = avg_rc_q8 - sym_round_rshift(avg_r_q8 * avg_c_q8, 8)
+            sum_r = int(np.sum(subR))      # S(N+B_A) | exact row-col sum
+            sum_c = int(np.sum(subC))      # S(N+B_A) | exact row-col sum
+            avg_r_q8 = sym_round_rshift(sym_round_rshift(sum_r * iw, 12) * ih, 12)  # S(N+8) (Q.8) | SYM_ROUND >>12 x2
+            avg_c_q8 = sym_round_rshift(sym_round_rshift(sum_c * iw, 12) * ih, 12)  # S(N+8) (Q.8) | SYM_ROUND >>12 x2
+            cov_q8 = avg_rc_q8 - sym_round_rshift(avg_r_q8 * avg_c_q8, 8)           # S(2N+7) (Q.8) | zero-mean cov
         else:
             cov_q8 = avg_rc_q8
 
         if apply_csbc and self.static_bias_table_q8 is not None:
             L = self.csbc_max_lag
             if abs(ux) <= L and abs(uy) <= L:
-                bval = int(self.static_bias_table_q8[uy + L, ux + L])
+                bval = int(self.static_bias_table_q8[uy + L, ux + L])  # S(2N+8) (Q.8) | static bias B_S
                 if self._frame_ae_scale_q8 != 256:
-                    bval = sym_round_rshift(bval * self._frame_ae_scale_q8, 8)
-                cov_q8 -= bval
+                    bval = sym_round_rshift(bval * self._frame_ae_scale_q8, 8)  # S(2N+10) (Q.8) | AE scaled B_S
+                cov_q8 -= bval                                         # S(P) (1s+(P-9)i+8f) | patch_int
+        self._bw_record('patch_cov_q8', abs(cov_q8))
         return cov_q8
 
     @staticmethod
@@ -1186,8 +1428,8 @@ class FixedPointTracker:
             sh = 4  # >>4 (1/16)
         else:
             sh = 2  # >>2 (1/4)
-        self.vx_q8 += sym_round_rshift(ex, sh)
-        self.vy_q8 += sym_round_rshift(ey, sh)
+        self.vx_q8 += sym_round_rshift(ex, sh)  # S16 (1s+7i+8f) | SYM_ROUND >>2/>>4
+        self.vy_q8 += sym_round_rshift(ey, sh)  # S16 (1s+7i+8f) | SYM_ROUND >>2/>>4
         # 顯式檢查 vx_q8 / vy_q8 是否超出 S16 ([-32768, +32767])
         if self.vx_q8 > 32767 or self.vx_q8 < -32768:
             self.fp_stats['overflow_count'] += 1
@@ -1195,22 +1437,21 @@ class FixedPointTracker:
         if self.vy_q8 > 32767 or self.vy_q8 < -32768:
             self.fp_stats['overflow_count'] += 1
             self.vy_q8 = max(-32768, min(32767, self.vy_q8))
+        self._bw_record('vel_q8', max(abs(self.vx_q8), abs(self.vy_q8)))
 
     def _compute_subpixel(self, patch_int):
+        bw = {}
         if self.subpixel_mode == 'optnavi_3x3':
-            dx_q, dy_q, _ = subpel_optnavi_3x3_fixed(patch_int, subpel_bit=self.subpel_bit)
-            return dx_q, dy_q
-        if self.subpixel_mode == 'parabolic_1d_proj':
-            dx_q, dy_q, _ = subpel_parabolic_1d_proj_fixed(patch_int, subpel_bit=self.subpel_bit)
-            return dx_q, dy_q
-        if self.subpixel_mode == 'parabolic_2d_approx':
-            dx_q, dy_q, fb1d = subpel_parabolic_2d_approx_fixed(patch_int, subpel_bit=self.subpel_bit)
+            dx_q, dy_q, _ = subpel_optnavi_3x3_fixed(patch_int, subpel_bit=self.subpel_bit, bw_out=bw)
+        elif self.subpixel_mode == 'parabolic_1d_proj':
+            dx_q, dy_q, _ = subpel_parabolic_1d_proj_fixed(patch_int, subpel_bit=self.subpel_bit, bw_out=bw)
+        elif self.subpixel_mode == 'parabolic_2d_approx':
+            dx_q, dy_q, fb1d = subpel_parabolic_2d_approx_fixed(patch_int, subpel_bit=self.subpel_bit, bw_out=bw)
             if fb1d:
                 self.fp_stats['subpel_fallback_1d_count'] += 1
-            return dx_q, dy_q
-        if self.subpixel_mode == 'parabolic_2d_decomp':
+        elif self.subpixel_mode == 'parabolic_2d_decomp':
             dx_q, dy_q, fb1d, abs_den, ovf = subpel_parabolic_2d_decomp_fixed(
-                patch_int, subpel_bit=self.subpel_bit, return_meta=True
+                patch_int, subpel_bit=self.subpel_bit, return_meta=True, bw_out=bw
             )
             if abs_den > self.fp_stats['max_subpel_det']:
                 self.fp_stats['max_subpel_det'] = abs_den
@@ -1218,16 +1459,21 @@ class FixedPointTracker:
                 self.fp_stats['overflow_count'] += ovf
             if fb1d:
                 self.fp_stats['subpel_fallback_1d_count'] += 1
-            return dx_q, dy_q
-        dx_q, dy_q, fb1d, abs_det, ovf = subpel_parabolic_2d_fixed(
-            patch_int, subpel_bit=self.subpel_bit, return_meta=True
-        )
-        if abs_det > self.fp_stats['max_subpel_det']:
-            self.fp_stats['max_subpel_det'] = abs_det
-        if ovf > 0:
-            self.fp_stats['overflow_count'] += ovf
-        if fb1d:
-            self.fp_stats['subpel_fallback_1d_count'] += 1
+        else:
+            dx_q, dy_q, fb1d, abs_det, ovf = subpel_parabolic_2d_fixed(
+                patch_int, subpel_bit=self.subpel_bit, return_meta=True, bw_out=bw
+            )
+            if abs_det > self.fp_stats['max_subpel_det']:
+                self.fp_stats['max_subpel_det'] = abs_det
+            if ovf > 0:
+                self.fp_stats['overflow_count'] += ovf
+            if fb1d:
+                self.fp_stats['subpel_fallback_1d_count'] += 1
+        if bw:
+            self._bw_record('subpel_a1_a2_a5', bw.get('a1_a2_a5', 0))
+            self._bw_record('subpel_dx_dy', bw.get('dx_dy', 0))
+            self._bw_record('subpel_det_or_den', bw.get('det_or_den', 0))
+        self._bw_record('subpel_out_q5', max(abs(dx_q), abs(dy_q)))
         return dx_q, dy_q
 
     def _compute_ae_inv_scale_q8(self, bg_a, bg_b, ref_cal_bg=None):
@@ -1803,8 +2049,14 @@ class FixedPointTracker:
                 self.glass_frames += 1
             else:
                 self.desk_frames += 1
+        if not self._bw_initialized:
+            self._init_bitwidth_specs(raw_frame=raw_frame)
+        ae_sum_frame = int(np.sum(raw_frame, dtype=np.int32))  # U(P_in+ceil(log2(W*H))) | exact AE_SUM (1x/frame)
+        bg_shr4_frame = max(1, ae_sum_frame >> 4)              # U(P_in+ceil(log2(W*H))-4) | TRUNC >>4 (1x/frame)
+        self._bw_record('ae_sum', ae_sum_frame)
+        self._bw_record('bg_sum_shr4', bg_shr4_frame)
         if self.ae_scalar_mode == 'raw_sum' or self.online_csbc_mode != 'off':
-            self.cur_bg_level = compute_bg_sum_shr4(raw_frame)
+            self.cur_bg_level = bg_shr4_frame
         sat_before = self.fp_stats['sat_pixels']
         cur_frame = self.preprocess_frame_int(raw_frame)
         frame_sat_cnt = self.fp_stats['sat_pixels'] - sat_before
@@ -1980,8 +2232,9 @@ class FixedPointTracker:
                         u0 = max(1, min(2 * r - 1, u_idx))
                         v0 = max(1, min(2 * r - 1, v_idx))
                         sum9 = int(np.sum(surface[v0 - 1:v0 + 2, u0 - 1:u0 + 2]))
-                    sharp_margin = 9 * b_sc - sum9
-                    sharp_req = (b_sc * self.coast_sharp_thd_q8) >> 5
+                    sharp_margin = 9 * b_sc - sum9                         # S(P+4) (Q.8) | 0-mul sharpness margin (chk S32)
+                    sharp_req = (b_sc * self.coast_sharp_thd_q8) >> 5      # S(P+3) (Q.8) | TRUNC >>5 (chk S32)
+                    self._bw_record('sharp_margin', max(abs(sharp_margin), abs(sharp_req)))
                     s32_hi = (1 << 31) - 1
                     s32_lo = -(1 << 31)
                     if sharp_margin > s32_hi or sharp_margin < s32_lo or sharp_req > s32_hi or sharp_req < s32_lo:
@@ -2059,7 +2312,9 @@ class FixedPointTracker:
             tl_ref_bg = self.ref_bg_level
             tl_ref_idx = self.ref_idx
 
-            dist2_q16 = self.last_dx_q8 * self.last_dx_q8 + self.last_dy_q8 * self.last_dy_q8
+            dist2_q16 = self.last_dx_q8 * self.last_dx_q8 + self.last_dy_q8 * self.last_dy_q8  # U24 (0s+8i+16f) | 0-sqrt dist^2
+            self._bw_record('vel_q8', max(abs(self.last_dx_q8), abs(self.last_dy_q8)))
+            self._bw_record('dist2_q16', dist2_q16)
             if (dist2_q16 >= self.kf_d2_q16 and cur_var_q8 >= self.th_kf_var_q8) or (dist2_q16 >= self.max_d2_q16):
                 self.ref_frame = cur_frame
                 self.ref_idx = frame_idx
@@ -2124,7 +2379,9 @@ class FixedPointTracker:
             self.last_dx_q8 = dx_q8
             self.last_dy_q8 = dy_q8
 
-            dist2_q16 = self.last_dx_q8 * self.last_dx_q8 + self.last_dy_q8 * self.last_dy_q8
+            dist2_q16 = self.last_dx_q8 * self.last_dx_q8 + self.last_dy_q8 * self.last_dy_q8  # U24 (0s+8i+16f) | 0-sqrt dist^2
+            self._bw_record('vel_q8', max(abs(self.last_dx_q8), abs(self.last_dy_q8)))
+            self._bw_record('dist2_q16', dist2_q16)
             # 4-bit feat_shift=2 下 SQUAL 以等價尺度換算後常遠高於 5，仍保留低紋理保護
             if (dist2_q16 >= self.kf_d2_q16 and squal_int >= 1) or (dist2_q16 >= self.max_d2_q16):
                 self.ref_frame = cur_frame
@@ -2146,9 +2403,10 @@ class FixedPointTracker:
             self.max_steady_corr_evals_per_frame = frame_corr_evals
 
         # 輸出後處理 (靜止防抖鎖定 + 換向遲滯; 預設關閉時 out==raw 完全位元相等)
-        out_dx_q8, out_dy_q8 = self.post_proc.process(fdx_q8, fdy_q8, self.vx_q8, self.vy_q8)
-        self.out_global_x_q8 += out_dx_q8
-        self.out_global_y_q8 += out_dy_q8
+        out_dx_q8, out_dy_q8 = self.post_proc.process(fdx_q8, fdy_q8, self.vx_q8, self.vy_q8)  # S16 (1s+7i+8f) | 1x/frame
+        self._bw_record('postproc_rem_q8', max(abs(self.post_proc.rem_x_q8), abs(self.post_proc.rem_y_q8), abs(out_dx_q8), abs(out_dy_q8)))
+        self.out_global_x_q8 += out_dx_q8  # S32 (1s+23i+8f) | cumulative Q.8 X
+        self.out_global_y_q8 += out_dy_q8  # S32 (1s+23i+8f) | cumulative Q.8 Y
 
         # 僅於輸出界面轉回浮點 (Q.8 / 256.0)，內部狀態與次一步計算完全不受浮點數影響
         inv256 = 1.0 / 256.0

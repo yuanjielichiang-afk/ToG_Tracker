@@ -5,14 +5,14 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 對照組 (`box2_saddle3` 4-bit + 三階梯次像素) + 交接前純重構 + Part A 程式碼隱患修補與 IC 位寬規格表對齊 + Part B 濾波器與 CSBC 物理假說消融實驗（Exp 0~3 全程 `Overflow = 0`）全數驗證通過**。
-- **基準 Commit**：基於 `1fb789b`（本次將自動提交 Part A 修補與 Part B 驗證腳本：`fixed_point_core.py`、`run_normal_mode.py`、`run_leo_and_postproc_benchmark.py`、`run_stage_d_benchmark.py`、`run_stage_b_benchmark.py`、`verify_filter_csbc_hypotheses.py` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 對照組 (`box2_saddle3` 4-bit + 三階梯次像素) + Part A/B 物理假說消融實驗 + 全 Pipeline 參數化位寬規格總表與動態位寬體檢器 (`get_bitwidth_report()`, 16 節點 100% 位元等價 `0 Overflow`) 全數驗證通過**。
+- **基準 Commit**：基於 `f4d3a8f`（本次將自動提交 `fixed_point_core.py`、`run_normal_mode.py`、`cfg/tog_tracker.cfg` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
-  - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（維持既有 Key 相容；已清理非對照組舊註解）。
-  - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型（檔頭已補齊 `Storage/Memory Buffers` 與 `Datapath Signals (FeatureBits=N 參數化)` 兩張 IC 位寬規格表；`eval_cov_fixed_q8` 改依規格檢查 `S26` 並回報 `corr_acc_req_bits`；`subpel_parabolic_2d_approx_fixed` [2 步 Gauss-Seidel, 中間值 `S10`] 與 `subpel_parabolic_2d_decomp_fixed` [`S8` `8×8` 乘 / 可選 `±63` 縮 `S7` `7×7`] 註解與位寬已完全對齊）。
+  - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威可調輸入設定檔（維持既有 Key 相容；檔頭已註明衍生位寬詳見 `fixed_point_core.py`）。
+  - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型與**唯一位寬規格來源（Single Source of Truth）**（檔頭含 Stage 0~6 參數化「表 A：Storage/Memory Buffers」與「表 B：Datapath Wires/Accumulators」；關鍵函式已補齊統一單行位寬註解；內建 `get_bitwidth_report()` / `format_bitwidth_report()` 動態體檢 16 個管線節點之 `spec_bits / measured_max_abs / used_bits / margin_bits / ovf_count`）。
   - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（核心函式定名：`k_box2_saddle3`、`apply_feature_filter`、`eval_corr_cov`、`parabolic_1d`；`remove_fpn` 與 `normalize_frame_gain` 已解耦）。
-  - [`run_normal_mode.py`](run_normal_mode.py)：補齊 `--csbc-seed` 與 `fpn_mode='full'` 統一套用 `crop_roi`（含 Leo 64×64 自動裁切）；`fixed` 模式 `csbc_mem_bytes` 對齊 `123 B` (`41 × S24`)；CLI 介面 100% 相容。
+  - [`run_normal_mode.py`](run_normal_mode.py)：`--numeric-mode fixed` 自動將 `tracker.get_bitwidth_report()` 寫入 `run_meta.json` 並於終端機印出精簡位寬體檢表；補齊 `--csbc-seed` 與 `fpn_mode='full'` 統一套用 `crop_roi`；`fixed` 模式 `csbc_mem_bytes` 對齊 `123 B` (`41 × S24`)。
   - [`verify_filter_csbc_hypotheses.py`](verify_filter_csbc_hypotheses.py)：Part B 獨立物理假說驗證腳本（Exp 0~3，結果輸出至 `ablation_output/filter_csbc_study/`）。
   - [`run_ablation.bat`](run_ablation.bat)：一鍵執行 `fpn / filter / numeric / stagec / coast / postproc / surface / all` 七大軸線消融實驗（固定輸出至 `ablation_output\`）。
 
