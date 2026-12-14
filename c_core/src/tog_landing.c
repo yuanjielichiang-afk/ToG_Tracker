@@ -49,18 +49,15 @@ static void build_sparse_probe_schedule(TogLandingAcq *la, int32_t max_r) {
         add_probe(la, -la->pre_lift_vx, -la->pre_lift_vy, max_r);
     }
 
-    /* 3. Prioritize horizontal sweeps (X-axis +/-3,6,9,12,15) where gaming flicks dominate */
+    /* 3. Interleave horizontal & vertical sweeps (+/-3,6,9,12,15) so both X and Y skating lock quickly */
     const int32_t step = 3;
-    for (int32_t x = step; x <= max_r; x += step) {
-        add_probe(la,  x, 0, max_r);
-        add_probe(la, -x, 0, max_r);
+    for (int32_t d = step; d <= max_r; d += step) {
+        add_probe(la,  d,  0, max_r);
+        add_probe(la, -d,  0, max_r);
+        add_probe(la,  0,  d, max_r);
+        add_probe(la,  0, -d, max_r);
     }
-    /* 4. Vertical axis */
-    for (int32_t y = step; y <= max_r; y += step) {
-        add_probe(la, 0,  y, max_r);
-        add_probe(la, 0, -y, max_r);
-    }
-    /* 5. Diagonal quadrants sorted by ring distance */
+    /* 4. Diagonal quadrants sorted by ring distance */
     for (int32_t ring = step; ring <= max_r; ring += step) {
         for (int32_t o = step; o <= ring; o += step) {
             add_probe(la,  ring,  o, max_r);
@@ -122,20 +119,27 @@ static bool check_similarity(int64_t score, int64_t auto_ref, int64_t auto_cur, 
 
 /* ============================================================================
  * Plan 1: Dual-Axis 1D Projection Coarse Estimate (Zero 2D Large Matrix)
- * ============================================================================ */
+ * ============================================================================
+ * Projects RAW ROI (prev_raw vs cur_raw) along X and Y (pure additions) and
+ * applies a 5-tap zero-DC, zero-linear-ramp 1D high-pass filter (2*p[i]-p[i-2]-p[i+2])
+ * so saddle-type 2D filters (box2_saddle3 = d2/dxdy) do NOT telescope to zero!
+ */
 static void find_top2_1d_lags(
     const int32_t *a, const int32_t *b, int len, int max_r,
     int32_t out_lags[2])
 {
-    int64_t best1 = -(((int64_t)1) << 60);
-    int64_t best2 = -(((int64_t)1) << 60);
-    int32_t lag1 = 0, lag2 = 0;
+    int64_t scores[TOG_MAX_ROI_W * 2 + 1];
+    int32_t lags[TOG_MAX_ROI_W * 2 + 1];
+    int32_t cnt = 0;
+
+    int32_t min_ovl = (len + 1) / 2;
+    if (min_ovl < 8) min_ovl = 8;
 
     for (int32_t d = -max_r; d <= max_r; ++d) {
         int32_t i1 = i32_max(0, -d);
         int32_t i2 = i32_min(len, len - d);
         int32_t n = i2 - i1;
-        if (n < 8) continue;
+        if (n < min_ovl) continue;
 
         int64_t sum_ab = 0, sum_a = 0, sum_b = 0;
         for (int32_t i = i1; i < i2; ++i) {
@@ -152,79 +156,156 @@ static void find_top2_1d_lags(
         int64_t avg_b  = tog_sym_round_rshift(sum_b * inv, 16);
         int64_t sc = avg_ab - (avg_a * avg_b) * 16;
 
-        if (sc > best1) {
-            best2 = best1; lag2 = lag1;
-            best1 = sc;    lag1 = d;
-        } else if (sc > best2) {
-            best2 = sc;    lag2 = d;
+        lags[cnt]   = d;
+        scores[cnt] = sc;
+        cnt++;
+    }
+
+    int32_t best1_idx = -1;
+    int64_t best1 = -(((int64_t)1) << 60);
+    for (int32_t k = 0; k < cnt; ++k) {
+        if (scores[k] > best1) {
+            best1 = scores[k];
+            best1_idx = k;
         }
     }
+    int32_t lag1 = (best1_idx >= 0) ? lags[best1_idx] : 0;
+
+    /* Pick a genuinely distinct 2nd peak with NMS (|lag2 - lag1| >= 2) */
+    int32_t lag2 = 0;
+    int64_t best2 = -(((int64_t)1) << 60);
+    for (int32_t k = 0; k < cnt; ++k) {
+        if (i32_abs(lags[k] - lag1) < 2) continue;
+        if (scores[k] > best2) {
+            best2 = scores[k];
+            lag2  = lags[k];
+        }
+    }
+
     out_lags[0] = lag1;
     out_lags[1] = lag2;
 }
 
 static void estimate_plan1_proj1d(
+    const TogLandingAcq *la,
+    const int16_t *raw_ptr, int roi_w, int roi_h, int raw_stride,
     const int16_t *ref_feat, const int16_t *cur_feat, int fw, int fh,
     int32_t eff_r, bool has_csbc,
     TogEvalCovFn eval_cov, void *ctx,
-    int32_t *out_vx, int32_t *out_vy, int64_t *out_best_sc)
+    int32_t *out_vx, int32_t *out_vy, int64_t *out_best_sc,
+    int64_t *out_score00, bool *out_sharp_ok)
 {
-    int32_t px_r[TOG_MAX_ROI_W] = {0}, px_c[TOG_MAX_ROI_W] = {0};
-    int32_t py_r[TOG_MAX_ROI_H] = {0}, py_c[TOG_MAX_ROI_H] = {0};
+    int32_t hp_xr[TOG_MAX_ROI_W] = {0}, hp_xc[TOG_MAX_ROI_W] = {0};
+    int32_t hp_yr[TOG_MAX_ROI_H] = {0}, hp_yc[TOG_MAX_ROI_H] = {0};
+    int len_x = 0, len_y = 0;
 
-    /* Project both 2D feature maps onto X and Y 1D axes (pure additions) */
-    for (int y = 0; y < fh; ++y) {
-        const int16_t *rr = ref_feat + y * fw;
-        const int16_t *rc = cur_feat + y * fw;
-        int32_t sy_r = 0, sy_c = 0;
-        for (int x = 0; x < fw; ++x) {
-            int32_t vr = rr[x];
-            int32_t vc = rc[x];
-            px_r[x] += vr;
-            px_c[x] += vc;
-            sy_r    += vr;
-            sy_c    += vc;
+    if (la && la->has_prev_raw && la->prev_roi_w == roi_w && la->prev_roi_h == roi_h &&
+        roi_w >= 12 && roi_h >= 12) {
+        /* Raw ROI projection (0 multipliers) -> 5-tap zero-DC/zero-ramp 1D bandpass */
+        int32_t px_r[TOG_MAX_ROI_W] = {0}, px_c[TOG_MAX_ROI_W] = {0};
+        int32_t py_r[TOG_MAX_ROI_H] = {0}, py_c[TOG_MAX_ROI_H] = {0};
+        for (int y = 0; y < roi_h; ++y) {
+            const int16_t *rr = la->prev_raw + y * roi_w;
+            const int16_t *rc = raw_ptr + y * raw_stride;
+            int32_t sy_r = 0, sy_c = 0;
+            for (int x = 0; x < roi_w; ++x) {
+                int32_t vr = rr[x];
+                int32_t vc = rc[x];
+                px_r[x] += vr;
+                px_c[x] += vc;
+                sy_r    += vr;
+                sy_c    += vc;
+            }
+            py_r[y] = sy_r;
+            py_c[y] = sy_c;
         }
-        py_r[y] = sy_r;
-        py_c[y] = sy_c;
+        len_x = roi_w - 4;
+        for (int i = 0; i < len_x; ++i) {
+            hp_xr[i] = (int32_t)tog_sym_round_rshift((int64_t)(2 * px_r[i + 2] - px_r[i] - px_r[i + 4]), 4);
+            hp_xc[i] = (int32_t)tog_sym_round_rshift((int64_t)(2 * px_c[i + 2] - px_c[i] - px_c[i + 4]), 4);
+        }
+        len_y = roi_h - 4;
+        for (int i = 0; i < len_y; ++i) {
+            hp_yr[i] = (int32_t)tog_sym_round_rshift((int64_t)(2 * py_r[i + 2] - py_r[i] - py_r[i + 4]), 4);
+            hp_yc[i] = (int32_t)tog_sym_round_rshift((int64_t)(2 * py_c[i + 2] - py_c[i] - py_c[i + 4]), 4);
+        }
+    } else {
+        /* Fallback when prev_raw unavailable: project absolute feature energy |feat| */
+        len_x = fw;
+        len_y = fh;
+        for (int y = 0; y < fh; ++y) {
+            const int16_t *rr = ref_feat + y * fw;
+            const int16_t *rc = cur_feat + y * fw;
+            int32_t sy_r = 0, sy_c = 0;
+            for (int x = 0; x < fw; ++x) {
+                int32_t vr = i32_abs(rr[x]);
+                int32_t vc = i32_abs(rc[x]);
+                hp_xr[x] += vr;
+                hp_xc[x] += vc;
+                sy_r     += vr;
+                sy_c     += vc;
+            }
+            hp_yr[y] = sy_r;
+            hp_yc[y] = sy_c;
+        }
     }
 
-    int32_t rx = i32_min(eff_r, fw - 10);
-    int32_t ry = i32_min(eff_r, fh - 10);
+    int32_t rx = i32_min(eff_r, len_x / 2);
+    int32_t ry = i32_min(eff_r, len_y / 2);
     if (rx < 1) rx = 1;
     if (ry < 1) ry = 1;
 
     int32_t top_x[2], top_y[2];
-    find_top2_1d_lags(px_r, px_c, fw, rx, top_x);
-    find_top2_1d_lags(py_r, py_c, fh, ry, top_y);
+    find_top2_1d_lags(hp_xr, hp_xc, len_x, rx, top_x);
+    find_top2_1d_lags(hp_yr, hp_yc, len_y, ry, top_y);
 
-    /* Verify Top-2 x Top-2 candidates + (0,0) in 2D (at most 5 evaluations) */
-    int64_t best_sc = eval_cov(ctx, ref_feat, cur_feat, 0, 0, has_csbc);
+    /* Verify (0,0), axis-aligned (top_x[0],0), (0,top_y[0]), and Top-2xTop-2 in 2D */
+    int64_t score_00 = eval_cov(ctx, ref_feat, cur_feat, 0, 0, has_csbc);
+    int64_t best_sc = score_00;
     int32_t best_x = 0, best_y = 0;
 
+    int32_t cand_x[8], cand_y[8];
+    int32_t n_cand = 0;
+    cand_x[n_cand] = top_x[0]; cand_y[n_cand] = 0;        n_cand++;
+    cand_x[n_cand] = 0;        cand_y[n_cand] = top_y[0]; n_cand++;
     for (int iy = 0; iy < 2; ++iy) {
         for (int ix = 0; ix < 2; ++ix) {
-            int32_t cx = top_x[ix];
-            int32_t cy = top_y[iy];
-            if (cx == 0 && cy == 0) continue;
-            int64_t sc = eval_cov(ctx, ref_feat, cur_feat, cx, cy, has_csbc);
-            if (sc > best_sc) {
-                best_sc = sc;
-                best_x  = cx;
-                best_y  = cy;
-            }
+            cand_x[n_cand] = top_x[ix];
+            cand_y[n_cand] = top_y[iy];
+            n_cand++;
         }
     }
 
-    /* Local 3x3 polish around best candidate to handle 1px projection rounding */
+    for (int i = 0; i < n_cand; ++i) {
+        int32_t cx = cand_x[i];
+        int32_t cy = cand_y[i];
+        if (cx == 0 && cy == 0) continue;
+        bool dup = false;
+        for (int j = 0; j < i; ++j) {
+            if (cand_x[j] == cx && cand_y[j] == cy) { dup = true; break; }
+        }
+        if (dup) continue;
+        int64_t sc = eval_cov(ctx, ref_feat, cur_feat, cx, cy, has_csbc);
+        if (sc > best_sc) {
+            best_sc = sc;
+            best_x  = cx;
+            best_y  = cy;
+        }
+    }
+
+    /* Local 3x3 polish around best candidate & sharpness check */
     int32_t px = best_x, py = best_y;
+    int64_t sum9 = best_sc;
+    int32_t cnt9 = 1;
     for (int32_t dy = -1; dy <= 1; ++dy) {
         for (int32_t dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) continue;
             int32_t ux = px + dx;
             int32_t uy = py + dy;
-            if (i32_abs(ux) > rx || i32_abs(uy) > ry) continue;
+            if (i32_abs(ux) > eff_r || i32_abs(uy) > eff_r) continue;
             int64_t sc = eval_cov(ctx, ref_feat, cur_feat, ux, uy, has_csbc);
+            sum9 += sc;
+            cnt9++;
             if (sc > best_sc) {
                 best_sc = sc;
                 best_x  = ux;
@@ -236,6 +317,11 @@ static void estimate_plan1_proj1d(
     *out_vx = best_x;
     *out_vy = best_y;
     *out_best_sc = best_sc;
+    if (out_score00) *out_score00 = score_00;
+    if (out_sharp_ok) {
+        /* Peak must stand above local 3x3 average by at least 12.5% */
+        *out_sharp_ok = (best_sc > 0) && ((int64_t)cnt9 * best_sc - sum9 >= best_sc);
+    }
 }
 
 /* ============================================================================
@@ -280,7 +366,8 @@ static void estimate_plan2_pyramid(
     const int16_t *ref_feat, const int16_t *cur_feat, int fw, int fh,
     int32_t eff_r, bool has_csbc,
     TogEvalCovFn eval_cov, void *ctx,
-    int32_t *out_vx, int32_t *out_vy, int64_t *out_best_sc)
+    int32_t *out_vx, int32_t *out_vy, int64_t *out_best_sc,
+    int64_t *out_score00, bool *out_sharp_ok)
 {
     int16_t pr[32 * 32], pc[32 * 32];
     int pw = 0, ph = 0, pw2 = 0, ph2 = 0;
@@ -288,7 +375,7 @@ static void estimate_plan2_pyramid(
     build_pyramid_2x2_feat(raw_ptr, roi_w, roi_h, raw_stride, pc, &pw2, &ph2);
 
     int32_t coarse_r = (eff_r + 1) / 2;
-    coarse_r = i32_min(coarse_r, i32_min(pw, ph) - 5);
+    coarse_r = i32_min(coarse_r, i32_min(pw, ph) / 2);
     if (coarse_r < 1) coarse_r = 1;
 
     int64_t c_best = -(((int64_t)1) << 60);
@@ -325,13 +412,16 @@ static void estimate_plan2_pyramid(
     }
 
     /* Upsample coarse peak x2 and refine in full-res 3x3 (plus check (0,0)) */
-    int32_t rx = i32_min(eff_r, fw - 10);
-    int32_t ry = i32_min(eff_r, fh - 10);
+    int32_t rx = i32_min(eff_r, fw / 2);
+    int32_t ry = i32_min(eff_r, fh / 2);
     int32_t base_x = i32_clamp(c_x * 2, -rx, rx);
     int32_t base_y = i32_clamp(c_y * 2, -ry, ry);
 
-    int64_t best_sc = eval_cov(ctx, ref_feat, cur_feat, 0, 0, has_csbc);
+    int64_t score_00 = eval_cov(ctx, ref_feat, cur_feat, 0, 0, has_csbc);
+    int64_t best_sc = score_00;
     int32_t best_x = 0, best_y = 0;
+    int64_t sum9 = 0;
+    int32_t cnt9 = 0;
 
     for (int32_t dy = -1; dy <= 1; ++dy) {
         for (int32_t dx = -1; dx <= 1; ++dx) {
@@ -339,6 +429,8 @@ static void estimate_plan2_pyramid(
             int32_t uy = base_y + dy;
             if (i32_abs(ux) > rx || i32_abs(uy) > ry) continue;
             int64_t sc = eval_cov(ctx, ref_feat, cur_feat, ux, uy, has_csbc);
+            sum9 += sc;
+            cnt9++;
             if (sc > best_sc) {
                 best_sc = sc;
                 best_x  = ux;
@@ -350,6 +442,10 @@ static void estimate_plan2_pyramid(
     *out_vx = best_x;
     *out_vy = best_y;
     *out_best_sc = best_sc;
+    if (out_score00) *out_score00 = score_00;
+    if (out_sharp_ok) {
+        *out_sharp_ok = (best_sc > 0) && ((cnt9 <= 1) || ((int64_t)cnt9 * best_sc - sum9 >= best_sc));
+    }
 }
 
 /* ============================================================================
@@ -370,7 +466,8 @@ bool tog_landing_step(
     if (has_csbc && csbc_max_lag > 0 && eff_r > csbc_max_lag) {
         eff_r = csbc_max_lag;
     }
-    int32_t geom_lim = i32_min(feat_w, feat_h) - 10;
+    /* Enforce >= 50% spatial overlap to eliminate small-overlap variance spikes */
+    int32_t geom_lim = i32_min(feat_w, feat_h) / 2;
     if (eff_r > geom_lim) eff_r = geom_lim;
     if (eff_r < 1) eff_r = 1;
 
@@ -384,15 +481,23 @@ bool tog_landing_step(
 
     int32_t meas_vx = 0, meas_vy = 0;
     int64_t meas_sc = -(((int64_t)1) << 60);
+    int64_t score_00 = 0;
+    bool    has_score00 = false;
+    bool    sharp_ok = true;
 
     if (la->confirm_cnt > 0) {
         /* Already have a candidate velocity: verify locally inside 3x3 around (cand_vx, cand_vy)! */
+        int64_t sum9 = 0;
+        int32_t cnt9 = 0;
         for (int32_t dy = -1; dy <= 1; ++dy) {
             for (int32_t dx = -1; dx <= 1; ++dx) {
                 int32_t ux = la->cand_vx + dx;
                 int32_t uy = la->cand_vy + dy;
                 if (i32_abs(ux) > eff_r || i32_abs(uy) > eff_r) continue;
                 int64_t sc = eval_cov_fn(eval_ctx, ref_feat, cur_feat, ux, uy, has_csbc);
+                sum9 += sc;
+                cnt9++;
+                if (ux == 0 && uy == 0) { score_00 = sc; has_score00 = true; }
                 if (sc > meas_sc) {
                     meas_sc = sc;
                     meas_vx = ux;
@@ -400,25 +505,36 @@ bool tog_landing_step(
                 }
             }
         }
+        sharp_ok = (meas_sc > 0) && ((cnt9 <= 1) || ((int64_t)cnt9 * meas_sc - sum9 >= meas_sc));
     } else if (la->mode == TOG_LANDING_PROJ1D) {
-        estimate_plan1_proj1d(ref_feat, cur_feat, feat_w, feat_h, eff_r, has_csbc,
-                              eval_cov_fn, eval_ctx, &meas_vx, &meas_vy, &meas_sc);
+        estimate_plan1_proj1d(la, raw_ptr, roi_w, roi_h, raw_stride,
+                              ref_feat, cur_feat, feat_w, feat_h, eff_r, has_csbc,
+                              eval_cov_fn, eval_ctx, &meas_vx, &meas_vy, &meas_sc,
+                              &score_00, &sharp_ok);
+        has_score00 = true;
     } else if (la->mode == TOG_LANDING_PYRAMID && la->has_prev_raw &&
                la->prev_roi_w == roi_w && la->prev_roi_h == roi_h) {
         estimate_plan2_pyramid(la, raw_ptr, roi_w, roi_h, raw_stride,
                                ref_feat, cur_feat, feat_w, feat_h, eff_r, has_csbc,
-                               eval_cov_fn, eval_ctx, &meas_vx, &meas_vy, &meas_sc);
+                               eval_cov_fn, eval_ctx, &meas_vx, &meas_vy, &meas_sc,
+                               &score_00, &sharp_ok);
+        has_score00 = true;
     } else {
         /* Plan 3: Sparse single-3x3 probe per frame (strictly <=9 evals/frame) */
         if (la->num_probes <= 0) build_sparse_probe_schedule(la, eff_r);
         TogProbePt p = la->probes[la->probe_idx % la->num_probes];
         la->probe_idx++;
+        int64_t sum9 = 0;
+        int32_t cnt9 = 0;
         for (int32_t dy = -1; dy <= 1; ++dy) {
             for (int32_t dx = -1; dx <= 1; ++dx) {
                 int32_t ux = p.dx + dx;
                 int32_t uy = p.dy + dy;
                 if (i32_abs(ux) > eff_r || i32_abs(uy) > eff_r) continue;
                 int64_t sc = eval_cov_fn(eval_ctx, ref_feat, cur_feat, ux, uy, has_csbc);
+                sum9 += sc;
+                cnt9++;
+                if (ux == 0 && uy == 0) { score_00 = sc; has_score00 = true; }
                 if (sc > meas_sc) {
                     meas_sc = sc;
                     meas_vx = ux;
@@ -426,9 +542,19 @@ bool tog_landing_step(
                 }
             }
         }
+        sharp_ok = (meas_sc > 0) && ((cnt9 <= 1) || ((int64_t)cnt9 * meas_sc - sum9 >= meas_sc));
     }
 
-    bool sim_ok = check_similarity(meas_sc, auto_ref, auto_cur, la->sim_thd_q6);
+    /* Anti-periodic-sidelobe guard: large lag must also beat origin (0,0) */
+    bool beat_origin = true;
+    if (i32_abs(meas_vx) > 2 || i32_abs(meas_vy) > 2) {
+        if (!has_score00) {
+            score_00 = eval_cov_fn(eval_ctx, ref_feat, cur_feat, 0, 0, has_csbc);
+        }
+        beat_origin = (meas_sc > score_00);
+    }
+
+    bool sim_ok = check_similarity(meas_sc, auto_ref, auto_cur, la->sim_thd_q6) && sharp_ok && beat_origin;
     if (sim_ok) {
         if (la->confirm_cnt == 0) {
             la->cand_vx = meas_vx;

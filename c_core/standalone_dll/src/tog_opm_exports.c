@@ -651,6 +651,7 @@ TOG_OPM_API bool opm_get_stats(OpmHandler *h, OpmIntStat *intStat, OpmUsrStat *u
         intStat->dbgMsg[8]      = h->bridge.tracker.landing.last_lock_frames;
         intStat->dbgMsg[9]      = h->bridge.tracker.landing.last_lock_vx;
         intStat->dbgMsg[10]     = h->bridge.tracker.landing.last_lock_vy;
+        intStat->dbgMsg[11]     = (int)h->bridge.tracker.loss_reacq_count;
     }
     if (usrStat) {
         memset(usrStat, 0, sizeof(*usrStat));

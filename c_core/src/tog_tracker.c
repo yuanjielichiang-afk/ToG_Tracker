@@ -996,6 +996,7 @@ void tog_tracker_on_lift_land(TogTracker *t) {
     t->consec_coast      = 0;
     t->in_coasting       = false;
     t->coast_recover_cnt = 0;
+    t->consec_loss_cnt   = 0;
     reset_csbc_scan_state(t);
 }
 
@@ -1089,7 +1090,7 @@ bool tog_tracker_step(
         if (t->landing.mode != TOG_LANDING_OFF && t->landing.state == TOG_LAND_ARMED) {
             t->landing.state = TOG_LAND_ACQUIRING;
             t->landing.total_triggers++;
-            if (t->landing.mode == TOG_LANDING_PYRAMID) {
+            if (t->landing.mode == TOG_LANDING_PYRAMID || t->landing.mode == TOG_LANDING_PROJ1D) {
                 tog_landing_save_raw(&t->landing, raw_ptr, roi_w, roi_h, raw_stride);
             }
         }
@@ -1127,7 +1128,8 @@ bool tog_tracker_step(
         t->ref_bg_level = t->cur_bg_level;
         t->last_dx_q8   = 0;
         t->last_dy_q8   = 0;
-        if (t->landing.mode == TOG_LANDING_PYRAMID && !locked && !timed_out) {
+        if ((t->landing.mode == TOG_LANDING_PYRAMID || t->landing.mode == TOG_LANDING_PROJ1D) &&
+            !locked && !timed_out) {
             tog_landing_save_raw(&t->landing, raw_ptr, roi_w, roi_h, raw_stride);
         }
         if (locked) {
@@ -1380,6 +1382,47 @@ bool tog_tracker_step(
         }
     } else {
         /* Non-CSBC path (e.g. 4-bit Corner3x3 desk or 2602 box2_saddle3) */
+        if (t->landing.mode != TOG_LANDING_OFF) {
+            /*
+             * Runaway / loss-of-lock fuse (only active when LandingPredMode != off,
+             * leaving offline LandingPredMode==off 100% bit-exact with Python):
+             * If correlation collapses (<12.5% of auto-correlation or <=0) for 2
+             * consecutive frames while moving (>2 px/f), halt runaway immediately,
+             * refresh reference, and re-trigger landing velocity acquisition!
+             */
+            bool corr_lost = (best_score <= 0) ||
+                             (cur_raw_var_q8 > 0 && (best_score * 8 < (int64_t)cur_raw_var_q8));
+            bool fast_vel  = (i32_abs(t->vx_q8) > 512) || (i32_abs(t->vy_q8) > 512);
+            if (corr_lost && fast_vel) {
+                t->consec_loss_cnt++;
+                if (t->consec_loss_cnt >= 2) {
+                    t->consec_loss_cnt = 0;
+                    t->loss_reacq_count++;
+                    memcpy(t->ref_feat, t->cur_feat, feat_bytes);
+                    t->ref_idx      = frame_idx;
+                    t->ref_bg_level = t->cur_bg_level;
+                    t->last_dx_q8   = 0;
+                    t->last_dy_q8   = 0;
+                    t->vx_q8        = 0;
+                    t->vy_q8        = 0;
+                    t->landing.state        = TOG_LAND_ACQUIRING;
+                    t->landing.acq_frames   = 0;
+                    t->landing.confirm_cnt  = 0;
+                    t->landing.cand_vx      = 0;
+                    t->landing.cand_vy      = 0;
+                    t->landing.has_prev_raw = false;
+                    t->landing.total_triggers++;
+                    if (t->landing.mode == TOG_LANDING_PYRAMID || t->landing.mode == TOG_LANDING_PROJ1D) {
+                        tog_landing_save_raw(&t->landing, raw_ptr, roi_w, roi_h, raw_stride);
+                    }
+                    fill_zero_step_result(t, frame_idx, true, out_res);
+                    return true;
+                }
+            } else if (!corr_lost) {
+                t->consec_loss_cnt = 0;
+            }
+        }
+
         uint32_t sq_ovf = 0;
         int32_t squal_q8 = compute_squal_lap_var_q8(t->cur_feat, fw, fh, &sq_ovf);
         t->overflow_count += sq_ovf;

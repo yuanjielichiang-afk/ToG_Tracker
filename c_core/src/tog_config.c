@@ -113,9 +113,9 @@ void tog_config_set_defaults(TogConfig *cfg) {
     cfg->swap_axis_xy             = 0;
 
     cfg->landing_pred_mode        = TOG_LANDING_OFF;
-    cfg->landing_max_range        = 14;
+    cfg->landing_max_range        = 16;
     cfg->landing_confirm_frames   = 2;
-    cfg->landing_sim_thd_q6       = 20;
+    cfg->landing_sim_thd_q6       = 22;
     cfg->landing_max_frames       = 24;
 }
 

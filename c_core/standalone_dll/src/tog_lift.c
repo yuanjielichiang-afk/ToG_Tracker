@@ -79,12 +79,25 @@ bool tog_lift_step(
     if (!ld || !roi_ptr) return false;
 
     int bd_shift = (bit_depth > 8) ? (bit_depth - 8) : 0;
+    int32_t eff_far_y0 = ld->cfg.far_y0;
+    int32_t eff_near_w = ld->cfg.near_w;
+    int32_t eff_far_w  = ld->cfg.far_w;
+    /* Auto-adapt default 36x36 near/far zones when running on Leo 40x40 ROI */
+    if (roi_h > 36 && eff_far_y0 == 34 && ld->cfg.far_h == 2) {
+        eff_far_y0 = roi_h - ld->cfg.far_h;
+    }
+    if (roi_w > 36 && eff_near_w == 28 && ld->cfg.near_x0 == 4) {
+        eff_near_w = roi_w - 8;
+    }
+    if (roi_w > 36 && eff_far_w == 28 && ld->cfg.far_x0 == 4) {
+        eff_far_w = roi_w - 8;
+    }
     ld->y_near_mean8   = compute_zone_mean8(
         roi_ptr, roi_w, roi_h, stride, bd_shift,
-        ld->cfg.near_x0, ld->cfg.near_y0, ld->cfg.near_w, ld->cfg.near_h);
+        ld->cfg.near_x0, ld->cfg.near_y0, eff_near_w, ld->cfg.near_h);
     ld->y_far_mean8    = compute_zone_mean8(
         roi_ptr, roi_w, roi_h, stride, bd_shift,
-        ld->cfg.far_x0, ld->cfg.far_y0, ld->cfg.far_w, ld->cfg.far_h);
+        ld->cfg.far_x0, eff_far_y0, eff_far_w, ld->cfg.far_h);
     ld->last_iq_metric = iq_metric;
 
     /* 1. Immediate super-low luminance cutoff (airborne/dark sensor) */

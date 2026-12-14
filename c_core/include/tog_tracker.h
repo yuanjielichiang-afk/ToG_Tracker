@@ -177,6 +177,8 @@ typedef struct {
 
     /* High-speed landing velocity acquisition (Skating guard, switchable Plan 1/2/3) */
     TogLandingAcq landing;
+    int32_t       consec_loss_cnt;
+    uint32_t      loss_reacq_count;
 
     /* Diagnostics & overflow counters */
     uint32_t frames;

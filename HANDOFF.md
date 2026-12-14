@@ -6,7 +6,7 @@
 
 ## 1. 目前階段與最新 Git Commit
 - **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 C99 交接包 + 全管線 RTL 向量匯出器 + Step 2 ToG 4-bit 玻璃壓測 + 純 C99 `c_core` 引擎 (`0` 差異 Bit-True) + 獨立可優化 `tog_cpi.c` (`auto_iir`) + 方案 A/B 雙版 `libnavi.dll`（含自研 AE/AG、3-Tier LoD、Run/Sleep1~3、熱切換 API、防失控 Coasting 護欄、CPI 評測台及飛燕高速落地捕獲 3 方案 `proj1d / pyramid / sparse_probe`）全數完成（全程 `Overflow = 0`）**。
-- **基準 Commit**：基於 `9f697ed`（本次將自動提交 `tog_landing.h/.c`、`test_landing_skating.py`、更新後之 `tog_config/tog_tracker/tog_opm_exports/CMakeLists/cfg/build_tog_dll.bat` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **基準 Commit**：基於 `21c1182`（本次將自動提交 `tog_landing.c` 原始 ROI 1D 投影修復與防週期副峰硬化、`tog_tracker.h/.c` 追蹤期失鎖熔斷器、`tog_lift.c` Leo 40×40 遠近區自適配、`bench_leo_skating.py` 真實 21 檔評測腳本、更新後 `tog_config.c / tog_opm_exports.c / cfg/tog_tracker.cfg` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`c_core/`](c_core/) 與 [`c_core/standalone_dll/`](c_core/standalone_dll/)：**100% 獨立零依賴標準 C99 定點核心與方案 B 獨立 `libnavi.dll`**（`tog_ae.c` 自研硬體 AE/AG 回呼、`tog_lift.c` 抬鼠與超暗 CSBC 防汙染保護、`tog_opm_exports.c` 完整 37 個純 C ABI 匯出 + 選配 `TogDiagLog` 實機診斷探針；產出僅 **69 KB**、0 OpenCV、0 `C:\git` 相依）。
   - [`build_tog_dll.bat`](build_tog_dll.bat)：一鍵建置與雙驗證腳本（編譯 `tog_core` + 69 KB 獨立 `libnavi.dll` → 跑 11,000 幀 Bit-True 0 差異驗證 + `verify_standalone_dll.py` 模擬 Mouse App 測試 → 打包 `dist_dll\plan_b_standalone\` 與選配 `dist_dll\plan_a_legacy_hook\`）。
@@ -55,7 +55,13 @@
     - 未修改之舊版 `optmouse-test.exe` 直接載入獨立版 `libnavi.dll` 實測：`Clean Glass` (`2,347` 幀) 與 `Triangle_QCK` (`6,000` 幀) 與方案 A DLL 逐幀輸出 **`max_abs_diff = 0`（100% 位元相等）**。
     - `verify_standalone_dll.py`（ctypes 模擬真實 Mouse App）：驗證曝光優先變亮（`expo 48->50` 後才升 `gain 0->4`）、增益優先變暗（`gain 4->0` 後才降 `expo 50->22`）、超暗與 3-Tier LoD 抬鼠、`Run -> Sleep1 -> Sleep2 -> Sleep3 -> Run` 狀態轉換與喚醒、`opm_set_cpi / opm_set_surface_filter_mode / opm_set_interpolation_mode` 熱切換全數 PASS（`Overflow = 0`）。
     - `bench_cpi_feel.py`（`Clean Glass 0.5in 1ips`, `400~8000 CPI` 跨 20× 縮放實測）：物理半徑 `FitR` 恆定 `11.880~11.883 mm`（0 累積漂移）、300 幀靜止 `StillDrift = 0 counts`；`auto_iir` 相較 `ratio_q16` 於 `400 CPI` 零延遲（`3.630`），於 `1600 / 3200 / 8000 CPI` 將高頻抖動 `NormJitter` 分別大幅壓低 **`-30% (1.089->0.764)` / `-60% (0.848->0.339)` / `-74.4% (0.750->0.192)`** 且 `E_close` 同步微幅改善。
-    - `test_landing_skating.py`（電競飛燕高速落地 `Lift -> Land` A/B 實測，迴避 PixArt US 9,684,384 B2 拼貼 `3×3` 專利，全程 `Overflow = 0`）：關閉 (`off`) 於 `25~54 ips` 全部失鎖（誤差 `5.31~11.66 px/f`）；**方案 2 (`pyramid`)** 全 5 組均僅 **`2 幀` (`0.5 ms @4kHz`)** 精準鎖定（誤差 `0.000~0.065 px`、`27.9~34.2 µs/f`）；**方案 1 (`proj1d`)** 全 5 組 **`2~4 幀`** 精準鎖定；**方案 3 (`sparse_probe`, 嚴格 `<= 9` 次/幀)** 全 5 組通過（水平 `8~11 幀`，極端斜向 `(9,-7)` 需 `45 幀`）。
+    - `test_landing_skating.py`（電競飛燕高速落地 `Lift -> Land` 合成壓測，迴避 PixArt US 9,684,384 B2 拼貼 `3×3` 專利，全程 `Overflow = 0`）：關閉 (`off`) 於 `25~54 ips` 全部失鎖（誤差 `5.31~11.66 px/f`）；**方案 1 (`proj1d`)** 與 **方案 2 (`pyramid`)** 全 5 組均僅 **`2 幀` (`0.5 ms @4kHz`)** 精準鎖定（誤差 `0.000~0.065 px`）；**方案 3 (`sparse_probe`, 嚴格 `<= 9` 次/幀)** 全 5 組通過（水平 `8~17 幀`，極端斜向 `(9,-7)` 需 `45 幀`）。
+    - **`bench_leo_skating.py`（真實 Leo `64×64 -> 40×40` 飛燕 Skating 全套 21 檔 / `320,000` 幀 / `202` 次真實 `Lift -> Land` 實測，`C:\Data\Skating_Test`）**：
+      - **`off`（關閉落地捕獲）**：`Hit@+25 = 175/202 (86.6%)`、`DirOK = 181/202 (89.6%)`（`Skating_AEON` 僅 `39/53 = 73.6%`，多段反向或掉速，且於 `AEOFF-2` 失鎖區出現 `Ovf = 1`）。
+      - **方案 2 (`pyramid`, 2×2 Raw 金字塔 + 3×3 細搜)**：**全場冠軍**，`Hit@+25 = 200/202 (99.0%)`（`AEOFF 94/94 = 100.0%`、`AEON 52/53 = 98.1%`）、`DirOK = 202/202 (100.0%)`、`Runaway = 0`、`Fuse = 4`、`avg = 14.9~19.5 µs/f`、**`Ovf = 0`**。
+      - **方案 1 (`proj1d`, Raw ROI 1D 投影 + 5-tap 零直流零斜率高通 + NMS Top-2)**：**緊追在後**，`Hit@+25 = 199/202 (98.5%)`（`AEOFF 94/94 = 100.0%`、`AEON 51/53 = 96.2%`）、`DirOK = 202/202 (100.0%)`、`Runaway = 0`、`Fuse = 5`、`avg = 14.8~19.6 µs/f`、**`Ovf = 0`**。
+      - **方案 3 (`sparse_probe`, 跨幀 X/Y 交錯稀疏試探, `<= 9` 次/幀)**：`Hit@+25 = 189/202 (93.6%)`、`DirOK = 202/202 (100.0%)`、`Runaway = 0`、`Fuse = 10`、`avg = 14.7~19.2 µs/f`、**`Ovf = 0`**（因跨幀輪詢時間較長，`Hit@+25` 略低但 100% 方向正確且零暴衝）。
+      - **與舊版 `OptNavi (VelPrdMode=3)` 5 檔高難度對照**：`AEOFF-1/2/6` 雙方皆 `100%` 鎖定且總位移高度貼合（`AEOFF-1` 舊版 `(+394, -2324)` vs 我方 `(+318, -2278)`）；但在 `AEON-1`（我方 `6/6` vs 舊版 `5/6`）與 `AEON-9`（我方 `5/5` vs 舊版 `0/5`，舊版因 `VelPrdCheckAE=1` 等待 AE 穩定而延遲鎖定），我方落地鎖定速度明顯領先舊版。
 - **2602 對照組（`box2_saddle3` 4-bit>>5, 無 corner, 3 LB）5 向次像素 A/B（`14_MousePad_NG` / `13_MousePad_NG`, `S26` 溢位檢查全程 `Overflow = 0`, `CorrReqBits = S16`）**：
   - **`optnavi_3x3`（2601 舊法）與 `Tier 1 (parabolic_1d_proj, 0 乘法)`**：均**無法消除方波凹凸鋸齒**（`14` 號 `std_dd = 0.0837 / 0.0777`、`13` 號 `0.1060 / 0.0971`，與 Full 2D 誤差達 `1.65 ~ 6.05 px`），證實 2D 交叉項 $a_5$ 是抹平方波的關鍵。
   - **`Tier 2 (parabolic_2d_approx, 2 步 Gauss-Seidel, 4 小乘, 中間值 S10)`**：方波徹底抑制且高頻抖動微幅優於 Tier 3（`14` 號 `std_dd = 0.0428`, `Diff vs Full 2D = 0.2022 px`；`13` 號 `std_dd = 0.0457`, `Diff = 0.7017 px`）。
@@ -125,6 +131,10 @@
    - **X/Y 座標軸符號慣例**：`ToG_Tracker` 計算「影像紋理位移」，與舊版 `OptNavi` 輸出的「滑鼠移動方向」恰好相反；已於 `tog_config.c` 與 `cfg/tog_tracker.cfg` 預設 `InvertAxisX : 1`、`InvertAxisY : 1`，並經 `optmouse-test.exe` 6,000 幀對拍確認完全同號。
    - **舊版 `OpmCfg` 啟動參數檢核地雷**：舊版 `checkCfgParameter()` 要求 `ValidRegion` 寬高 `> 0`（P3950 寫 `0 0 36 36`，Leo 寫 `12 12 40 40`）且 `AlignMarginOutUB <= 63`（舊版程式碼預設值竟大於 63）；已於 `cfg/optmouse_tog_sample.cfg` 明確寫入 `AlignMarginInUB/LB` 與 `AlignMarginOutUB/LB` 防止 `optmouse_open()` 失敗。
    - **`C:\git` 舊碼保密與本機備份**：`C:\git` 原指向內網舊倉且具公司保密宣告，嚴禁納入公開 GitHub；已於 `C:\git` 本機保存 `backup/momentum-before-tog` (`57fc003`) 並於 `feat/tog-hook` (`fe500d4`) 僅留 100 行純轉發膠水。
+8. **真實 Leo Skating 踩坑與物理根因（已全數修復驗證）**：
+   - **`box2_saddle3` 不可直接做 1D 投影（Telescoping Collapse）**：初版 `proj1d` 對濾波後 `box2_saddle3`（`∂²I/∂x∂y` 鞍點算子）做欄/列加總，數學上內部紋理正負相消僅剩上下邊界暗角雜訊，加上未做 NMS 與 50% 重疊下限，導致 `skating_a` (`+9,841 px`) 與 `AEOFF-1` (`-19,675 px`) 鎖死在 `±20 px/f` 暴衝。改為對**原始 ROI (`prev_raw` vs `raw_ptr`)** 做 1D 投影 + 5-tap 零直流零斜率高通（`2p[i]-p[i-2]-p[i+2]`）+ NMS Top-2 + `>=50%` 重疊保護後，暴衝徹底歸零（`Hit@+25 = 199/202`）。
+   - **Non-CSBC 路徑缺乏失鎖熔斷導致單次誤鎖一路暴衝**：加入 3×3 局部尖峰度（`cnt9*best - sum9 >= best`）、非原點須勝過 `(0,0)` 及追蹤期 2 幀相關度崩潰（`best_score * 8 < auto_var`）熔斷重捕（僅 `LandingPredMode != off` 啟用，不影響離線 0 差異 Bit-True），全 21 檔 202 次飛燕皆達 `Runaway = 0, DirOK = 100%`。
+   - **真實 Leo 抬鼠亮度特性**：Leo 懸空時 `yMean8 ≈ 30~42`（非 `< 8` 的全黑），故實機抬鼠判定必須啟用 `LiftMode : 3`（依賴 `yMax - yMean` 對比跳變與遠近區梯度，不可只靠 `SuperLow`）；`tog_lift.c` 亦已補齊預設 `AeZoneFar` 對 `40×40` ROI 的自動貼齊。
 
 ---
 
