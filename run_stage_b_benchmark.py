@@ -414,7 +414,7 @@ def main():
         f.write("| 原始影像輸入 | `U8` (0..255) | `U8` | Sensor 直接串流輸入，免整張 Raw SRAM |\n")
         f.write("| CSD `3×7` / `Corner` 累加 | **S20 / S16** (實測 ≤ `18,148`) | S20~S24 | **0 乘法器**（4 象限摺疊 + 純移位加減） |\n")
         f.write("| Feature Ref SRAM (`34×30`) | **S8** (玻璃) / **S4** (桌面)，**1,020 B** | S16 × 2 (5,184 B) | 單份 Ref SRAM + 2 條 Line Buffer (72 B) 共用 |\n")
-        f.write("| 面積歸一化相關 | **S26** sum + **`INV_Q16` 72B ROM** -> Q.8 | S40 + 除法器/雙乘LUT | 復用 `OptNavi xNormalizeCorrelation` (**0 除法器**) |\n")
+        f.write("| 面積歸一化相關 | **S26** sum + **`INV_Q16` 72B ROM** -> Q.8 | S40 + 除法器/雙乘LUT | 1D 面積倒數查表 `INV_Q16` (**0 除法器**) |\n")
         f.write("| CSBC 靜態對稱表 | **41 × S24 (Q.8) = 123 B** (16b縮放可 82 B) | 123~164 B | 只在 `[-4, 4]` 查表扣除 |\n")
         f.write("| 2D 拋物面 + 次像素 | **S28 det + `frac_div_sat1_round` (3 cycles)** -> Q.5 | S40 + 16b LUT + NR | 復用純小數移位減法器 (**0 通用除法器**) |\n")
         f.write("| `shift_iir` 與 Keyframe | **S16 Q.8 (`1/256 px`)** + 平方距離 | S16 + 平方比較 | `>>2`/`>>4` 移位更新，**0 乘法器、0 開根號** |\n")

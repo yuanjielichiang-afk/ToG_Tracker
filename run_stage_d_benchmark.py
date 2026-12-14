@@ -263,14 +263,14 @@ def main():
         },
         "shared_datapath_specs": {
             "glass_filter": "CSD bandpass3x7 (0 hardware multipliers, 4-quadrant symmetric shift-add, >>5 sym round -> S8)",
-            "desk_filter": "OptNavi 4-Corner 3x3 (0 hardware multipliers, 0/45/90/135 deg 2nd-diff + abs comparators, >>2 sym round -> S4)",
+            "desk_filter": "4-Direction Corner 3x3 (0 hardware multipliers, 0/45/90/135 deg 2nd-diff + abs comparators, >>2 sym round -> S4)",
             "shared_feature_sram_bytes": 1020,
             "correlation_engine": "Area-compensated covariance via 1D INV_Q16 LUT (36x16b = 72B ROM, 0 dividers), output Q.8",
             "subpixel_engine": "2D elliptical paraboloid (CLZ S13) + frac_div_sat1_round bit-serial divider (3 cycles -> Q.5 = 1/32 px, 0 dividers)",
             "predictor_and_keyframe": "shift_iir (>>2 normal, >>4 clamped spike), Q.8 state, max_phys_v=4.0, max_accel=4.0, squared-distance KF (0 sqrt)"
         },
         "stage_c_adaptive_modules": {
-            "ae_scalar_modulation": "Reuse AE_SUM >> 4, single scalar inv_bg_cal_q24 (24b), rr*rc >> 8 modulation, 0 pixel multipliers",
+            "ae_scalar_modulation": "Reuse AE_SUM >> 4, 0-div ratio_q8_clamp_2x (5 cycles), rr*rc >> 8 modulation, 0 pixel multipliers",
             "online_csbc_fsm": {
                 "csbc_reg_bytes": 123,
                 "anchor_sram_bytes": 1020,

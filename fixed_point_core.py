@@ -16,16 +16,34 @@ ToG Tracker Core (Stage B): Bit-True Pure-Integer Fixed-Point Golden Model
   4. 0 乘法移位速度預測器 shift_iir (Q.8 = 1/256 px) 與 0 開根號平方距離 Keyframe 更新
   5. 全程禁止任何 float32/float64 參與推論計算，並即時記錄溢位 (overflow) 與飽和 (saturation) 計數
 
-Hardware Q-Format Summary (36x36 default, bandpass3x7 + CSBC, r=1):
-  - RAW pixel input     : U8   (0..255)
-  - CSD filter acc      : S20  ([-524288, +524287]; measured max ~ 18,148)
-  - Feature map & Ref   : S8   ([-127, +127] after >>5 sym round, 1,020B Ref SRAM)
-                          or S4 ([-7, +7] after >>2 sym round for Corner3x3 MousePad)
-  - Corr sum(R*C) acc   : S26  (9..34x30 pixel pairs)
-  - Reciprocal LUT      : U14  (INV_Q16[1..36] = 36 x 16b = 72B)
-  - Cov / CSBC B_S      : S24  (Q.8 fixed covariance; symmetric 41-entry B_S = 123B)
-  - Subpixel 2D det     : S28  (after CLZ S13 13x13 mul) -> frac_div_sat1_round -> S6 (Q.5, 1/32 px)
-  - State / Velocity    : S16  (Q.8, 1/256 px internal) -> Global Pos S32 (Q.8)
+Hardware Q-Format & Bit-Width Specification (Parameterized by FeatureBits = N, e.g., N=8 Glass / N=4 2602):
+  Notation: S<W> (1s+Ii+Ff) = signed W-bit, U<W> (0s+Ii+Ff) = unsigned W-bit;
+            TRUNC = truncate, SYM_ROUND = symmetric round-half-up (sym_round_rshift), SAT = saturate clip.
+
+  [1] Storage / Memory Buffers:
+    - Line Buffer (3x7 / Corner) : 2 lines x W_roi x U10 (P3950 36x2=72B @U8 / Leo 40x2=100B @U10)
+    - Line Buffer (box2_saddle3) : 3 lines x W_roi x U10 (1+2 lines; 2602 no-corner mode)
+    - Ref Feature SRAM           : (H_eff x W_eff) x S<N> (N=8: 1,020B P3950 / 1,292B Leo; N=4: 510B / 646B)
+    - Anchor Feature SRAM (opt.) : same as Ref SRAM (only for Plan A online='adapt'/'cold'; 0B for 'off'/'zero_anchor_cold')
+    - INV_Q16 Reciprocal ROM     : 36..40 entries x U14 (72B..80B ROM, Rounded Q.16 area reciprocal)
+    - CSBC Static Bias Table B_S : 41 entries x S24 (1s+15i+8f) = 123B (N=4 can shrink to 41 x S16 = 82B)
+    - CSBC Time-Slice Scan Buf   : 41 entries x S24 = 123B + 3 scalar regs (max_raw, max_asym, pair_tmp)
+
+  [2] Datapath Signals (FeatureBits = N, e.g., N=8 -> lim=127, N=4 -> lim=7):
+    - RAW pixel input            : U8 (0s+8i+0f) P3950 / U10 (0s+10i+0f) Leo
+    - Filter acc (3x7 / optnavi) : S20 (1s+19i+0f) -> SYM_ROUND(>>FeatureShift) + SAT -> S<N> (1s+(N-1)i+0f)
+    - Filter acc (b2s3 / corner) : S16 (1s+15i+0f) -> SYM_ROUND(>>FeatureShift) + SAT -> S<N> (1s+(N-1)i+0f)
+    - Corr sum_rc = sum(R*C)     : S26 (1s+25i+0f) (N=8 max ~20.8M < 33.5M; N=4 max ~63.3K <= S17)
+    - Area norm mul_w (sum*iw)   : S40 (1s+39i+0f) -> SYM_ROUND(>>12)*ih -> SYM_ROUND(>>12) -> Q.8 cov S24 (1s+15i+8f)
+    - AE scalar ratio (1x/frame) : ratio_q8_clamp_2x -> U10 (0s+2i+8f) [128..512], reuse frac_div_sat1_round (5 cycles)
+    - Subpel coeffs (1x/frame)   : a1/a2/a5: S(W_cov+4), d_x/d_y: S(W_cov+6) (pure shift-add, 0 mul)
+    - Subpel parabolic_2d (1x/f) : CLZ SYM_ROUND+SAT -> S13 (1s+12i+0f) -> 13x13 mul (6 cycles reuse) -> det S28 (1s+27i+0f)
+    - Subpel decomp (1x/frame)   : x0/y0/kx/ky Q.6 S8 (1s+1i+6f) [-64,+64] (8x8 mul; or SAT ±63 -> S7 7x7 mul) -> den S16
+    - Subpel approx 2-step (1x/f): x0/y0/kx/ky Q.6 S8 -> 2-step x_q6/y_q6 S10 (1s+3i+6f) (no ±63 clamp)
+    - Subpel output (1x/frame)   : frac_div_sat1_round -> SAT ±0.5 px -> S6 (1s+0i+5f, Q.5 = 1/32 px)
+    - Velocity / Rel Disp        : S16 (1s+7i+8f, Q.8 = 1/256 px) -> Global Pos S32 (1s+23i+8f, Q.8)
+    - Sharpness gate (1x/frame)  : sharp_margin / sharp_req S32 (1s+31i+0f), 0 mul / 0 div
+    - Non-CSBC SQUAL (1x/frame)  : lap SYM_ROUND(>>2) -> sum_l2 S32 -> mul_l2 S40 -> Q.8 U24
 ========================================================================================
 """
 
@@ -572,10 +590,12 @@ def subpel_parabolic_1d_proj_fixed(patch_int, subpel_bit=5):
 
 def subpel_parabolic_2d_approx_fixed(patch_int, subpel_bit=5):
     """
-    2602 化簡階梯 2: 「先除後乘」1 步近似 2D 修正 (0 大乘法器，僅 2 次 7x7 或 6-cycle 移位加減，4 次 frac_div_sat1_round)
+    2602 化簡階梯 2: 「先除後乘」2 步 Gauss-Seidel 近似 2D 修正 (0 大乘法器，4 次小乘法或移位加減，4 次 frac_div_sat1_round)
       - 係數來源: _extract_parabolic_linear_sys (同乘 12，d_x=-2*a3_fixed, d_y=-2*a4_fixed; a1/a2/a5: S(N+4), d_x/d_y: S(N+6))
-      - 計算式: x0 = a1/d_x, y0 = a2/d_y, kx = a5/d_x, ky = a5/d_y; x = x0 + kx*y0, y = y0 + ky*x (略去分母 1 - kx*ky)
-      - 位寬: x0/y0/kx/ky 為 Q.6 ([-64, +64] = S8: 1s+1i+6f); 最終輸出為 Q.5 ([-16, +16] = S6: 1s+0i+5f)
+      - 計算式: x0 = a1/d_x, y0 = a2/d_y, kx = a5/d_x, ky = a5/d_y (Q.6);
+        執行 2 步 Gauss-Seidel 迭代 (x = x0 + kx*y, y = y0 + ky*x 連續兩輪，略去顯式分母 1 - kx*ky)
+      - 位寬: x0/y0/kx/ky 為 Q.6 ([-64, +64] = S8: 1s+1i+6f)；無 ±63 夾限下 2 步中間值 x_q6/y_q6 最壞位寬為 S10 (1s+3i+6f)；
+        最終輸出為 Q.5 ([-16, +16] = S6: 1s+0i+5f)
     """
     a1, a2, d_x, d_y, a5 = _extract_parabolic_linear_sys(patch_int)
     lim = 1 << (subpel_bit - 1)
@@ -602,10 +622,12 @@ def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False)
     """
     2602 化簡階梯 3: 「先除後乘」精確分解 2D 拋物面 (與完整 parabolic_2d 數學 100% 等價！)
       - 係數來源: _extract_parabolic_linear_sys (同乘 12，d_x=-2*a3_fixed, d_y=-2*a4_fixed; a1/a2/a5: S(N+4), d_x/d_y: S(N+6))
-      - 0 通用除法器、0 大乘法器 (僅 3 次 7x7 小乘法，乘積 <= 4096 僅 13-bit，亦可用 6-cycle 移位加減取代)
+      - 0 通用除法器、0 大乘法器：
+        無額外夾限時 x0/y0/kx/ky 範圍 [-64, +64] 為 S8 (1s+1i+6f)，需 3 次 8x8 小乘法 (最大 64*64=4096)；
+        若 RTL 額外對 Q.6 夾限於 ±63，則可縮為 S7 (1s+0i+6f) 與 7x7 小乘法 (或 6-cycle 移位加減 = 0 乘法器)
       - 0 乘法凹向防呆: d_x > 0, d_y > 0 且 |a5| < min(d_x, d_y) 自動保證 1 - kx*ky > 0
       - 計算式: x = (x0 + kx*y0) / (1 - kx*ky),  y = (y0 + ky*x0) / (1 - kx*ky)
-      - 位寬: x0/y0/kx/ky 為 Q.6 ([-64, +64] = S8: 1s+1i+6f); 最終輸出為 Q.5 ([-16, +16] = S6: 1s+0i+5f)
+      - 位寬: x0/y0/kx/ky 為 S8 (1s+1i+6f, Q.6)；nx_q12/ny_q12/den_q12 嚴格落於 S16；最終輸出為 Q.5 ([-16, +16] = S6: 1s+0i+5f)
     """
     a1, a2, d_x, d_y, a5 = _extract_parabolic_linear_sys(patch_int)
     lim = 1 << (subpel_bit - 1)
@@ -622,7 +644,7 @@ def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False)
 
     kx_q6 = frac_div_sat1_round(a5, d_x, frac_bits=6)
     ky_q6 = frac_div_sat1_round(a5, d_y, frac_bits=6)
-    # 7x7 小乘法 (最大 64*63 = 4032 < 2^12)
+    # 8x8 小乘法 (無 ±63 夾限時 S8 [-64,+64] 最大 64*64=4096；加 ±63 夾限則為 S7 7x7 乘法)
     nx_q12 = (x0_q6 << 6) + kx_q6 * y0_q6
     ny_q12 = (y0_q6 << 6) + ky_q6 * x0_q6
     den_q12 = (1 << 12) - kx_q6 * ky_q6
@@ -1043,7 +1065,8 @@ class FixedPointTracker:
         abs_rc = abs(sum_rc)
         if abs_rc > self.fp_stats['max_corr_acc']:
             self.fp_stats['max_corr_acc'] = abs_rc
-        if abs_rc > ((1 << 31) - 1):
+        # 嚴格依檔頭硬體規格 S26 ([-33554432, +33554431]) 檢查相關累加器溢位
+        if sum_rc > ((1 << 25) - 1) or sum_rc < -(1 << 25):
             self.fp_stats['overflow_count'] += 1
 
         iw, ih = INV_Q16[rw], INV_Q16[rh]
@@ -2179,6 +2202,7 @@ class FixedPointTracker:
             'feature_sat_rate_pct': round(100.0 * self.fp_stats['sat_pixels'] / tot_pix, 4),
             'max_filter_acc': self.fp_stats['max_filter_acc'],
             'max_corr_acc': self.fp_stats['max_corr_acc'],
+            'corr_acc_req_bits': (self.fp_stats['max_corr_acc'].bit_length() + 1) if self.fp_stats['max_corr_acc'] > 0 else 1,
             'max_mul_acc': self.fp_stats['max_mul_acc'],
             'max_subpel_det': self.fp_stats['max_subpel_det'],
             'subpel_fallback_1d_count': self.fp_stats['subpel_fallback_1d_count'],

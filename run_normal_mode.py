@@ -106,7 +106,7 @@ def find_existing_fpn(raw_path):
             return os.path.abspath(fp)
     return None
 
-def compute_temporal_median_fpn(raw_path, header, n_samples=300):
+def compute_temporal_median_fpn(raw_path, header, n_samples=300, roi=None):
     """
     透過全序列時間中位數 (Temporal Median) 提取純淨感測器 FPN 底噪。
     中位數可完美剔除移動中的微塵與表面特徵，防止微塵被誤算進 FPN 導致特徵消失。
@@ -118,7 +118,7 @@ def compute_temporal_median_fpn(raw_path, header, n_samples=300):
         for idx in range(0, total_frames, sample_step):
             frm = OpniRawIO.load_frame(f, header, idx)
             if frm is not None:
-                sampled.append(frm.astype(np.float32))
+                sampled.append(crop_roi(frm, roi).astype(np.float32))
     if not sampled:
         return None
     return np.median(sampled, axis=0)
@@ -529,10 +529,12 @@ def main():
     }[filter_type]
 
     full_fpn_bytes = roi_w * roi_h
-    fpn_mem_bytes = {'csbc': 82, 'none': 0, 'full': full_fpn_bytes}[fpn_mode]
+    # Fixed 模式 CSBC 實作為 41 x S24 = 123 B (若為 4-bit 特徵圖可進一步縮減至 41 x S16 = 82 B)
+    csbc_mem_bytes = 123 if args.numeric_mode == 'fixed' else 82
+    fpn_mem_bytes = {'csbc': csbc_mem_bytes, 'none': 0, 'full': full_fpn_bytes}[fpn_mode]
     fpn_mem_saving_pct = (1.0 - fpn_mem_bytes / max(1, full_fpn_bytes)) * 100.0
     fpn_desc_map = {
-        'csbc': f"CSBC 互相關域靜態純量扣除 (0 Bytes 影像FPN! 僅 41 個對稱純量={fpn_mem_bytes}B, 省 {fpn_mem_saving_pct:.1f}% 面積)",
+        'csbc': f"CSBC 互相關域靜態純量扣除 (0 Bytes 影像FPN! 41 個對稱純量={fpn_mem_bytes}B, 省 {fpn_mem_saving_pct:.1f}% 面積)",
         'none': "NONE 純濾波無背景儲存 (0 Bytes FPN SRAM, 省 100.0% 面積!)",
         'full': f"FULL 傳統整張時間中位數 FPN 影像 ({roi_w}x{roi_h}={full_fpn_bytes} Bytes SRAM)"
     }
@@ -570,16 +572,18 @@ def main():
             print(f"[1/3] 載入自訂整張 FPN 模型: {args.fpn}")
             fpn_hdr = OpniRawIO.read_header(args.fpn)
             with open(args.fpn, 'rb') as f:
-                fpn_model = OpniRawIO.load_frame(f, fpn_hdr, 0).astype(np.float32)
+                fpn_raw = OpniRawIO.load_frame(f, fpn_hdr, 0).astype(np.float32)
+            fpn_model = crop_roi(fpn_raw, roi) if (roi is not None and fpn_raw.shape == (h, w)) else fpn_raw
         else:
             existing_fpn = find_existing_fpn(raw_path)
             if existing_fpn and gain_norm_mode == 'none':
                 print(f"[1/3] 載入已校準整張 FPN 模型: {existing_fpn}")
                 fpn_hdr = OpniRawIO.read_header(existing_fpn)
                 with open(existing_fpn, 'rb') as f:
-                    fpn_model = OpniRawIO.load_frame(f, fpn_hdr, 0).astype(np.float32)
+                    fpn_raw = OpniRawIO.load_frame(f, fpn_hdr, 0).astype(np.float32)
+                fpn_model = crop_roi(fpn_raw, roi) if (roi is not None and fpn_raw.shape == (h, w)) else fpn_raw
             else:
-                print("[1/3] 使用全序列時間中位數提取整張 FPN 模型 (1296 Bytes)...")
+                print(f"[1/3] 使用全序列時間中位數提取整張 FPN 模型 ({full_fpn_bytes} Bytes)...")
                 if gain_norm_mode in ('median', 'mean'):
                     helper_gn = NormalModeTracker(gain_norm_mode=gain_norm_mode)
                     sample_step = max(1, total_frames // 300)
@@ -588,11 +592,11 @@ def main():
                         for idx in range(0, total_frames, sample_step):
                             frm = OpniRawIO.load_frame(f, header, idx)
                             if frm is not None:
-                                sampled.append(helper_gn.normalize_frame_gain(frm))
+                                sampled.append(helper_gn.normalize_frame_gain(crop_roi(frm, roi)))
                     fpn_model = np.median(sampled, axis=0).astype(np.float32) if sampled else None
                     ref_bg_level = helper_gn.ref_bg_level
                 else:
-                    fpn_model = compute_temporal_median_fpn(raw_path, header)
+                    fpn_model = compute_temporal_median_fpn(raw_path, header, roi=roi)
     elif fpn_mode == 'csbc':
         if args.numeric_mode == 'fixed':
             proto_fp = FixedPointTracker(
@@ -616,9 +620,14 @@ def main():
                     sys.exit(1)
                 print(f"[1/3] 載入跨表面出廠種子校正 B_S (Seed={os.path.basename(seed_path)}, online={args.csbc_online})...")
                 seed_hdr = OpniRawIO.read_header(seed_path)
+                seed_roi = None
+                if roi is not None and seed_hdr['width'] == w and seed_hdr['height'] == h:
+                    seed_roi = roi
+                elif seed_hdr['width'] == 64 and seed_hdr['height'] == 64:
+                    seed_roi = (12, 12, 40, 40)
                 with open(seed_path, 'rb') as f_seed:
                     static_bias_table, bg_cal_level = FixedPointTracker.calibrate_csbc_table_fixed(
-                        raw_loader_fn=lambda idx: OpniRawIO.load_frame(f_seed, seed_hdr, idx),
+                        raw_loader_fn=lambda idx: crop_roi(OpniRawIO.load_frame(f_seed, seed_hdr, idx), seed_roi),
                         total_frames=seed_hdr['num_frames'],
                         preprocess_int_fn=proto_fp.preprocess_frame_int,
                         max_lag=max_lag_csbc,

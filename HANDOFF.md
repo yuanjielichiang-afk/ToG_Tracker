@@ -5,14 +5,15 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 對照組 (`box2_saddle3` 4-bit + 三階梯次像素) + 交接前純重構（命名釐清、死碼移除、非對照組註解清理，100% 位元等價 `0 Overflow`）全數驗證通過**。
-- **基準 Commit**：基於 `5c01702`（本次將自動提交純重構後之 `fixed_point_core.py`、`tracker_core.py`、`run_normal_mode.py`、`cfg/tog_tracker.cfg`、基準腳本與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 對照組 (`box2_saddle3` 4-bit + 三階梯次像素) + 交接前純重構 + Part A 程式碼隱患修補與 IC 位寬規格表對齊 + Part B 濾波器與 CSBC 物理假說消融實驗（Exp 0~3 全程 `Overflow = 0`）全數驗證通過**。
+- **基準 Commit**：基於 `1fb789b`（本次將自動提交 Part A 修補與 Part B 驗證腳本：`fixed_point_core.py`、`run_normal_mode.py`、`run_leo_and_postproc_benchmark.py`、`run_stage_d_benchmark.py`、`run_stage_b_benchmark.py`、`verify_filter_csbc_hypotheses.py` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
   - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（維持既有 Key 相容；已清理非對照組舊註解）。
-  - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型（核心函式定名：`frac_div_sat1_round`、`ratio_q8_clamp_2x`、`sym_round_rshift` / `sym_round_rshift_arr`、`compute_bg_sum_shr4`、`compute_squal_lap_var_q8`、`_extract_parabolic_linear_sys`、`_update_auto_surface_fsm`；已移除死碼 `compute_inv_q24`，`eval_cov_fixed_q8` 預設 `apply_csbc=False`，並補齊次像素公式與位寬註解）。
+  - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型（檔頭已補齊 `Storage/Memory Buffers` 與 `Datapath Signals (FeatureBits=N 參數化)` 兩張 IC 位寬規格表；`eval_cov_fixed_q8` 改依規格檢查 `S26` 並回報 `corr_acc_req_bits`；`subpel_parabolic_2d_approx_fixed` [2 步 Gauss-Seidel, 中間值 `S10`] 與 `subpel_parabolic_2d_decomp_fixed` [`S8` `8×8` 乘 / 可選 `±63` 縮 `S7` `7×7`] 註解與位寬已完全對齊）。
   - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（核心函式定名：`k_box2_saddle3`、`apply_feature_filter`、`eval_corr_cov`、`parabolic_1d`；`remove_fpn` 與 `normalize_frame_gain` 已解耦）。
-  - [`run_normal_mode.py`](run_normal_mode.py)：移除死碼 `get_smart_output_dir()`，更新 CSV 標頭為 `frac_div_sat1_round` 與中性後處理敘述（CLI 介面 100% 相容）。
+  - [`run_normal_mode.py`](run_normal_mode.py)：補齊 `--csbc-seed` 與 `fpn_mode='full'` 統一套用 `crop_roi`（含 Leo 64×64 自動裁切）；`fixed` 模式 `csbc_mem_bytes` 對齊 `123 B` (`41 × S24`)；CLI 介面 100% 相容。
+  - [`verify_filter_csbc_hypotheses.py`](verify_filter_csbc_hypotheses.py)：Part B 獨立物理假說驗證腳本（Exp 0~3，結果輸出至 `ablation_output/filter_csbc_study/`）。
   - [`run_ablation.bat`](run_ablation.bat)：一鍵執行 `fpn / filter / numeric / stagec / coast / postproc / surface / all` 七大軸線消融實驗（固定輸出至 `ablation_output\`）。
 
 ---
@@ -34,10 +35,17 @@
 ---
 
 ## 3. 最新基準測試關鍵數據（全程 `Overflow = 0`）
-- **2602 對照組（`box2_saddle3` 4-bit, 無 corner, 3 LB）5 向次像素 A/B（`14_MousePad_NG` / `13_MousePad_NG` / `Clean_1.0ips-1`, 全程 `Overflow = 0`）**：
+- **2602 對照組（`box2_saddle3` 4-bit>>5, 無 corner, 3 LB）5 向次像素 A/B（`14_MousePad_NG` / `13_MousePad_NG`, `S26` 溢位檢查全程 `Overflow = 0`, `CorrReqBits = S16`）**：
   - **`optnavi_3x3`（2601 舊法）與 `Tier 1 (parabolic_1d_proj, 0 乘法)`**：均**無法消除方波凹凸鋸齒**（`14` 號 `std_dd = 0.0837 / 0.0777`、`13` 號 `0.1060 / 0.0971`，與 Full 2D 誤差達 `1.65 ~ 6.05 px`），證實 2D 交叉項 $a_5$ 是抹平方波的關鍵。
-  - **`Tier 2 (parabolic_2d_approx, 2×7b)`**：方波大幅消失（`std_dd` 砍半至 `0.0486 / 0.0605`，與 Full 2D 誤差 `0.91 ~ 0.97 px`）。
-  - **`Tier 3 (parabolic_2d_decomp, 3×7b / 可 6-cycle 0 乘法)`**：**方波凹凸徹底抹平，與 Full 2D 肉眼無差異**（`14` 號 `Diff vs Full 2D = 0.0510 px`、`13` 號 `0.1253 px`、`Clean_1.0ips` `Glb = 18.80 vs 18.75 px`，`MaxDet <= 4,096`）。
+  - **`Tier 2 (parabolic_2d_approx, 2 步 Gauss-Seidel, 4 小乘, 中間值 S10)`**：方波徹底抑制且高頻抖動微幅優於 Tier 3（`14` 號 `std_dd = 0.0428`, `Diff vs Full 2D = 0.2022 px`；`13` 號 `std_dd = 0.0457`, `Diff = 0.7017 px`）。
+  - **`Tier 3 (parabolic_2d_decomp, 3 次 S8 8×8 乘 / 加 ±63 夾限可縮為 S7 7×7 乘)`**：**與 Full 2D 貼合度最高**（`14` 號 `std_dd = 0.0431, Diff = 0.0510 px`、`13` 號 `std_dd = 0.0483, Diff = 0.1253 px`、`Clean_1.0ips` `Glb = 18.80 vs 18.75 px`，`MaxDet <= 4,096`）。
+- **濾波器與 CSBC 物理假說消融實驗（Part B Exp 1~3，全程 `Overflow = 0`）**：
+  - **Exp 1（`corner` 消方波 vs `3×7` 微幅波浪根因，`14`/`13` 白鼠墊 `40×40`, `fpn=none`）**：
+    - `box2_saddle3` 造成極強斜向耦合 `|a5|/sqrt(d_x*d_y) = 0.514 / 0.612`；加上 4 方向 `corner`（`optnavi_ctrl`）將耦合度壓低 **6×~7.5×** 至 `0.087 / 0.081`；而 `box2_saddle3 + parabolic_2d_decomp` 雖維持 `0.513 / 0.613`，但以數學直接解 $a_5$ 使 `std_dd` 降至 `0.0431 / 0.0483`（優於 `optnavi_ctrl + optnavi_3x3` 的 `0.0620 / 0.0670`）。
+    - `bandpass3x7` 直線波浪主因是結構性長寬比不對稱：`d_x / d_y = 1.338 ~ 1.385`（反觀 `b2s3` 為 `0.942 ~ 1.036`），即便切換 `8b>>5` 或 `4b>>9` 將飽和率從 `47.0%` 降至 `16.6%~18.7%`，`d_x/d_y` 仍固定於 `1.36~1.385`。
+  - **Exp 2 & 3（`box2_saddle3 + CSBC` 能否取代 `bandpass3x7 + CSBC`？結論：不可取代！）**：
+    - 即使做好增益對齊（`b2s3 8b>>1..2 / 4b>>4..5`）與關閉 `SharpRej (s0)`，`box2_saddle3 + CSBC` 在乾淨與慢速玻璃仍大幅落後 `bandpass3x7 + CSBC`：`0.1in_0.005ips`（`Glb 15.33~37.23` vs `7.44~14.31 px`）、`Clean_1.0ips-1`（`44.73~150.48` vs `18.80~19.00 px`）、`Clean_0.1ips-2`（`87.06~145.34` vs `67.50 px`）；在 `Leo_1.0in_4ips` 上 `b2s3 (s128)` 因四瓣旁瓣導致 `SharpRej = 5,745 (Coast = 47.9%)` 誤殺，反觀 `bp3x7` 僅 `891 (7.4%)`。
+    - **Exp 3 物理實證（L1 正規化 `bp3x7/288` vs `b2s3/16`）**：`b2s3` 雖然靜態背景殘留更低（`Static_BG_Std 0.724` vs `0.959`），但連帶濾掉了微塵團塊訊號（`Moving_Dust_Std 0.950` vs `1.308`，`bp3x7` 強 **+38%~+47%**），且扣完 `B_S` 後 `bp3x7` 潔淨相關峰強度為 `b2s3` 的 **2.1×~2.4×**（`34,704` vs `16,617`）、`Peak/|NB|` 高出 **+73%**（`5.22` vs `3.01`）。**架構定論：ToG 玻璃模式不可改用 `box2_saddle3`，應維持 `bandpass3x7 + CSBC`（或雙路徑自動切換）。**
 - **RTL 硬體硬化回歸（5 大資料集 9 組，全組 `Overflow = 0`、`0` 次執行期 `//` 除法、全生命週期 `MaxCorrEvals = 14 <= 14`、`MaxDet <= 66.86M < S28`）**：
   - `Clean_1.0ips`：Offline `Glb = 18.75 px`（原 `18.99`）；`AE_Step ±25%` `Glb = 20.61 px`（原 `20.63`）；PlanA `cold K=2` `Glb = 38.70 px, cos = 0.9979`；PlanB `zero_a K=2` `Glb` 由 `192.92` 大幅改善至 **`80.65 px`**（`Rad = 10.33 px`, `MaxCorrEvals = 81 -> 14`）。
   - `Dirty_0.1ips-1 (PlanA cold K=2)`：`Glb = 15.03 px, cos = 0.9501`；`Leo_1.0in_4ips (PlanA cold K=2)`：`cos` 提升至 `0.9658`（原 `0.9480`）；`14_MousePad_NG (40×40 none)`：`Glb = 7.52 px`（原 `7.53`，`SQUAL >>2` 0 溢位）。
@@ -81,13 +89,17 @@
    - 過去 `preprocess_frame_int()` 將未知濾波器默默當成 `csd_bandpass3x7_int` 執行，造成消融實驗結果假性一致；現已支援 `bandpass3x7`、`optnavi_ctrl`、`corner3x3`，其餘一律 fail-fast 拋出 `ValueError`。
 3. **禁止對強紋理／週期性鼠墊套用「離線 CSBC」與「CoastSharp」**：
    - 高紋理週期白鼠墊 (`14_鋸齒不對稱`) 的離線 `B_S` 反映的是布紋週期負相關（`-48,986 ~ +11,795`, `B_S(0,0)=-21,344`）而非光學 FPN；在白鼠墊開 `CSBC` 與 `CoastSharp` 會同時遭遇 `Sat=16.6%` 與 `35.9%` 誤判滑行。鼠墊應走 `fpn_mode=none`（`3×7` 或 `4b Corner3×3`）。
-3. **Stereo `Uniqueness` 與 `CoastExitCount >= 2` 的高速風險**：
+4. **不可用 `box2_saddle3 + CSBC` 取代玻璃模式的 `bandpass3x7 + CSBC`**：
+   - 雖然 `box2_saddle3` 每 L1 單位壓低靜態背景更多（`0.724` vs `0.959`），但其高頻對角鞍形核同時衰減 2~4 px 玻璃微塵團塊（`-27%~-32%`），並產生四瓣旁瓣使潔淨相關峰強度腰斬（`16,617` vs `34,704`）、`Peak/|NB|` 由 `5.22` 跌至 `3.01`，在乾淨玻璃與 Leo 上嚴重漂移或觸發 `47.9%` `SharpRej` 誤滑行。
+5. **Stereo `Uniqueness` 與 `CoastExitCount >= 2` 的高速風險**：
    - `Uniqueness=(best-2nd)/best` 在健康半畫素點 (`f=4040`) 會歸零誤殺；`ExitCnt=3` 在 `1~4 ips` 高速玻璃會把 `Coast%` 推高至 `8.7%~15.3%` 並拉壞圓度。
-4. **其餘歷史已結案紅線**：禁用 `9×9/7×7`、禁用 Kalman/Skating、禁用逐像素 Gain、禁用 `4b/6b>>5` 跑玻璃 CSBC、禁用 TL 自相關直接取代 `anchor_feat`（高估 `1.21~3.04×`）。
+6. **其餘歷史已結案紅線**：禁用 `9×9/7×7`、禁用 Kalman/Skating、禁用逐像素 Gain、禁用 `4b/6b>>5` 跑玻璃 CSBC、禁用 TL 自相關直接取代 `anchor_feat`（高估 `1.21~3.04×`）。
 
 ---
 
 ## 5. 下一步行動清單（Next Steps）
-1. **驗證 `3×7` 不對稱核 + 低位寬 (`7b>>6` / 動態 `AlignShiftMode`) 在週期鼠墊與 Leo 上的通用性**：針對 `14_鋸齒不對稱(白鼠墊NG).raw`（目前 `8b>>5` 飽和高達 `16.6%`）與其他 SAWTOOTH / 城牆條紋 RAW 測試集，比較 `3×7 (7b>>6)` vs `box2+saddle3` vs `4b Corner3×3`，釐清 `3×7` 能否在免 4 組 Corner 卷積下穩定消除所有週期條紋鋸齒。
+1. **2602 vs ToG 雙線規格定案與交接**：
+   - 2602 桌面/鼠墊線：`box2_saddle3 (4b>>5)` + `parabolic_2d_decomp`（若 IC 欲縮為 `7×7` 乘法，於 `x0/y0/kx/ky` 加 `±63` 夾限後驗證 bit-true 差異）或 `parabolic_2d_approx`（2 步 Gauss-Seidel，中間值 `S10`）。
+   - ToG 玻璃線：維持 `bandpass3x7 (8b>>5 或 4b>>8)` + `CSBC` + `parabolic_2d_decomp`（雙路徑模式由 `SurfaceMode=auto` 自動切換）。
 2. **評估「零 Anchor SRAM」雙 SKU 策略**：對比僅用 `NVM 82B Seed + AE Scalar`（`1,287 B`）在長期曝光漂移下的邊界。
-3. **RTL / ASIC Verilog 實作對接**：依 [`reports/stage_d_latest/rtl_handoff_spec.json`](reports/stage_d_latest/rtl_handoff_spec.json) 與 [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg) 匯出逐幀位元向量做 RTL testbench bit-true 比對。
+3. **RTL / ASIC Verilog 實作對接**：依 [`fixed_point_core.py`](fixed_point_core.py) 檔頭 IC 位寬規格表、[`reports/stage_d_latest/rtl_handoff_spec.json`](reports/stage_d_latest/rtl_handoff_spec.json) 與 [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg) 匯出逐幀位元向量做 RTL testbench bit-true 比對。

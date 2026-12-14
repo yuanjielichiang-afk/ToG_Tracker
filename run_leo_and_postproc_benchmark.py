@@ -103,9 +103,16 @@ def main():
 
     cfg = load_tracker_cfg(CFG_PATH)
     leo_roi = (12, 12, 40, 40)
+    flt_type = cfg.get("FilterType", "bandpass3x7")
+    feat_bits = cfg.get("FeatureBits", 8)
+    feat_shift = cfg.get("FeatureShift", 5)
     proto = FixedPointTracker(
-        search_radius=1, use_bandpass_filter=True, bandpass_type="bandpass3x7",
-        feature_bits=cfg.get("FeatureBits", 8), feature_shift=cfg.get("FeatureShift", 5)
+        search_radius=1,
+        use_corner_filter=(flt_type == "corner3x3"),
+        use_bandpass_filter=(flt_type not in ("none", "corner3x3")),
+        bandpass_type=flt_type,
+        feature_bits=feat_bits,
+        feature_shift=feat_shift,
     )
 
     csv_rows = []
@@ -136,7 +143,8 @@ def main():
         if bname == "FAMS_Glass_Circle_1.0inch_4ips.raw":
             leo_cache = {"frs": frs, "bs": bs_q8, "bg": bg_cal}
         csv_rows.append({
-            "experiment": "exp1_leo_9seq", "dataset": bname.replace(".raw", ""), "mode": "Fixed_8b_bp3x7_AE_OFF",
+            "experiment": "exp1_leo_9seq", "dataset": bname.replace(".raw", ""),
+            "mode": f"Fixed_{feat_bits}b_sh{feat_shift}_{flt_type}_AE_OFF",
             "frames": len(frs), "e_close": res["e_close"], "r_fit": res["r_fit"],
             "rad_rmse": res["rad_rmse"], "glb_rmse": res["rad_rmse"], "aspect": res["aspect"],
             "cpi_est": cpi_est, "revs": res["revs"], "coast_pct": res["diag"]["coast_ratio_pct"],
