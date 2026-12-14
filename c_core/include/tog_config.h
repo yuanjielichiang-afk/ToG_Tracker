@@ -1,0 +1,155 @@
+/*
+ * ==============================================================================
+ * ToG Tracker C99 Core - Configuration Header
+ * ==============================================================================
+ * Directly parses cfg/tog_tracker.cfg (Key : Value # Comment) and provides
+ * safe production defaults. Zero external dependencies (Pure C99).
+ */
+
+#ifndef TOG_CONFIG_H
+#define TOG_CONFIG_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TOG_MAX_ROI_W      64
+#define TOG_MAX_ROI_H      64
+#define TOG_MAX_PIXELS     (TOG_MAX_ROI_W * TOG_MAX_ROI_H)
+#define TOG_MAX_CSBC_LAG   4
+#define TOG_MAX_CSBC_SIDE  (2 * TOG_MAX_CSBC_LAG + 1)
+#define TOG_MAX_CSBC_GRID  (TOG_MAX_CSBC_SIDE * TOG_MAX_CSBC_SIDE)
+#define TOG_MAX_CSBC_PAIRS ((TOG_MAX_CSBC_GRID + 1) / 2)
+
+typedef enum {
+    TOG_FPN_NONE = 0,
+    TOG_FPN_CSBC = 1
+} TogFpnMode;
+
+typedef enum {
+    TOG_FILTER_BANDPASS3X7  = 0,
+    TOG_FILTER_CORNER3X3    = 1,
+    TOG_FILTER_BOX2_SADDLE3 = 2,
+    TOG_FILTER_OPTNAVI_CTRL = 3
+} TogFilterType;
+
+typedef enum {
+    TOG_SUBPEL_PARABOLIC_2D        = 0, /* CLZ S13 full 2D parabolic */
+    TOG_SUBPEL_PARABOLIC_2D_DECOMP = 1, /* 2602 tier-3 decomp */
+    TOG_SUBPEL_PARABOLIC_2D_APPROX = 2, /* 2602 tier-2 Gauss-Seidel */
+    TOG_SUBPEL_PARABOLIC_1D_PROJ   = 3, /* 2602 tier-1 1D proj */
+    TOG_SUBPEL_OPTNAVI_3X3         = 4  /* legacy 3x3 1D control */
+} TogSubpixelMode;
+
+typedef enum {
+    TOG_AE_SCALAR_NONE    = 0,
+    TOG_AE_SCALAR_RAW_SUM = 1
+} TogAeScalarMode;
+
+typedef enum {
+    TOG_ONLINE_CSBC_OFF              = 0,
+    TOG_ONLINE_CSBC_ADAPT            = 1,
+    TOG_ONLINE_CSBC_COLD             = 2,
+    TOG_ONLINE_CSBC_ZERO_ANCHOR_COLD = 3
+} TogOnlineCsbcMode;
+
+typedef enum {
+    TOG_SURFACE_MANUAL = 0,
+    TOG_SURFACE_AUTO   = 1
+} TogSurfaceMode;
+
+typedef enum {
+    TOG_SURFACE_GLASS = 0,
+    TOG_SURFACE_DESK  = 1
+} TogSurfaceType;
+
+typedef enum {
+    TOG_CPI_MODE_RATIO_Q16  = 0, /* Exact Q.16 fixed-point ratio + remainder accumulator */
+    TOG_CPI_MODE_SMOOTH_IIR = 1, /* Ratio Q.16 + optional output IIR smoothing with remainder */
+    TOG_CPI_MODE_RAW_SUBPEL = 2  /* Direct subpixel output (Q.subpel_out_bit) when CPI==0 */
+} TogCpiScalingMode;
+
+typedef struct {
+    /* 0. Mode & FPN */
+    TogFpnMode        fpn_mode;
+
+    /* 1. Sensor / ROI */
+    int32_t           valid_x0;
+    int32_t           valid_y0;
+    int32_t           valid_w;
+    int32_t           valid_h;
+    int32_t           raw_shrink_bit;
+
+    /* 2. Filter / Feature Map */
+    TogFilterType     filter_type;
+    int32_t           feature_bits;
+    int32_t           feature_shift;
+    int32_t           corner_flat_bias;
+
+    /* 3. Search / Predictor / Keyframe */
+    int32_t           search_radius;          /* 1 => 3x3 */
+    int32_t           subpixel_scale;         /* default 32 => subpel_bit = 5 */
+    TogSubpixelMode   subpixel_mode;
+    bool              zero_mean_cov;
+    int32_t           max_phys_v_q8;          /* default 4.0 * 256 = 1024 */
+    int32_t           max_accel_q8;           /* default 4.0 * 256 = 1024 */
+    int32_t           coast_decay_interval;   /* default 0 */
+    int32_t           coast_sharp_thd_q8;     /* default 128 */
+    int32_t           coast_exit_count;       /* default 1 */
+    int32_t           keyframe_dist_q8;       /* default 2.5 * 256 = 640 */
+    int32_t           squal_th_int;           /* default 5 */
+
+    /* 4. Stage C (AE Scalar & Online CSBC) */
+    TogAeScalarMode   ae_scalar_mode;
+    TogOnlineCsbcMode online_csbc_mode;
+    int32_t           csbc_decorr_px_q8;      /* default 24.0 * 256 = 6144 */
+    int32_t           csbc_adapt_shift;       /* default 6 */
+    int32_t           csbc_warmup_min;        /* default 6 */
+    int32_t           csbc_max_lag;           /* default 4 */
+    int32_t           csbc_scan_lags_per_frame; /* default 2 for real-time / 0 for burst */
+    int32_t           zero_anchor_init_samples; /* default 1 */
+
+    /* 5. Stage D (Auto Surface Classifier FSM) */
+    TogSurfaceMode    surface_mode;
+    TogSurfaceType    initial_surface;
+    int32_t           desk_enter_var_q8;      /* default 350000 */
+    int32_t           desk_enter_min_quad_act;/* default 140 */
+    int32_t           glass_enter_core_e;     /* default 6000 */
+    int32_t           surface_debounce;       /* default 24 */
+
+    /* 6. Output Post-Processing (Q.8 exact remainder) */
+    int32_t           sup_jtr_mode;           /* 0=off, 1=on */
+    int32_t           sup_jtr_in_thd_q8;      /* default 48 */
+    int32_t           sup_jtr_out_thd_q8;     /* default 48 */
+    int32_t           sup_jtr_in_count;       /* default 10 */
+    int32_t           hyster_mode;            /* 0=off, 1=indep, 2=dep_diag */
+    int32_t           hyster_step_thd_q8;     /* default 32 */
+    int32_t           hyster_diag_min_len_q8; /* default 64 */
+
+    /* 7. Real-Time DLL Output & Independent CPI Scaling */
+    TogCpiScalingMode cpi_scaling_mode;       /* default RATIO_Q16 */
+    int32_t           cpi_out_iir_shift;      /* for SMOOTH_IIR mode, 0=off */
+    int32_t           sensor_pitch_um;        /* default 30 um -> 846.67 native px/in */
+    int32_t           invert_axis_x;          /* 0=normal, 1=negate dx */
+    int32_t           invert_axis_y;          /* 0=normal, 1=negate dy */
+    int32_t           swap_axis_xy;           /* 0=normal, 1=swap x/y */
+} TogConfig;
+
+/* Initialize TogConfig with verified ToG defaults (safe for live online testing). */
+void tog_config_set_defaults(TogConfig *cfg);
+
+/*
+ * Parse a Key : Value # Comment file (same format as cfg/tog_tracker.cfg).
+ * Unknown keys are safely ignored so Python-only keys never cause failure.
+ * Returns true if the file was opened and parsed, false otherwise (defaults kept).
+ */
+bool tog_config_load_file(TogConfig *cfg, const char *cfg_path);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TOG_CONFIG_H */

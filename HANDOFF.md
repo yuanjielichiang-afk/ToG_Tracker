@@ -5,9 +5,12 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 C99 交接包 + 全管線 RTL 向量匯出器 + Step 2 ToG 4-bit 玻璃量產可行性完整壓測（全 9 組 Leo + Stage C `cold K=2` + `B_S 82B` 驗證 + Stage D 解除 8-bit 寫死）全數完成（全程 `Overflow = 0`）**。
-- **基準 Commit**：基於 `9495525`（本次將自動提交 `fixed_point_core.py` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 C99 交接包 + 全管線 RTL 向量匯出器 + Step 2 ToG 4-bit 玻璃壓測 + 純 C99 `c_core` 引擎 (`0` 差異 Bit-True) + 獨立可優化 `tog_cpi.c` + 方案 A x64 `libnavi.dll` 一鍵建置與離線滑測驗證全數完成（全程 `Overflow = 0`）**。
+- **基準 Commit**：基於 `d1ebcfa`（本次將自動提交 `c_core/`、`cfg/tog_tracker.cfg`、`cfg/optmouse_tog_sample.cfg`、`build_tog_dll.bat`、`.gitignore` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
+  - [`c_core/`](c_core/)：**100% 獨立零依賴標準 C99 定點核心與橋接層**（`tog_config.c`、`tog_filters.c`、`tog_subpel.c`、`tog_postproc.c`、`tog_tracker.c`、`tog_cpi.c`、`tog_bridge.c`、`test/test_bittrue.c`、`test/verify_bittrue.py`、`legacy_hook/README_LEGACY_HOOK.md`）；支援方案 A 借殼 `C:\git`（僅 100 行純轉發膠水，留存於本機 `feat/tog-hook` 分支）與未來零重寫平滑切換方案 B。
+  - [`build_tog_dll.bat`](build_tog_dll.bat)：一鍵建置腳本（CMake + VS2022 編譯 `tog_core.lib` → 執行 6 場景 11,000 幀 Python vs C99 Bit-True 0 差異自檢 → 編譯 x64 Release `libnavi.dll` 與 `optmouse-test.exe` → 自動打包 `libnavi.dll` + `optmouse_tog.cfg` + `tog_tracker.cfg` 至 `dist_dll\`）。
+  - [`cfg/optmouse_tog_sample.cfg`](cfg/optmouse_tog_sample.cfg)：實機 Mouse App / `optmouse-test.exe` 設定範本（`OptmouseMode : tog` + `TogConfigFile : tog_tracker.cfg`，已補齊舊版 `AlignMarginOutUB/LB` 啟動檢核參數）。
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
   - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威可調輸入設定檔（維持既有 Key 相容；檔頭已註明衍生位寬詳見 `fixed_point_core.py`）。
   - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型與唯一位寬規格來源（`SurfaceMode=auto` 已同步依最大可能位寬 `glass 8b` 配置避免切換假溢位；次像素 docstring 統一採 `P-bit` 標示）。
@@ -37,6 +40,17 @@
 ---
 
 ## 3. 最新基準測試關鍵數據（全程 `Overflow = 0`）
+- **純 C99 `c_core` 引擎 Bit-True 對拍與 x64 `libnavi.dll` 端對端驗證（全數 `Overflow = 0`）**：
+  - **Python vs C99 逐幀對拍（6 大真實場景共 `11,000` 幀）**：
+    - `ToG_4b8_ColdK2_Decomp_Glass` (`2,000` 幀, 含 `SupJtr=1 + Hyster=2`)：**`0` 差異**、`avg = 11.25 µs/幀`、`MaxEvals = 14`。
+    - `ToG_8b5_OfflineCSBC_CLZ_Glass` (`2,000` 幀)：**`0` 差異**、`avg = 10.67 µs/幀`。
+    - `ToG_4b8_ZeroAnchorCold_K2` (`2,000` 幀)：**`0` 差異**、`avg = 10.32 µs/幀`。
+    - `2602_b2s3_4b5_Decomp_LeoMP14` (`2,000` 幀, 40×40 Leo)：**`0` 差異**、`avg = 13.19 µs/幀`。
+    - `StageD_AutoSurface_4b8_Glass_MP_Glass` (`1,000` 幀)：**`0` 差異**、`avg = 14.35 µs/幀`。
+    - `ToG_4b8_ColdK2_Leo64x64_4ips` (`2,000` 幀, 40×40 Leo 10-bit)：**`0` 差異**、`avg = 10.15 µs/幀`。
+  - **x64 Release `libnavi.dll` 端對端驗證（`37` 個純 C ABI 匯出 100% 相容）**：
+    - `Triangle_QCK_LensP_1inch_45deg_5ips-2.raw` (`6,000` 幀, `@1600 CPI`)：校準 `InvertAxisX=1, InvertAxisY=1` 後，`OptmouseMode=basic` vs `tog` 完全同號且位移緊密貼合（`f=5999`: `BASIC=[-22, 8985]` vs `TOG=[15, 9158]`）。
+    - `P3950_Circle_0.5inch_1rev_1ips-1.raw` (`2,347` 幀, 乾淨透明玻璃冷開機 `4b>>8 + cold K=2 @1600 CPI`)：`FitRadius = 748.56 counts`、`RadRMSE = 12.27 counts (0.195 mm)`、`E_close = 43.32 counts (0.688 mm)`。
 - **2602 對照組（`box2_saddle3` 4-bit>>5, 無 corner, 3 LB）5 向次像素 A/B（`14_MousePad_NG` / `13_MousePad_NG`, `S26` 溢位檢查全程 `Overflow = 0`, `CorrReqBits = S16`）**：
   - **`optnavi_3x3`（2601 舊法）與 `Tier 1 (parabolic_1d_proj, 0 乘法)`**：均**無法消除方波凹凸鋸齒**（`14` 號 `std_dd = 0.0837 / 0.0777`、`13` 號 `0.1060 / 0.0971`，與 Full 2D 誤差達 `1.65 ~ 6.05 px`），證實 2D 交叉項 $a_5$ 是抹平方波的關鍵。
   - **`Tier 2 (parabolic_2d_approx, 2 步 Gauss-Seidel, 4 小乘, 中間值 S10)`**：方波徹底抑制且高頻抖動微幅優於 Tier 3（`14` 號 `std_dd = 0.0428`, `Diff vs Full 2D = 0.2022 px`；`13` 號 `std_dd = 0.0457`, `Diff = 0.7017 px`）。
@@ -102,12 +116,18 @@
 5. **Stereo `Uniqueness` 與 `CoastExitCount >= 2` 的高速風險**：
    - `Uniqueness=(best-2nd)/best` 在健康半畫素點 (`f=4040`) 會歸零誤殺；`ExitCnt=3` 在 `1~4 ips` 高速玻璃會把 `Coast%` 推高至 `8.7%~15.3%` 並拉壞圓度。
 6. **其餘歷史已結案紅線**：禁用 `9×9/7×7`、禁用 Kalman/Skating、禁用逐像素 Gain、禁用 `4b/6b>>5` 跑玻璃 CSBC、禁用 TL 自相關直接取代 `anchor_feat`（高估 `1.21~3.04×`）。
+7. **DLL 串接實測踩坑紀錄（已修復防呆）**：
+   - **X/Y 座標軸符號慣例**：`ToG_Tracker` 計算「影像紋理位移」，與舊版 `OptNavi` 輸出的「滑鼠移動方向」恰好相反；已於 `tog_config.c` 與 `cfg/tog_tracker.cfg` 預設 `InvertAxisX : 1`、`InvertAxisY : 1`，並經 `optmouse-test.exe` 6,000 幀對拍確認完全同號。
+   - **舊版 `OpmCfg` 啟動參數檢核地雷**：舊版 `checkCfgParameter()` 要求 `ValidRegion` 寬高 `> 0`（P3950 寫 `0 0 36 36`，Leo 寫 `12 12 40 40`）且 `AlignMarginOutUB <= 63`（舊版程式碼預設值竟大於 63）；已於 `cfg/optmouse_tog_sample.cfg` 明確寫入 `AlignMarginInUB/LB` 與 `AlignMarginOutUB/LB` 防止 `optmouse_open()` 失敗。
+   - **`C:\git` 舊碼保密與本機備份**：`C:\git` 原指向內網舊倉且具公司保密宣告，嚴禁納入公開 GitHub；已於 `C:\git` 本機保存 `backup/momentum-before-tog` (`57fc003`) 並於 `feat/tog-hook` (`fe500d4`) 僅留 100 行純轉發膠水。
 
 ---
 
 ## 5. 下一步行動清單（Next Steps）
-1. **2602 vs ToG 雙線規格定案與交接**：
-   - 2602 桌面/鼠墊線：`box2_saddle3 (4b>>5)` + `parabolic_2d_decomp`（若 IC 欲縮為 `7×7` 乘法，於 `x0/y0/kx/ky` 加 `±63` 夾限後驗證 bit-true 差異）或 `parabolic_2d_approx`（2 步 Gauss-Seidel，中間值 `S10`）。
-   - ToG 玻璃線：維持 `bandpass3x7 (8b>>5 或 4b>>8)` + `CSBC` + `parabolic_2d_decomp`（雙路徑模式由 `SurfaceMode=auto` 自動切換）。
-2. **評估「零 Anchor SRAM」雙 SKU 策略**：對比僅用 `NVM 82B Seed + AE Scalar`（`1,287 B`）在長期曝光漂移下的邊界。
-3. **RTL / ASIC Verilog 實作對接**：依 [`fixed_point_core.py`](fixed_point_core.py) 檔頭 IC 位寬規格表、[`reports/stage_d_latest/rtl_handoff_spec.json`](reports/stage_d_latest/rtl_handoff_spec.json) 與 [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg) 匯出逐幀位元向量做 RTL testbench bit-true 比對。
+1. **Mouse App + Mouse Kit 線上實機滑測（立即執行）**：
+   - 將 `dist_dll\libnavi.dll`、`dist_dll\optmouse_tog.cfg`、`dist_dll\tog_tracker.cfg` 放入 Mouse App 目錄，依「方向確認 → 1 inch 尺規 CPI 校準 → 透明玻璃冷開機 → 跨材質 `basic` vs `tog` A/B 盲測」四步驟驗證。
+   - 依實機手感持續於 [`c_core/src/tog_cpi.c`](c_core/src/tog_cpi.c) 優化 CPI 縮放／輸出平滑策略，修改後直接執行 [`build_tog_dll.bat`](build_tog_dll.bat) 即可一鍵更新 DLL。
+2. **後續平滑切至方案 B（完全脫離 `C:\git` 與 64 MB OpenCV）**：
+   - 於 `c_core/standalone_dll/` 依序補齊 `tog_ae.c`（~200 行）、`tog_lift.c`（~250 行）、`tog_opm_exports.c`（~400 行），即可在 `ToG_Tracker` 內直接編譯 100% 自主單檔 `libnavi.dll`（核心演算法 0 行改動）。
+3. **2602 vs ToG 雙線規格定案與 RTL / ASIC Verilog 對接**：
+   - 依 [`fixed_point_core.py`](fixed_point_core.py) 檔頭位寬規格、[`c_core/`](c_core/) C99 參考模型與 [`export_rtl_vectors.py`](export_rtl_vectors.py) 向量包進行 RTL testbench 逐幀對拍。

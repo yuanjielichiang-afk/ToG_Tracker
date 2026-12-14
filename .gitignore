@@ -8,4 +8,6 @@ __pycache__/
 *.log
 scratch/
 rtl_vectors/
+c_core/build/
+dist_dll/
 ~$*
