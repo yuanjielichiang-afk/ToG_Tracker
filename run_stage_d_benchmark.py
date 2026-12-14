@@ -266,7 +266,7 @@ def main():
             "desk_filter": "OptNavi 4-Corner 3x3 (0 hardware multipliers, 0/45/90/135 deg 2nd-diff + abs comparators, >>2 sym round -> S4)",
             "shared_feature_sram_bytes": 1020,
             "correlation_engine": "Area-compensated covariance via 1D INV_Q16 LUT (36x16b = 72B ROM, 0 dividers), output Q.8",
-            "subpixel_engine": "2D elliptical paraboloid + OptNavi xDivision2 bit-serial divider (3 cycles -> Q.5 = 1/32 px, 0 dividers)",
+            "subpixel_engine": "2D elliptical paraboloid (CLZ S13) + frac_div_sat1_round bit-serial divider (3 cycles -> Q.5 = 1/32 px, 0 dividers)",
             "predictor_and_keyframe": "shift_iir (>>2 normal, >>4 clamped spike), Q.8 state, max_phys_v=4.0, max_accel=4.0, squared-distance KF (0 sqrt)"
         },
         "stage_c_adaptive_modules": {

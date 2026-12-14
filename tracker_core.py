@@ -110,7 +110,7 @@ class NormalModeTracker:
         ], dtype=np.float32)
         self.k_bandpass5x7_norm = self.k_bandpass5x7 / (np.sum(np.abs(self.k_bandpass5x7)) + 1e-6) * 4.0
 
-        # 1. OptNavi.cpp 原廠 7x7 同心零均值帶通卷積核 (需要 6~7 條 Line Buffer, 49 次 MAC, 總和嚴格為 0.0)
+        # 1. OptNavi 原廠基準 7x7 同心零均值帶通卷積核 (需要 6~7 條 Line Buffer, 49 次 MAC, 總和嚴格為 0.0)
         # 由 10 個同心圓半徑係數 d = [184, 7, -15, -17, -11, -5, -1, -1, 2, 5] 嚴格按距離平方 r^2 分佈
         self.k_bandpass7 = np.array([
             [ 5,   2,  -1,  -1,  -1,   2,   5],
@@ -140,7 +140,7 @@ class NormalModeTracker:
         scale = math.sqrt(4.0 / (np.sum(np.abs(sep_2d)) + 1e-6))
         self.k_bandpass5_1d = v_sep * scale
 
-        # OptNavi.cpp 原廠對照組核心卷積核: FilterList: box2, saddle3, corner
+        # box2 + saddle3 組合卷積核 (供 optnavi_ctrl 與 2602 box2_saddle3 對照使用)
         self.k_box2 = np.ones((2, 2), dtype=np.float32)
         self.k_sad3 = np.array([
             [-1.0, 0.0,  1.0],
@@ -148,9 +148,9 @@ class NormalModeTracker:
             [ 1.0, 0.0, -1.0]
         ], dtype=np.float32)
         comb_raw = convolve2d(self.k_box2, self.k_sad3, mode='full')
-        self.k_optnavi_comb = comb_raw / (np.sum(np.abs(comb_raw)) + 1e-6) * 4.0
+        self.k_box2_saddle3 = comb_raw / (np.sum(np.abs(comb_raw)) + 1e-6) * 4.0
 
-        # OptNavi.cpp 4-Corner 紋理對齊卷積核 (打破滑鼠墊經緯編織 repeat pattern)
+        # 4-Corner 紋理對齊卷積核 (0/45/90/135 度二階差分，打破滑鼠墊經緯編織 repeat pattern)
         self.k_cor000 = np.array([
             [ 0.0, -1.0,  0.0],
             [ 0.0,  2.0,  0.0],
@@ -200,16 +200,16 @@ class NormalModeTracker:
             return frm
         return frm * (float(self.ref_bg_level) / cur_bg)
 
-    def remove_fpn(self, raw_frame):
-        """步驟 1: 消除感測器 Fixed Pattern Noise (FPN) 背景底噪 (含可選增益正規化)"""
-        frm = self.normalize_frame_gain(raw_frame)
+    def remove_fpn(self, frame):
+        """步驟 1: 消除感測器 Fixed Pattern Noise (FPN) 背景底噪 (純減法，與曝光增益正規化解耦)"""
+        frm = frame.astype(np.float32, copy=False)
         if self.fpn_model is not None:
             return frm - self.fpn_model
         return frm
 
-    def apply_bandpass_filter(self, frame):
+    def apply_feature_filter(self, frame):
         """
-        帶通濾波器前處理：凸顯微米微塵顆粒邊緣並濾除低頻光暈漸變。
+        前處理特徵濾波器：凸顯微米微塵顆粒邊緣並濾除低頻光暈漸變。
         支援：
           - 'bandpass3x7'    : 3x7 扁長方形零均值核 (IC 首選！僅需 2 條 Line Buffer, 21 MAC / 對稱僅 6 乘法, valid 內縮無邊界假影)
           - 'bandpass3x7_r0' : 3x7 逐列零和雙消失矩核 (僅需 2 條 Line Buffer, 100% 消滅水平 Row FPN 與二次光暈)
@@ -218,6 +218,8 @@ class NormalModeTracker:
           - 'bandpass5'      : 5x5 同心零均值核 (需 4 條 Line Buffer, 25 MAC)
           - 'bandpass5_sep'  : 5x5 可分離 1D 水平+1D 垂直卷積 (需 4 條 Line Buffer, 10 MAC)
           - 'optnavi_ctrl'   : OptNavi 原廠對照組 (box2 + saddle3 + 4-Corner, AlignFlatBias=0)
+          - 'box2_saddle3'   : 2602 對照組 (box2 + saddle3，無 4-Corner)
+          - 'corner3x3'      : 單級 3x3 4-Corner 抗重複條紋濾波器
         """
         if self.bandpass_type == 'bandpass3x7':
             return convolve2d(frame, self.k_bandpass3x7_norm, mode='valid')
@@ -235,10 +237,10 @@ class NormalModeTracker:
             tmp = convolve2d(frame, v_kernel, mode='same', boundary='symm')
             return convolve2d(tmp, h_kernel, mode='same', boundary='symm')
         elif self.bandpass_type == 'optnavi_ctrl':
-            flt = convolve2d(frame, self.k_optnavi_comb, mode='valid')
+            flt = convolve2d(frame, self.k_box2_saddle3, mode='valid')
             return self.apply_corner_filter(flt, mode='valid', flat_bias=0.0)
         elif self.bandpass_type == 'box2_saddle3':
-            return convolve2d(frame, self.k_optnavi_comb, mode='valid')
+            return convolve2d(frame, self.k_box2_saddle3, mode='valid')
         elif self.bandpass_type == 'corner3x3':
             return self.apply_corner_filter(frame, mode='valid')
         else:
@@ -247,19 +249,21 @@ class NormalModeTracker:
     def preprocess_frame(self, raw_frame):
         """
         影像前處理標準管線：
-          - 若啟用單級 Corner 模式且關閉帶通 (滑鼠墊極簡模式)，僅需 2 條 Line Buffer 直接抽取 4-Corner 特徵，免串聯！
+          0. 全幀曝光亮度增益正規化 (normalize_frame_gain)
+          1. FPN 背景底噪扣除 (remove_fpn)
+          2. 特徵濾波器 (apply_feature_filter / apply_corner_filter)
         """
-        cur_frame = self.remove_fpn(raw_frame)
+        cur_frame = self.normalize_frame_gain(raw_frame)
+        cur_frame = self.remove_fpn(cur_frame)
         if self.use_bandpass_filter:
-            cur_frame = self.apply_bandpass_filter(cur_frame)
+            cur_frame = self.apply_feature_filter(cur_frame)
         if self.use_corner_filter and self.bandpass_type != 'optnavi_ctrl':
             cur_frame = self.apply_corner_filter(cur_frame)
         return cur_frame
 
     def apply_corner_filter(self, frame, mode='same', flat_bias=None):
         """
-        OptNavi::xSurfaceAlignFilterCorner 實現:
-        利用 4 方向 (0°, 45°, 90°, 135°) 二階差分卷積，檢測各方向的紋理響應。
+        4 方向 (0°, 45°, 90°, 135°) 抗重複條紋二階差分濾波器:
         當檢測到強方向性 (abs(max) - abs(min) > abs(no_align) + bias) 時，
         判定為布質滑鼠墊的經緯編織週期條紋 (1D Repeat Pattern)，
         主動抑制主方向強度，改取最小響應 abs(minAlignVal)，打破週期織紋假峰，消除次像素鋸齒狀跳動。
@@ -300,12 +304,11 @@ class NormalModeTracker:
         py = int(round(pred_dy_rel))
         return px, py, pred_dx_rel, pred_dy_rel
 
-    def eval_csbc_cov(self, ref_f, cur_f, ux, uy):
+    def eval_corr_cov(self, ref_f, cur_f, ux, uy):
         """
-        互相關域靜態偏置扣除法 (Correlation-Domain Static Bias Cancellation, CSBC)：
+        面積補償去均值互協方差 (Pure Cross-Correlation；CSBC 模式下額外扣除中心對稱純量偏置表 B_S):
         不需儲存 36x36 像素級 FPN 影像 (0 Bytes 影像級 FPN！)，
-        直接在重疊區協方差中減去微小中心對稱純量偏置表 B_S(uy, ux) (僅 41 個 16-bit 純量 = 82 Bytes)，
-        精確消除感測器高頻固定像素散斑 / PRNU 在零位移處的自相關吸附尖峰。
+        當 static_bias_table 不為 None 時，於重疊區協方差中減去微小純量偏置表 B_S(uy, ux) (41 個純量 = 82B/123B)。
         """
         h, w = ref_f.shape
         y1 = max(0, -uy)
@@ -330,10 +333,10 @@ class NormalModeTracker:
         surface = np.zeros((2*r + 1, 2*r + 1), dtype=np.float32)
         for dy in range(-r, r + 1):
             for dx in range(-r, r + 1):
-                surface[dy + r, dx + r] = self.eval_csbc_cov(ref, cur, px + dx, py + dy)
+                surface[dy + r, dx + r] = self.eval_corr_cov(ref, cur, px + dx, py + dy)
         return surface
 
-    def parabolic_interpolate(self, s1, s2, s3):
+    def parabolic_1d(self, s1, s2, s3):
         """步驟 5: 1D 拋物線次像素峰值擬合 (僅在開口向下 s1+s3-2*s2 < 0 時內插，避免假谷底反轉跳變)"""
         if not (math.isfinite(s1) and math.isfinite(s2) and math.isfinite(s3)):
             return 0.0
@@ -360,8 +363,8 @@ class NormalModeTracker:
 
         det = 4.0 * a3 * a4 - a5 * a5
         if det <= 1e-6 or a3 >= 0 or a4 >= 0:
-            dx = self.parabolic_interpolate(z[1, 0], z[1, 1], z[1, 2])
-            dy = self.parabolic_interpolate(z[0, 1], z[1, 1], z[2, 1])
+            dx = self.parabolic_1d(z[1, 0], z[1, 1], z[1, 2])
+            dy = self.parabolic_1d(z[0, 1], z[1, 1], z[2, 1])
             return dx, dy
 
         dx = (-2.0 * a4 * a1 + a5 * a2) / det
@@ -377,8 +380,8 @@ class NormalModeTracker:
             patch = surface[v_idx-1:v_idx+2, u_idx-1:u_idx+2]
             return self.parabolic_2d(patch)
         else:
-            dx_sub = self.parabolic_interpolate(surface[v_idx, u_idx-1], surface[v_idx, u_idx], surface[v_idx, u_idx+1])
-            dy_sub = self.parabolic_interpolate(surface[v_idx-1, u_idx], surface[v_idx, u_idx], surface[v_idx+1, u_idx])
+            dx_sub = self.parabolic_1d(surface[v_idx, u_idx-1], surface[v_idx, u_idx], surface[v_idx, u_idx+1])
+            dy_sub = self.parabolic_1d(surface[v_idx-1, u_idx], surface[v_idx, u_idx], surface[v_idx+1, u_idx])
             return dx_sub, dy_sub
 
     def update_keyframe_if_needed(self, cur_frame, frame_idx, squal):
@@ -485,10 +488,10 @@ class NormalModeTracker:
     @staticmethod
     def calibrate_csbc_table(raw_loader_fn, total_frames, preprocess_fn, max_lag=4):
         """
-        線上/跨幀自校準微小靜態自相關偏置表 B_S(dy, dx) (完全不儲存任何 36x36 像素級 FPN 影像！)
+        離線批次跨幀自校準微小靜態自相關偏置表 B_S(dy, dx) (完全不儲存任何 36x36 像素級 FPN 影像！)
         利用位移後微塵互不相關、而感測器靜態圖案恆定的物理性質：
           E[ F_t(x,y) * F_{t+lag}(x+dx, y+dy) ] == B_S(dy, dx)
-        對稱摺疊後僅需 41 個 16-bit 純量 (82 Bytes)，比 1,296 Bytes 整張 FPN 節省 93.7% 面積！
+        對稱摺疊後僅需 41 個純量 (82B/123B)，比整張 FPN 節省 >90% 面積！
         確保在 0.005 ips 等超慢速序列上 lag_f 亦足以讓微塵錯開，並採動態差異門檻避免靜止/微動配對污染。
         """
         lag_f = max(60, total_frames // 10)
@@ -605,7 +608,7 @@ class NormalModeTracker:
                     surf_re = np.zeros((3, 3), dtype=np.float32)
                     for dy2 in range(-1, 2):
                         for dx2 in range(-1, 2):
-                            surf_re[dy2 + 1, dx2 + 1] = self.eval_csbc_cov(
+                            surf_re[dy2 + 1, dx2 + 1] = self.eval_corr_cov(
                                 self.ref_frame, cur_frame, dx_int + dx2, dy_int + dy2
                             )
                     dx_sub, dy_sub = self.parabolic_2d(surf_re)

@@ -367,7 +367,7 @@ def main():
     lines.append("- **`Sat%` / `MaxFiltAcc` / `Ovf`**：特徵截斷飽和率與濾波器峰值，**`Sat%` 越低越好、`Ovf` 必須為 `0`**。\n\n")
 
     lines.append("## 2. 實驗 2：OptNavi 輸出後處理（Jitter Suppression & Hysteresis）A/B 驗證\n")
-    lines.append("- **實驗目的與設計邏輯**：在真實鼠標使用中，即使追蹤核心算得再準，放手靜止時的讀出雜訊 (`±1 LSB`) 或慢速滑動時的次像素捨入仍可能造成螢幕指標來回 `±1 count` 微抖。我們將 [OptNavi.cpp](file:///C:/PROJECT/Navi/modules/navi/src/OptNavi.cpp) 的 **靜止防抖鎖死 (`SupJtrMode`)** 與 **換向遲滯 (`HysterMode`)** 做在「最終出口」且完全保留餘數（不改動內部預測器，並可透過 `cfg/tog_tracker.cfg` 或 CLI `--sup-jtr / --hyster-mode` 隨時開關）。\n\n")
+    lines.append("- **實驗目的與設計邏輯**：在真實鼠標使用中，即使追蹤核心算得再準，放手靜止時的讀出雜訊 (`±1 LSB`) 或慢速滑動時的次像素捨入仍可能造成螢幕指標來回 `±1 count` 微抖。我們將 **靜止防抖鎖死 (`SupJtrMode`)** 與 **換向遲滯 (`HysterMode`)** 做在「最終出口」且完全保留餘數（不改動內部預測器，並可透過 `cfg/tog_tracker.cfg` 或 CLI `--sup-jtr / --hyster-mode` 隨時開關）。\n\n")
     lines.append("### 2A. 300 幀靜止段 (`±1 LSB` 讀出雜訊) 防微抖實測\n")
     lines.append("| 測試基準 | 後處理模式 | 有輸出非零幀數 (`NonZero / 300`) | 靜止結束累積漂移 (`Drift`, px) | 反向毛刺數 | `Ovf` |\n")
     lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |\n")

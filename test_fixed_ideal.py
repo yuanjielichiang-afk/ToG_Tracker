@@ -24,7 +24,7 @@ class FixedIdealTracker(IdealModeTracker):
         self.ref_gth_y = 0.0
 
     def step(self, raw_frame, frame_idx, gth_pos, gth_vel):
-        cur_frame = self.remove_fpn(raw_frame)
+        cur_frame = self.remove_fpn(self.normalize_frame_gain(raw_frame))
         squal = self.compute_squal(cur_frame)
         if self.ref_frame is None:
             self.ref_frame = cur_frame
@@ -48,9 +48,9 @@ class FixedIdealTracker(IdealModeTracker):
 
         dx_sub, dy_sub = 0.0, 0.0
         if 0 < u_idx < 2*r:
-            dx_sub = self.parabolic_interpolate(surface[v_idx, u_idx-1], surface[v_idx, u_idx], surface[v_idx, u_idx+1])
+            dx_sub = self.parabolic_1d(surface[v_idx, u_idx-1], surface[v_idx, u_idx], surface[v_idx, u_idx+1])
         if 0 < v_idx < 2*r:
-            dy_sub = self.parabolic_interpolate(surface[v_idx-1, u_idx], surface[v_idx, u_idx], surface[v_idx+1, u_idx])
+            dy_sub = self.parabolic_1d(surface[v_idx-1, u_idx], surface[v_idx, u_idx], surface[v_idx+1, u_idx])
 
         dx_tot = dx_int + dx_sub
         dy_tot = dy_int + dy_sub

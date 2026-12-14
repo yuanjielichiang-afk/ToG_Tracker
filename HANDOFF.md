@@ -5,14 +5,14 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 對照濾波器 (`box2_saddle3` 4-bit, 無 corner) 與「先除後乘」無大乘法器三階梯次像素 (`parabolic_1d_proj` / `parabolic_2d_approx` / `parabolic_2d_decomp`) 全數驗證通過（全程 `0 Overflow`）**。
-- **基準 Commit**：基於 `703c30e`（本次將自動提交 `fixed_point_core.py`、`tracker_core.py`、`cfg/tog_tracker.cfg`、`run_normal_mode.py` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 對照組 (`box2_saddle3` 4-bit + 三階梯次像素) + 交接前純重構（命名釐清、死碼移除、非對照組註解清理，100% 位元等價 `0 Overflow`）全數驗證通過**。
+- **基準 Commit**：基於 `5c01702`（本次將自動提交純重構後之 `fixed_point_core.py`、`tracker_core.py`、`run_normal_mode.py`、`cfg/tog_tracker.cfg`、基準腳本與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
-  - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（新增 `box2_saddle3` 2602 對照與 `parabolic_2d_decomp` / `parabolic_2d_approx` / `parabolic_1d_proj` 次像素選項說明）。
-  - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型（新增 `box2_saddle3_int` [3 LB, 0 乘法] 與「先除後乘」無大乘法器三階梯次像素：`parabolic_1d_proj` [0 乘法]、`parabolic_2d_approx` [2×7b]、`parabolic_2d_decomp` [3×7b / 可 6-cycle 0 乘法]，以及 CLZ S13 13×13 `parabolic_2d`）。
-  - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（同步支援 `box2_saddle3` 浮點對照與 Pure Cross-Correlation 1:1 數學口徑）。
-  - [`run_normal_mode.py`](run_normal_mode.py)：新增 `--filter box2_saddle3` 與 `--fixed-subpixel parabolic_2d_decomp / parabolic_2d_approx / parabolic_1d_proj`。
+  - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威設定檔（維持既有 Key 相容；已清理非對照組舊註解）。
+  - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型（核心函式定名：`frac_div_sat1_round`、`ratio_q8_clamp_2x`、`sym_round_rshift` / `sym_round_rshift_arr`、`compute_bg_sum_shr4`、`compute_squal_lap_var_q8`、`_extract_parabolic_linear_sys`、`_update_auto_surface_fsm`；已移除死碼 `compute_inv_q24`，`eval_cov_fixed_q8` 預設 `apply_csbc=False`，並補齊次像素公式與位寬註解）。
+  - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（核心函式定名：`k_box2_saddle3`、`apply_feature_filter`、`eval_corr_cov`、`parabolic_1d`；`remove_fpn` 與 `normalize_frame_gain` 已解耦）。
+  - [`run_normal_mode.py`](run_normal_mode.py)：移除死碼 `get_smart_output_dir()`，更新 CSV 標頭為 `frac_div_sat1_round` 與中性後處理敘述（CLI 介面 100% 相容）。
   - [`run_ablation.bat`](run_ablation.bat)：一鍵執行 `fpn / filter / numeric / stagec / coast / postproc / surface / all` 七大軸線消融實驗（固定輸出至 `ablation_output\`）。
 
 ---
@@ -21,7 +21,7 @@
 1. **Sensor 自動識別與 ROI 規則**：
    - **凡 `64×64` RAW 即視為 Leo Sensor**（無須判斷檔名/路徑是否含 `fams`、`leo` 或 `mousepad`），未覆寫 `--roi` 時自動裁切中央 **`40×40` (`ValidRegion : 12 12 40 40`)**，濾波有效區 `38×34`（Ref SRAM `1,292 B`）；P3950 為 `36×36`（`ValidRegion : 0 0 0 0`，Ref SRAM `1,020 B`）。
 2. **雙路徑共用單級濾波器（僅 2 條 Line Buffer，0 硬件乘法器）**：
-   - **玻璃路徑**：CSD `bandpass3x7` 扁長方形零均值核（輸出 `8b>>5` `S8`）；**桌面／重複條紋路徑**：OptNavi `4-Corner 3×3`（`4b>>2` `S4`，0 B FPN SRAM）。
+   - **玻璃路徑**：CSD `bandpass3x7` 扁長方形零均值核（輸出 `8b>>5` `S8`）；**桌面／重複條紋路徑**：4 方向抗重複條紋 `4-Corner 3×3`（`4b>>2` `S4`，0 B FPN SRAM）。
    - **非 CSBC 觸邊修復**：非 CSBC 路徑當相關峰命中 `3×3` 搜尋邊界時，必須以該整數峰為中心重新取樣 `3×3` 局部曲面再做 2D 拋物面內插（禁止退回整數座標歸零，否則直線將出現鋸齒毛刺）。
 3. **無圖片 FPN 儲存 + AE 純量連動**：
    - **CSBC (`41 × S24 = 123 B` / NVM 82B)** + **`ae_scalar='raw_sum'`**（複用 `AE_SUM >> 4`，嚴禁逐像素 Gain 乘法）。

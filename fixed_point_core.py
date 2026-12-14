@@ -5,13 +5,14 @@ ToG Tracker Core (Stage B): Bit-True Pure-Integer Fixed-Point Golden Model
 本模組為 100% 純整數定點數 (Bit-True Fixed-Point) 追蹤核心，對應實際 ASIC/RTL 管線：
   1. 0 乘法前處理濾波：
        - CSD 移位加減 bandpass3x7_int (四象限對稱摺疊 + 純移位加減, 0 乘法器, 0 除法器)
-       - OptNavi 4-Corner corner3x3_int (0/45/90/135 度二階差分 + 比較器, 0 乘法器)
+       - 4 方向抗重複條紋 corner3x3_int (0/45/90/135 度二階差分 + 比較器, 0 乘法器)
+       - 2602 對照組 box2_saddle3_int (3 LineBuf, 0 乘法器) 與 optnavi_ctrl_int 對照組
   2. 無除法器面積補償協方差 + CSBC 扣除：
-       - 復用 OptNavi xCreateCorNorRatioTable / xNormalizeCorrelation 1D 倒數查表 INV_Q16 (72B)
+       - 1D 面積倒數查表 INV_Q16 (Rounded Q.16, 72B ROM)
        - 使用雙移位乘法取代 /(w*h) 硬體除法器，輸出 Q.8 定點協方差
-  3. 無除法器次像素峰值內插：
-       - 復用 OptNavi xDivision2 (2-comparator bit-serial shift-and-subtract, 3 cycles)
-       - 支援 2D 橢圓拋物面解析解 (+ 安全 1D 凹向保護退避) 與 OptNavi 3x3 (1,2,1)>>2
+  3. 無通用除法器次像素峰值內插：
+       - 純小數 2-bit/cycle 移位減法器 frac_div_sat1_round (|numer| >= |denom| 飽和於 ±1.0)
+       - 支援 CLZ S13 完整 2D 拋物面、先除後乘三階梯 (decomp / approx / 1d_proj) 與 optnavi_3x3 對照組
   4. 0 乘法移位速度預測器 shift_iir (Q.8 = 1/256 px) 與 0 開根號平方距離 Keyframe 更新
   5. 全程禁止任何 float32/float64 參與推論計算，並即時記錄溢位 (overflow) 與飽和 (saturation) 計數
 
@@ -22,8 +23,8 @@ Hardware Q-Format Summary (36x36 default, bandpass3x7 + CSBC, r=1):
                           or S4 ([-7, +7] after >>2 sym round for Corner3x3 MousePad)
   - Corr sum(R*C) acc   : S26  (9..34x30 pixel pairs)
   - Reciprocal LUT      : U14  (INV_Q16[1..36] = 36 x 16b = 72B)
-  - Cov / CSBC B_S      : S24  (Q.8 fixed covariance; symmetric 41-entry B_S)
-  - Subpixel 2D det     : S40  (intermediate products) -> xDivision2 -> S6 (Q.5, 1/32 px)
+  - Cov / CSBC B_S      : S24  (Q.8 fixed covariance; symmetric 41-entry B_S = 123B)
+  - Subpixel 2D det     : S28  (after CLZ S13 13x13 mul) -> frac_div_sat1_round -> S6 (Q.5, 1/32 px)
   - State / Velocity    : S16  (Q.8, 1/256 px internal) -> Global Pos S32 (Q.8)
 ========================================================================================
 """
@@ -34,7 +35,7 @@ import numpy as np
 
 def load_tracker_cfg(cfg_path):
     """
-    解析類似 OptNavi optmouse.cfg 的 Key : Value # Comment 設定檔，回傳參數字典。
+    解析集中式 Key : Value # Comment 設定檔，回傳參數字典。
     """
     cfg = {}
     if not cfg_path or not os.path.exists(cfg_path):
@@ -69,7 +70,7 @@ def load_tracker_cfg(cfg_path):
 
 class OutputPostProcessor:
     """
-    OptNavi.cpp 風格純整數輸出後處理器 (Stationary Jitter Suppression + Output Hysteresis):
+    純整數輸出後處理器 (Stationary Jitter Suppression + Output Hysteresis):
       - 全程 Q.8 定點整數 + 餘數保留 (零累積漂移、零乘法器)
       - 預設關閉 (sup_jtr_mode=0, hyster_mode=0)，可隨時獨立開關
     """
@@ -130,7 +131,7 @@ class OutputPostProcessor:
         out_x, out_y = acc_x, acc_y
         suppressed = False
 
-        # 1. Stationary Jitter Suppression (OptNavi.cpp L1184-1209)
+        # 1. Stationary Jitter Suppression (靜止防抖鎖定狀態機)
         if self.sup_jtr_mode == 1:
             dist = abs(acc_x) + abs(acc_y)
             if self.sup_jtr_state == 'IN':
@@ -150,7 +151,7 @@ class OutputPostProcessor:
                 self.jtr_suppressed_frames += 1
                 suppressed = True
 
-        # 2. Output Hysteresis (OptNavi.cpp L2167-2211)
+        # 2. Output Hysteresis (輸出換向遲滯濾波)
         if (not suppressed) and self.hyster_mode in (1, 2):
             csx = -1 if acc_x < 0 else (1 if acc_x > 0 else 0)
             csy = -1 if acc_y < 0 else (1 if acc_y > 0 else 0)
@@ -194,26 +195,20 @@ class OutputPostProcessor:
         return out_x, out_y
 
 
-# OptNavi::xCreateCorNorRatioTable 概念改良：Rounded Q16 1D 面積倒數 LUT
+# Rounded Q.16 1D 面積倒數查表 LUT (供雙移位乘法取代 /(w*h) 除法器)
 # 對 36x36 影像，只需 i=1..36 共 36 個項目 (i>=8 最大值為 8192，14-bit unsigned 可存於 72B ROM)
 INV_Q16 = [0] + [((1 << 16) + (i >> 1)) // i for i in range(1, 65)]
 
 
-def compute_bg_level_int(raw_frame):
-    """純整數全幀亮度估算 (複用 IC 現有 AE_SUM 全幀累加器，0 除法、0 乘法、0 額外 LineBuf)"""
+def compute_bg_sum_shr4(raw_frame):
+    """純整數全幀像素總和右移 4 位 (複用 IC 現有 AE_SUM 全幀累加器，非單像素平均；0 除法、0 乘法、0 額外 LineBuf)"""
     return max(1, int(np.sum(raw_frame, dtype=np.int32)) >> 4)
 
 
-def compute_inv_q24(bg_val):
-    """[僅供離線校準相容保留] Q.24 倒數計算；執行期 step() 已全面改用 0-除法 compute_ratio_q8_fixed"""
-    b = max(1, int(bg_val))
-    return ((1 << 24) + (b >> 1)) // b
-
-
-def compute_ratio_q8_fixed(num, den):
+def ratio_q8_clamp_2x(num, den):
     """
-    複用 xdivision2_round 的純移位減法比例運算 (0 通用除法器, 0 39-bit 乘法器, 僅 5 cycles):
-    計算 round((num / den) * 256)，夾限於 [128, 512] (即 0.5x ~ 2.0x in Q.8)。
+    複用 frac_div_sat1_round 的純移位減法比例運算 (0 通用除法器, 0 39-bit 乘法器, 僅 5 cycles):
+    計算 round((num / den) * 256)，硬性夾限於 [128, 512] (即 [0.5x, 2.0x] in Q.8)；非法輸入 (<=0) 回傳 256。
     """
     n = int(num)
     d = int(den)
@@ -223,8 +218,8 @@ def compute_ratio_q8_fixed(num, den):
         return 512
     if (n << 1) <= d:
         return 128
-    # 0.5 < n/d < 2.0 => n < 2*d => xdivision2_round(n, 2*d, 9) == round((n/d)*256)
-    return max(128, min(512, xdivision2_round(n, d << 1, out_frac_bit=9)))
+    # 0.5 < n/d < 2.0 => n < 2*d => frac_div_sat1_round(n, 2*d, 9) == round((n/d)*256)
+    return max(128, min(512, frac_div_sat1_round(n, d << 1, frac_bits=9)))
 
 
 def build_sym_lag_pairs(max_lag):
@@ -243,7 +238,7 @@ def build_sym_lag_pairs(max_lag):
     return pairs
 
 
-def rrshift(val, sh):
+def sym_round_rshift(val, sh):
     """硬體對稱四捨五入算術右移 (Symmetric Round-Half-Up Arithmetic Shift, 無負數偏誤)"""
     if sh <= 0:
         return int(val)
@@ -254,19 +249,19 @@ def rrshift(val, sh):
     return -((-v + half) >> sh)
 
 
-def rrshift_arr(arr, sh):
-    """NumPy 整數陣列向量化對稱四捨五入右移 (位元精確等效 rrshift)"""
+def sym_round_rshift_arr(arr, sh):
+    """NumPy 整數陣列向量化對稱四捨五入右移 (位元精確等效 sym_round_rshift)"""
     if sh <= 0:
         return arr
     half = 1 << (sh - 1)
     return np.where(arr >= 0, (arr + half) >> sh, -((-arr + half) >> sh))
 
 
-def xdivision2_round(numer, denom, out_frac_bit=5):
+def frac_div_sat1_round(numer, denom, frac_bits=5):
     """
-    復用 OptNavi::xDivision2 雙比較器位元逐次移位減法器 (0 通用硬體除法器！)
-    以 |numer| < |denom| 為前提，執行 (out_frac_bit+1)/2 個週期 (out_frac_bit=5 僅 3 cycles)，
-    再做對稱四捨五入至 Q.out_frac_bit，徹底消除負向無條件捨去造成的內縮偏誤。
+    純小數雙比較器位元逐次移位減法器 (2-bit/cycle, 無通用硬體除法器):
+      - 適用範圍 |numer| < |denom|；若 |numer| >= |denom| 直接飽和回傳 ±(1 << frac_bits) (±1.0)
+      - 執行 (frac_bits + 1) / 2 個週期 (frac_bits=5 僅 3 cycles)，並加上保護位做對稱四捨五入至 Q.frac_bits
     """
     if numer == 0 or denom == 0:
         return 0
@@ -274,10 +269,10 @@ def xdivision2_round(numer, denom, out_frac_bit=5):
     n = abs(int(numer))
     d = abs(int(denom))
     if n >= d:
-        return sign * (1 << out_frac_bit)
+        return sign * (1 << frac_bits)
 
-    extra = 2 if (out_frac_bit & 1) == 0 else 1
-    fb = out_frac_bit + extra
+    extra = 2 if (frac_bits & 1) == 0 else 1
+    fb = frac_bits + extra
     res = 0
     rem = n << fb
     for i in range(fb - 1, -1, -2):
@@ -290,7 +285,7 @@ def xdivision2_round(numer, denom, out_frac_bit=5):
             rem -= dj
             res += (1 << (i - 1))
 
-    # 對稱四捨五入至 out_frac_bit
+    # 對稱四捨五入至 frac_bits
     if extra == 1:
         q = (res + 1) >> 1
     else:
@@ -302,7 +297,7 @@ def csd_bandpass3x7_int(raw_frame, shift_bits=5, feat_bits=8):
     """
     0 硬體乘法器 CSD (Canonical Signed Digit) 3x7 扁長方形零均值帶通濾波器：
       - 原始核僅 6 種絕對權重 {1, 7, 11, 15, 17, 116}，利用四象限對稱先相加再移位加減
-      - 輸出經對稱右移 rrshift_arr(..., shift_bits) 並飽和截斷至 signed feat_bits ([-lim, +lim])
+      - 輸出經對稱右移 sym_round_rshift_arr(..., shift_bits) 並飽和截斷至 signed feat_bits ([-lim, +lim])
     回傳: (feat_int32, sat_cnt, total_pix, max_acc, ovf_cnt)
     """
     x = np.asarray(raw_frame, dtype=np.int32)
@@ -340,7 +335,7 @@ def csd_bandpass3x7_int(raw_frame, shift_bits=5, feat_bits=8):
     # S20 累加器範圍檢查 [-524288, +524287]
     ovf_cnt = int(np.sum((acc > ((1 << 19) - 1)) | (acc < -(1 << 19))))
 
-    q = rrshift_arr(acc, shift_bits)
+    q = sym_round_rshift_arr(acc, shift_bits)
     lim = (1 << (feat_bits - 1)) - 1
     sat_cnt = int(np.sum((q > lim) | (q < -lim)))
     q_clip = np.clip(q, -lim, lim).astype(np.int32)
@@ -349,8 +344,8 @@ def csd_bandpass3x7_int(raw_frame, shift_bits=5, feat_bits=8):
 
 def corner3x3_int(raw_frame, shift_bits=2, feat_bits=4, flat_bias=2, acc_bits=16):
     """
-    純整數 OptNavi::xSurfaceAlignFilterCorner (0 乘法器):
-      - 利用 0/45/90/135 四方向二階差分 (2*c - a - b，僅左移 <<1 與加減) 抑制重複條紋
+    純整數 4 方向抗重複條紋二階差分濾波器 (0 乘法器):
+      - 利用 0/45/90/135 四方向二階差分 (2*c - a - b，僅左移 <<1 與加減) 抑制布質滑鼠墊週期條紋
       - 在有效區域 [1:h-1, 1:w-1] 計算，僅需 2 條 Line Buffer (與 3x7 100% 共用！)
     回傳: (feat_int32, sat_cnt, total_pix, max_acc, ovf_cnt)
     """
@@ -364,7 +359,7 @@ def corner3x3_int(raw_frame, shift_bits=2, feat_bits=4, flat_bias=2, acc_bits=16
     c045 = c2 - x[0:h - 2, 0:w - 2] - x[2:h, 2:w]
     c135 = c2 - x[0:h - 2, 2:w] - x[2:h, 0:w - 2]
 
-    no_align = rrshift_arr(c045 + c135, 1)
+    no_align = sym_round_rshift_arr(c045 + c135, 1)
     abs_stack = np.stack([np.abs(c000), np.abs(c045), np.abs(c090), np.abs(c135)], axis=-1)
     max_abs = np.max(abs_stack, axis=-1)
     min_abs = np.min(abs_stack, axis=-1)
@@ -378,7 +373,7 @@ def corner3x3_int(raw_frame, shift_bits=2, feat_bits=4, flat_bias=2, acc_bits=16
     acc_lo = -(1 << (acc_bits - 1))
     ovf_cnt = int(np.sum((out > acc_hi) | (out < acc_lo)))
 
-    q = rrshift_arr(out, shift_bits)
+    q = sym_round_rshift_arr(out, shift_bits)
     lim = (1 << (feat_bits - 1)) - 1
     sat_cnt = int(np.sum((q > lim) | (q < -lim)))
     q_clip = np.clip(q, -lim, lim).astype(np.int32)
@@ -401,7 +396,7 @@ def box2_saddle3_int(raw_frame, shift_bits=5, feat_bits=4):
     # S16 檢查 [-32768, +32767] (10-bit 像素理論上限 8184)
     ovf_cnt = int(np.sum((s > 32767) | (s < -32768)))
 
-    q = rrshift_arr(s, shift_bits)
+    q = sym_round_rshift_arr(s, shift_bits)
     lim = (1 << (feat_bits - 1)) - 1
     sat_cnt = int(np.sum((q > lim) | (q < -lim)))
     q_clip = np.clip(q, -lim, lim).astype(np.int32)
@@ -425,7 +420,7 @@ def optnavi_ctrl_int(raw_frame, shift_bits=5, feat_bits=8, flat_bias=0):
     )
 
 
-def compute_squal_laplacian_int(feat_int, return_ovf=False):
+def compute_squal_lap_var_q8(feat_int, return_ovf=False):
     """
     純整數 3x3 Laplacian 變異數計算 (用於非 CSBC 模式 SQUAL，不依賴浮點數):
     平方前對 lap 右移 >>2 避免 8-bit 特徵下 sum_l2 * iw 突破 32/40-bit，並附顯式 S32/S40 溢位檢查。
@@ -436,7 +431,7 @@ def compute_squal_laplacian_int(feat_int, return_ovf=False):
         return (0, 0) if return_ovf else 0
     lap = (x[1:h - 1, 1:w - 1] << 2) - x[0:h - 2, 1:w - 1] - x[2:h, 1:w - 1] - x[1:h - 1, 0:w - 2] - x[1:h - 1, 2:w]
     # 右移 >>2 確保平方累加嚴格落在 S32 內、乘 iw 嚴格落在 S40 內
-    lap_s = rrshift_arr(lap, 2)
+    lap_s = sym_round_rshift_arr(lap, 2)
     lh, lw = lap_s.shape
     iw, ih = INV_Q16[lw], INV_Q16[lh]
     sum_l = int(np.sum(lap_s))
@@ -447,17 +442,22 @@ def compute_squal_laplacian_int(feat_int, return_ovf=False):
     mul_l2 = sum_l2 * iw
     if abs(mul_l2) > ((1 << 39) - 1):
         ovf += 1
-    avg_l2 = rrshift(rrshift(mul_l2, 12) * ih, 12)
-    avg_l = rrshift(rrshift(sum_l * iw, 12) * ih, 12)
-    val = max(0, avg_l2 - rrshift(avg_l * avg_l, 8))  # Q.8 format (scaled by 1/16)
+    avg_l2 = sym_round_rshift(sym_round_rshift(mul_l2, 12) * ih, 12)
+    avg_l = sym_round_rshift(sym_round_rshift(sum_l * iw, 12) * ih, 12)
+    val = max(0, avg_l2 - sym_round_rshift(avg_l * avg_l, 8))  # Q.8 format (scaled by 1/16)
     return (val, ovf) if return_ovf else val
 
 
 def subpel_parabolic_2d_fixed(patch_int, subpel_bit=5, return_meta=False):
     """
-    全整數 2D 橢圓拋物面最小平方法次像素峰值求解 (0 通用除法器, 13x13-bit 乘法 -> S28 det -> xDivision2 3 cycles):
-      z(x,y) coeff 同乘 12 後，利用二次齊次式比值不變性，以 CLZ 動態右移 sh = max(0, bit_length(m) - 12)
-      將 a1..a5 統一壓縮至 S13 ([-4095, +4095])，徹底消滅 29x29-bit 乘法與 S60 溢位。
+    全整數 2D 橢圓拋物面最小平方法次像素峰值求解 (0 通用除法器, CLZ S13 13x13-bit 乘法 -> S28 det -> frac_div_sat1_round):
+      數學公式對應 (浮點最小平方法係數全部同乘 12 免除 /6 與 /4)：
+        - a1..a4 原為 /6 -> *2；a5 原為 /4 -> *3；駐點方程 2*a3*x + a5*y = -a1, a5*x + 2*a4*y = -a2
+        - 對應線性係數 d_x = -2*a3_fixed, d_y = -2*a4_fixed，故 det = 4*a3*a4 - a5^2
+      位寬規格 (輸入 patch_int 為 N-bit 有號數)：
+        - 原始係數最壞位寬: a1/a2/a5 為 S(N+4), a3/a4 為 S(N+5) (d_x/d_y 為 S(N+6))
+        - 經 CLZ 動態右移 sh = max(0, bit_length(m) - 12) 統一壓進 S13 ([-4095, +4095]) -> det/num 嚴格落於 S28
+        - 最終輸出: Q.5 ([-16, +16] = S6: 1s+0i+5f，單位 1/32 px)
     回傳:
       return_meta=False: (dx_q, dy_q, used_fallback_1d)
       return_meta=True : (dx_q, dy_q, used_fallback_1d, abs_det, ovf_cnt)
@@ -481,11 +481,11 @@ def subpel_parabolic_2d_fixed(patch_int, subpel_bit=5, return_meta=False):
     m = max(abs(a1), abs(a2), abs(a3), abs(a4), abs(a5))
     sh = max(0, m.bit_length() - 12)
     if sh > 0:
-        a1 = max(-4095, min(4095, rrshift(a1, sh)))
-        a2 = max(-4095, min(4095, rrshift(a2, sh)))
-        a3 = max(-4095, min(4095, rrshift(a3, sh)))
-        a4 = max(-4095, min(4095, rrshift(a4, sh)))
-        a5 = max(-4095, min(4095, rrshift(a5, sh)))
+        a1 = max(-4095, min(4095, sym_round_rshift(a1, sh)))
+        a2 = max(-4095, min(4095, sym_round_rshift(a2, sh)))
+        a3 = max(-4095, min(4095, sym_round_rshift(a3, sh)))
+        a4 = max(-4095, min(4095, sym_round_rshift(a4, sh)))
+        a5 = max(-4095, min(4095, sym_round_rshift(a5, sh)))
 
     det = 4 * a3 * a4 - a5 * a5
     lim = 1 << (subpel_bit - 1)  # ±0.5 px in Q.subpel_bit
@@ -494,13 +494,13 @@ def subpel_parabolic_2d_fixed(patch_int, subpel_bit=5, return_meta=False):
     ovf = 1 if (det > s28_hi or det < s28_lo) else 0
 
     if det <= 0 or a3 >= 0 or a4 >= 0:
-        # 單軸平坦或鞍點時，安全退回具凹向保護的 1D 拋物線 (使用 xdivision2_round)
+        # 單軸平坦或鞍點時，安全退回具凹向保護的 1D 拋物線 (使用 frac_div_sat1_round)
         def _p1d(s1, s2, s3):
             den = 2 * (2 * int(s2) - int(s1) - int(s3))
             if den <= 0:
                 return 0
             num = int(s3) - int(s1)
-            v = xdivision2_round(num, den, out_frac_bit=subpel_bit)
+            v = frac_div_sat1_round(num, den, frac_bits=subpel_bit)
             return max(-lim, min(lim, v))
 
         dx_fb = _p1d(z[1, 0], z[1, 1], z[1, 2])
@@ -515,8 +515,8 @@ def subpel_parabolic_2d_fixed(patch_int, subpel_bit=5, return_meta=False):
         ovf += 1
     if num_y > s28_hi or num_y < s28_lo:
         ovf += 1
-    dx_q = xdivision2_round(num_x, det, out_frac_bit=subpel_bit)
-    dy_q = xdivision2_round(num_y, det, out_frac_bit=subpel_bit)
+    dx_q = frac_div_sat1_round(num_x, det, frac_bits=subpel_bit)
+    dy_q = frac_div_sat1_round(num_y, det, frac_bits=subpel_bit)
     dx_out = max(-lim, min(lim, dx_q))
     dy_out = max(-lim, min(lim, dy_q))
     if return_meta:
@@ -524,10 +524,18 @@ def subpel_parabolic_2d_fixed(patch_int, subpel_bit=5, return_meta=False):
     return dx_out, dy_out, False
 
 
-def _extract_parabolic_2d_coeffs(z):
+def _extract_parabolic_linear_sys(z):
     """
-    提取 3x3 曲面之 2D 拋物面純加減移位係數 (0 乘法器):
-      Dx = -2*a3 (>0 凹向下), Dy = -2*a4 (>0 凹向下), a1, a2, a5
+    提取 3x3 曲面之 2D 拋物面線性聯立方程係數 (0 乘法器，純加減移位):
+      聯立方程: d_x * x - a5 * y = a1,  -a5 * x + d_y * y = a2
+      數學公式對應 (所有係數皆由浮點最小平方法同乘 12，原 a1..a4 的 /6 -> *2，a5 的 /4 -> *3)：
+        - a1 = 2 * sum(z[:,2] - z[:,0]),  a2 = 2 * sum(z[2,:] - z[0,:])
+        - d_x = -2 * a3_fixed = 4 * sum(2*z[:,1] - z[:,2] - z[:,0])  (>0 表 X 軸凹向下)
+        - d_y = -2 * a4_fixed = 4 * sum(2*z[1,:] - z[2,:] - z[0,:])  (>0 表 Y 軸凹向下)
+        - a5 = 3 * (z[2,2] - z[2,0] - z[0,2] + z[0,0])
+      位寬規格 (當輸入 patch_int 為 N-bit 有號數):
+        - a1 / a2 / a5 最壞位寬: S(N+4)
+        - d_x / d_y 最壞位寬   : S(N+6)
     """
     a1 = (int(z[0, 2]) - int(z[0, 0]) + int(z[1, 2]) - int(z[1, 0]) + int(z[2, 2]) - int(z[2, 0])) << 1
     a2 = (int(z[2, 0]) - int(z[0, 0]) + int(z[2, 1]) - int(z[0, 1]) + int(z[2, 2]) - int(z[0, 2])) << 1
@@ -550,63 +558,70 @@ def _extract_parabolic_2d_coeffs(z):
 
 def subpel_parabolic_1d_proj_fixed(patch_int, subpel_bit=5):
     """
-    2602 化簡階梯 1: 3x3 投影 1D 拋物線 (拿掉交叉項 a5，0 乘法器，僅 2 次 xdivision2，~500 gates)
-      x = a1 / D_x,  y = a2 / D_y
+    2602 化簡階梯 1: 3x3 投影 1D 拋物線 (略去交叉項 a5，0 乘法器，僅 2 次 frac_div_sat1_round，~500 gates)
+      - 係數來源: _extract_parabolic_linear_sys (浮點最小平方法同乘 12，d_x=-2*a3_fixed, d_y=-2*a4_fixed)
+      - 計算式: x = a1 / d_x,  y = a2 / d_y
+      - 位寬: 輸入 N-bit -> a1/a2: S(N+4), d_x/d_y: S(N+6) -> 輸出 Q.5 ([-16, +16] = S6: 1s+0i+5f)
     """
-    a1, a2, d_x, d_y, _ = _extract_parabolic_2d_coeffs(patch_int)
+    a1, a2, d_x, d_y, _ = _extract_parabolic_linear_sys(patch_int)
     lim = 1 << (subpel_bit - 1)
-    dx_q = max(-lim, min(lim, xdivision2_round(a1, d_x, out_frac_bit=subpel_bit))) if d_x > 0 else 0
-    dy_q = max(-lim, min(lim, xdivision2_round(a2, d_y, out_frac_bit=subpel_bit))) if d_y > 0 else 0
+    dx_q = max(-lim, min(lim, frac_div_sat1_round(a1, d_x, frac_bits=subpel_bit))) if d_x > 0 else 0
+    dy_q = max(-lim, min(lim, frac_div_sat1_round(a2, d_y, frac_bits=subpel_bit))) if d_y > 0 else 0
     return dx_q, dy_q, False
 
 
 def subpel_parabolic_2d_approx_fixed(patch_int, subpel_bit=5):
     """
-    2602 化簡階梯 2: 「先除後乘」1 步近似 2D 修正 (0 大乘法器，僅 2 次 7x7 或 6-cycle 移位加減，4 次 xdivision2)
-      x0 = a1/Dx, y0 = a2/Dy, kx = a5/Dx, ky = a5/Dy (皆 Q.6 7-bit)
-      x = x0 + kx * y0,  y = y0 + ky * x   (Gauss-Seidel 1-step，略去分母 1 - kx*ky)
+    2602 化簡階梯 2: 「先除後乘」1 步近似 2D 修正 (0 大乘法器，僅 2 次 7x7 或 6-cycle 移位加減，4 次 frac_div_sat1_round)
+      - 係數來源: _extract_parabolic_linear_sys (同乘 12，d_x=-2*a3_fixed, d_y=-2*a4_fixed; a1/a2/a5: S(N+4), d_x/d_y: S(N+6))
+      - 計算式: x0 = a1/d_x, y0 = a2/d_y, kx = a5/d_x, ky = a5/d_y; x = x0 + kx*y0, y = y0 + ky*x (略去分母 1 - kx*ky)
+      - 位寬: x0/y0/kx/ky 為 Q.6 ([-64, +64] = S8: 1s+1i+6f); 最終輸出為 Q.5 ([-16, +16] = S6: 1s+0i+5f)
     """
-    a1, a2, d_x, d_y, a5 = _extract_parabolic_2d_coeffs(patch_int)
+    a1, a2, d_x, d_y, a5 = _extract_parabolic_linear_sys(patch_int)
     lim = 1 << (subpel_bit - 1)
     q_shift = max(0, 6 - subpel_bit)
-    x0_q6 = xdivision2_round(a1, d_x, out_frac_bit=6) if d_x > 0 else 0
-    y0_q6 = xdivision2_round(a2, d_y, out_frac_bit=6) if d_y > 0 else 0
+    x0_q6 = frac_div_sat1_round(a1, d_x, frac_bits=6) if d_x > 0 else 0
+    y0_q6 = frac_div_sat1_round(a2, d_y, frac_bits=6) if d_y > 0 else 0
     if d_x <= 0 or d_y <= 0 or abs(a5) >= d_x or abs(a5) >= d_y:
-        dx_fb = max(-lim, min(lim, rrshift(x0_q6, q_shift)))
-        dy_fb = max(-lim, min(lim, rrshift(y0_q6, q_shift)))
+        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))
+        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))
         return dx_fb, dy_fb, True
 
-    kx_q6 = xdivision2_round(a5, d_x, out_frac_bit=6)
-    ky_q6 = xdivision2_round(a5, d_y, out_frac_bit=6)
-    x_q6 = x0_q6 + rrshift(kx_q6 * y0_q6, 6)
-    y_q6 = y0_q6 + rrshift(ky_q6 * x_q6, 6)
-    dx_q = max(-lim, min(lim, rrshift(x_q6, q_shift)))
-    dy_q = max(-lim, min(lim, rrshift(y_q6, q_shift)))
+    kx_q6 = frac_div_sat1_round(a5, d_x, frac_bits=6)
+    ky_q6 = frac_div_sat1_round(a5, d_y, frac_bits=6)
+    x_q6 = x0_q6 + sym_round_rshift(kx_q6 * y0_q6, 6)
+    y_q6 = y0_q6 + sym_round_rshift(ky_q6 * x_q6, 6)
+    x_q6 = x0_q6 + sym_round_rshift(kx_q6 * y_q6, 6)
+    y_q6 = y0_q6 + sym_round_rshift(ky_q6 * x_q6, 6)
+    dx_q = max(-lim, min(lim, sym_round_rshift(x_q6, q_shift)))
+    dy_q = max(-lim, min(lim, sym_round_rshift(y_q6, q_shift)))
     return dx_q, dy_q, False
 
 
 def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False):
     """
     2602 化簡階梯 3: 「先除後乘」精確分解 2D 拋物面 (與完整 parabolic_2d 數學 100% 等價！)
+      - 係數來源: _extract_parabolic_linear_sys (同乘 12，d_x=-2*a3_fixed, d_y=-2*a4_fixed; a1/a2/a5: S(N+4), d_x/d_y: S(N+6))
       - 0 通用除法器、0 大乘法器 (僅 3 次 7x7 小乘法，乘積 <= 4096 僅 13-bit，亦可用 6-cycle 移位加減取代)
-      - 0 乘法凹向防呆: D_x > 0, D_y > 0 且 |a5| < min(D_x, D_y) 自動保證 1 - kx*ky > 0
-      x = (x0 + kx*y0) / (1 - kx*ky),  y = (y0 + ky*x0) / (1 - kx*ky)
+      - 0 乘法凹向防呆: d_x > 0, d_y > 0 且 |a5| < min(d_x, d_y) 自動保證 1 - kx*ky > 0
+      - 計算式: x = (x0 + kx*y0) / (1 - kx*ky),  y = (y0 + ky*x0) / (1 - kx*ky)
+      - 位寬: x0/y0/kx/ky 為 Q.6 ([-64, +64] = S8: 1s+1i+6f); 最終輸出為 Q.5 ([-16, +16] = S6: 1s+0i+5f)
     """
-    a1, a2, d_x, d_y, a5 = _extract_parabolic_2d_coeffs(patch_int)
+    a1, a2, d_x, d_y, a5 = _extract_parabolic_linear_sys(patch_int)
     lim = 1 << (subpel_bit - 1)
     q_shift = max(0, 6 - subpel_bit)
-    x0_q6 = xdivision2_round(a1, d_x, out_frac_bit=6) if d_x > 0 else 0
-    y0_q6 = xdivision2_round(a2, d_y, out_frac_bit=6) if d_y > 0 else 0
+    x0_q6 = frac_div_sat1_round(a1, d_x, frac_bits=6) if d_x > 0 else 0
+    y0_q6 = frac_div_sat1_round(a2, d_y, frac_bits=6) if d_y > 0 else 0
 
     if d_x <= 0 or d_y <= 0 or abs(a5) >= d_x or abs(a5) >= d_y:
-        dx_fb = max(-lim, min(lim, rrshift(x0_q6, q_shift)))
-        dy_fb = max(-lim, min(lim, rrshift(y0_q6, q_shift)))
+        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))
+        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))
         if return_meta:
             return dx_fb, dy_fb, True, 0, 0
         return dx_fb, dy_fb, True
 
-    kx_q6 = xdivision2_round(a5, d_x, out_frac_bit=6)
-    ky_q6 = xdivision2_round(a5, d_y, out_frac_bit=6)
+    kx_q6 = frac_div_sat1_round(a5, d_x, frac_bits=6)
+    ky_q6 = frac_div_sat1_round(a5, d_y, frac_bits=6)
     # 7x7 小乘法 (最大 64*63 = 4032 < 2^12)
     nx_q12 = (x0_q6 << 6) + kx_q6 * y0_q6
     ny_q12 = (y0_q6 << 6) + ky_q6 * x0_q6
@@ -614,14 +629,14 @@ def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False)
     # 顯式 S16 檢查 (理論上限 <= 8192)
     ovf = 1 if (abs(nx_q12) > 32767 or abs(ny_q12) > 32767 or den_q12 <= 0 or den_q12 > 32767) else 0
     if den_q12 <= 0:
-        dx_fb = max(-lim, min(lim, rrshift(x0_q6, q_shift)))
-        dy_fb = max(-lim, min(lim, rrshift(y0_q6, q_shift)))
+        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))
+        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))
         if return_meta:
             return dx_fb, dy_fb, True, abs(den_q12), ovf
         return dx_fb, dy_fb, True
 
-    dx_q = max(-lim, min(lim, xdivision2_round(nx_q12, den_q12, out_frac_bit=subpel_bit)))
-    dy_q = max(-lim, min(lim, xdivision2_round(ny_q12, den_q12, out_frac_bit=subpel_bit)))
+    dx_q = max(-lim, min(lim, frac_div_sat1_round(nx_q12, den_q12, frac_bits=subpel_bit)))
+    dy_q = max(-lim, min(lim, frac_div_sat1_round(ny_q12, den_q12, frac_bits=subpel_bit)))
     if return_meta:
         return dx_q, dy_q, False, abs(den_q12), ovf
     return dx_q, dy_q, False
@@ -629,8 +644,8 @@ def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False)
 
 def subpel_optnavi_3x3_fixed(patch_int, subpel_bit=5):
     """
-    復用 OptNavi::xSubpelInterp3X3 + xDivision2 (外加 2*c - l - r > 0 凹向保護)
-    純 (1,2,1)>>2 投影 + 雙比較器位元除法，適合做極簡次像素架構 A/B 對比。
+    基準對照組: 3x3 (1,2,1)>>2 投影 1D 次像素內插 + frac_div_sat1_round (外加 2*c - l - r > 0 凹向保護)，
+    適合做極簡次像素架構 A/B 對比。
     """
     z = patch_int
     vl = (int(z[0, 0]) + 2 * int(z[1, 0]) + int(z[2, 0])) >> 2
@@ -651,7 +666,7 @@ def subpel_optnavi_3x3_fixed(patch_int, subpel_bit=5):
         y_plus = c - min_v
         if y_plus <= 0 or y == 0:
             return 0
-        res = xdivision2_round(y, y_plus, out_frac_bit=subpel_bit)
+        res = frac_div_sat1_round(y, y_plus, frac_bits=subpel_bit)
         if l > r:
             res = -res
         return max(-lim, min(lim, res))
@@ -1009,7 +1024,7 @@ class FixedPointTracker:
         self.fp_stats['overflow_count'] += ovf
         return feat
 
-    def eval_cov_fixed_q8(self, ref_i, cur_i, ux, uy, apply_csbc=True):
+    def eval_cov_fixed_q8(self, ref_i, cur_i, ux, uy, apply_csbc=False):
         """
         無除法器面積歸一化整數協方差 (+ CSBC 查表扣除)，輸出 Q.8 整數。
         N(面積) = rw * rh；用 INV_Q16[rw], INV_Q16[rh] 兩次乘移 >>12 取代除以 rw*rh。
@@ -1038,14 +1053,14 @@ class FixedPointTracker:
         if abs(mul_w) > ((1 << 39) - 1):
             self.fp_stats['overflow_count'] += 1
 
-        # (sum_rc << 8) / (rw*rh) = rrshift(rrshift(sum_rc * INV_Q16[rw], 12) * INV_Q16[rh], 12)
-        avg_rc_q8 = rrshift(rrshift(mul_w, 12) * ih, 12)
+        # (sum_rc << 8) / (rw*rh) = sym_round_rshift(sym_round_rshift(sum_rc * INV_Q16[rw], 12) * INV_Q16[rh], 12)
+        avg_rc_q8 = sym_round_rshift(sym_round_rshift(mul_w, 12) * ih, 12)
         if self.zero_mean_cov:
             sum_r = int(np.sum(subR))
             sum_c = int(np.sum(subC))
-            avg_r_q8 = rrshift(rrshift(sum_r * iw, 12) * ih, 12)
-            avg_c_q8 = rrshift(rrshift(sum_c * iw, 12) * ih, 12)
-            cov_q8 = avg_rc_q8 - rrshift(avg_r_q8 * avg_c_q8, 8)
+            avg_r_q8 = sym_round_rshift(sym_round_rshift(sum_r * iw, 12) * ih, 12)
+            avg_c_q8 = sym_round_rshift(sym_round_rshift(sum_c * iw, 12) * ih, 12)
+            cov_q8 = avg_rc_q8 - sym_round_rshift(avg_r_q8 * avg_c_q8, 8)
         else:
             cov_q8 = avg_rc_q8
 
@@ -1054,7 +1069,7 @@ class FixedPointTracker:
             if abs(ux) <= L and abs(uy) <= L:
                 bval = int(self.static_bias_table_q8[uy + L, ux + L])
                 if self._frame_ae_scale_q8 != 256:
-                    bval = rrshift(bval * self._frame_ae_scale_q8, 8)
+                    bval = sym_round_rshift(bval * self._frame_ae_scale_q8, 8)
                 cov_q8 -= bval
         return cov_q8
 
@@ -1062,7 +1077,8 @@ class FixedPointTracker:
     def calibrate_csbc_table_fixed(raw_loader_fn, total_frames, preprocess_int_fn,
                                    max_lag=4, zero_mean_cov=True, return_bg_cal=False):
         """
-        純整數線上/跨幀 CSBC 靜態偏置表校準 (輸出 int32 中心對稱 Q.8 表，共 41 個對稱純量)
+        純整數離線批次跨幀 CSBC 靜態偏置表校準 (輸出 int32 中心對稱 Q.8 表，共 41 個對稱純量；
+        區別於執行期因果更新 _update_online_csbc_fsm)。
         若 return_bg_cal=True，同時回傳校準基準亮度 bg_cal_level (純整數)。
         """
         lag_f = max(60, total_frames // 10)
@@ -1081,7 +1097,7 @@ class FixedPointTracker:
                     continue
                 if int(np.mean(np.abs(fa.astype(np.int32) - fb.astype(np.int32)))) < min_sad:
                     continue
-                bg_vals.append(compute_bg_level_int(fa))
+                bg_vals.append(compute_bg_sum_shr4(fa))
                 A = preprocess_int_fn(fa)
                 B = preprocess_int_fn(fb)
                 h, w = A.shape
@@ -1093,11 +1109,11 @@ class FixedPointTracker:
                         sA = A[y1:y2, x1:x2]
                         sB = B[y1 + dy:y2 + dy, x1 + dx:x2 + dx]
                         iw, ih = INV_Q16[rw], INV_Q16[rh]
-                        arc = rrshift(rrshift(int(np.sum(sA * sB)) * iw, 12) * ih, 12)
+                        arc = sym_round_rshift(sym_round_rshift(int(np.sum(sA * sB)) * iw, 12) * ih, 12)
                         if zero_mean_cov:
-                            ar = rrshift(rrshift(int(np.sum(sA)) * iw, 12) * ih, 12)
-                            ac = rrshift(rrshift(int(np.sum(sB)) * iw, 12) * ih, 12)
-                            val = arc - rrshift(ar * ac, 8)
+                            ar = sym_round_rshift(sym_round_rshift(int(np.sum(sA)) * iw, 12) * ih, 12)
+                            ac = sym_round_rshift(sym_round_rshift(int(np.sum(sB)) * iw, 12) * ih, 12)
+                            val = arc - sym_round_rshift(ar * ac, 8)
                         else:
                             val = arc
                         samp[(dy, dx)].append(val)
@@ -1116,7 +1132,7 @@ class FixedPointTracker:
                     vals_sorted = sorted(vals)
                     mid = len(vals_sorted) // 2
                     bs_q8[dy + max_lag, dx + max_lag] = int(vals_sorted[mid])
-        bs_q8 = rrshift_arr(bs_q8 + bs_q8[::-1, ::-1], 1).astype(np.int32)
+        bs_q8 = sym_round_rshift_arr(bs_q8 + bs_q8[::-1, ::-1], 1).astype(np.int32)
         if return_bg_cal:
             if bg_vals:
                 bg_sorted = sorted(bg_vals)
@@ -1131,8 +1147,8 @@ class FixedPointTracker:
             self.consec_coast += 1
             self.stats['coast_frames'] += 1
             if self.coast_decay_interval > 0 and (self.consec_coast % self.coast_decay_interval == 0):
-                self.vx_q8 -= rrshift(self.vx_q8, 3)
-                self.vy_q8 -= rrshift(self.vy_q8, 3)
+                self.vx_q8 -= sym_round_rshift(self.vx_q8, 3)
+                self.vy_q8 -= sym_round_rshift(self.vy_q8, 3)
             return
         self.consec_coast = 0
 
@@ -1147,8 +1163,8 @@ class FixedPointTracker:
             sh = 4  # >>4 (1/16)
         else:
             sh = 2  # >>2 (1/4)
-        self.vx_q8 += rrshift(ex, sh)
-        self.vy_q8 += rrshift(ey, sh)
+        self.vx_q8 += sym_round_rshift(ex, sh)
+        self.vy_q8 += sym_round_rshift(ey, sh)
         # 顯式檢查 vx_q8 / vy_q8 是否超出 S16 ([-32768, +32767])
         if self.vx_q8 > 32767 or self.vx_q8 < -32768:
             self.fp_stats['overflow_count'] += 1
@@ -1193,13 +1209,13 @@ class FixedPointTracker:
 
     def _compute_ae_inv_scale_q8(self, bg_a, bg_b, ref_cal_bg=None):
         """
-        0 除法器純整數 AE 反向正規化乘數 (歸一化回 bg_cal^2)，複用 xdivision2_round。
+        0 除法器純整數 AE 反向正規化乘數 (歸一化回 bg_cal^2)，複用 frac_div_sat1_round。
         """
         cal_bg = self.bg_cal_level if ref_cal_bg is None else int(ref_cal_bg)
         if self.ae_scalar_mode == 'raw_sum' and cal_bg > 0 and bg_a > 0 and bg_b > 0:
-            ra = compute_ratio_q8_fixed(cal_bg, bg_a)
-            rc2 = compute_ratio_q8_fixed(cal_bg, bg_b)
-            return max(64, min(1024, rrshift(ra * rc2, 8)))
+            ra = ratio_q8_clamp_2x(cal_bg, bg_a)
+            rc2 = ratio_q8_clamp_2x(cal_bg, bg_b)
+            return max(64, min(1024, sym_round_rshift(ra * rc2, 8)))
         return 256
 
     def _unpack_sym_buf_to_grid(self):
@@ -1241,7 +1257,7 @@ class FixedPointTracker:
                 dy1, dx1 = p1
                 v1 = self.eval_cov_fixed_q8(feat_a, feat_b, dx1, dy1, apply_csbc=False)
                 if inv_sc_q8 != 256:
-                    v1 = rrshift(int(v1) * inv_sc_q8, 8)
+                    v1 = sym_round_rshift(int(v1) * inv_sc_q8, 8)
                 self.csbc_obs_buf[self.csbc_scan_idx] = int(v1)
                 if v1 > self.csbc_scan_max_raw:
                     self.csbc_scan_max_raw = int(v1)
@@ -1254,7 +1270,7 @@ class FixedPointTracker:
                     dy1, dx1 = p1
                     v1 = self.eval_cov_fixed_q8(feat_a, feat_b, dx1, dy1, apply_csbc=False)
                     if inv_sc_q8 != 256:
-                        v1 = rrshift(int(v1) * inv_sc_q8, 8)
+                        v1 = sym_round_rshift(int(v1) * inv_sc_q8, 8)
                     self.csbc_scan_pair_tmp = int(v1)
                     if v1 > self.csbc_scan_max_raw:
                         self.csbc_scan_max_raw = int(v1)
@@ -1267,14 +1283,14 @@ class FixedPointTracker:
                 dy2, dx2 = p2
                 v2 = self.eval_cov_fixed_q8(feat_a, feat_b, dx2, dy2, apply_csbc=False)
                 if inv_sc_q8 != 256:
-                    v2 = rrshift(int(v2) * inv_sc_q8, 8)
+                    v2 = sym_round_rshift(int(v2) * inv_sc_q8, 8)
                 v1 = self.csbc_scan_pair_tmp
                 if v2 > self.csbc_scan_max_raw:
                     self.csbc_scan_max_raw = int(v2)
                 asym = abs(v1 - int(v2))
                 if asym > self.csbc_scan_max_asym:
                     self.csbc_scan_max_asym = asym
-                self.csbc_obs_buf[self.csbc_scan_idx] = rrshift(v1 + int(v2), 1)
+                self.csbc_obs_buf[self.csbc_scan_idx] = sym_round_rshift(v1 + int(v2), 1)
                 self.csbc_scan_idx += 1
                 self.csbc_scan_sub_idx = 0
                 self._frame_csbc_scan_evals += 1
@@ -1307,10 +1323,10 @@ class FixedPointTracker:
         asym = int(np.max(np.abs(raw_obs - raw_obs[::-1, ::-1])))
         is_clean_peak_sym = (origin_val > 0) and (origin_val >= int(np.max(raw_obs))) and (asym < (origin_val >> 1))
 
-        obs = rrshift_arr(raw_obs + raw_obs[::-1, ::-1], 1).astype(np.int32)
+        obs = sym_round_rshift_arr(raw_obs + raw_obs[::-1, ::-1], 1).astype(np.int32)
         inv_sc_q8 = self._compute_ae_inv_scale_q8(anchor_bg, cur_bg)
         if inv_sc_q8 != 256:
-            obs = rrshift_arr(obs.astype(np.int64) * inv_sc_q8, 8).astype(np.int32)
+            obs = sym_round_rshift_arr(obs.astype(np.int64) * inv_sc_q8, 8).astype(np.int32)
         if return_quality:
             return obs, is_clean_peak_sym
         return obs
@@ -1394,7 +1410,7 @@ class FixedPointTracker:
                 obs00 = self.eval_cov_fixed_q8(self.ref_frame, cur_frame, 0, 0, apply_csbc=False)
                 self._frame_csbc_scan_evals += 1
                 min_var = min(self._init_calib_ref_var_q8, int(cur_raw_var_q8))
-                if obs00 <= 0 or obs00 >= rrshift(min_var * 192, 8):
+                if obs00 <= 0 or obs00 >= sym_round_rshift(min_var * 192, 8):
                     return False
                 budget = max(1, budget - 1)
             ref_cal = self.bg_cal_level if self.bg_cal_level > 0 else self.ref_bg_level
@@ -1407,7 +1423,7 @@ class FixedPointTracker:
             obs00 = self.eval_cov_fixed_q8(self.ref_frame, cur_frame, 0, 0, apply_csbc=False)
             self._frame_csbc_scan_evals += 1
             min_var = min(self._init_calib_ref_var_q8, int(cur_raw_var_q8))
-            if obs00 <= 0 or obs00 >= rrshift(min_var * 192, 8):
+            if obs00 <= 0 or obs00 >= sym_round_rshift(min_var * 192, 8):
                 return False
             obs, is_clean_peak_sym = self._compute_sym_csbc_obs(
                 self.ref_frame, cur_frame, self.ref_bg_level, self.cur_bg_level, return_quality=True
@@ -1423,7 +1439,7 @@ class FixedPointTracker:
                 if self.csbc_scan_lags_per_frame == 0 and self.cur_bg_level > 0:
                     inv_sc_q8 = self._compute_ae_inv_scale_q8(self.ref_bg_level, self.cur_bg_level)
                     if inv_sc_q8 != 256:
-                        obs = rrshift_arr(obs.astype(np.int64) * inv_sc_q8, 8).astype(np.int32)
+                        obs = sym_round_rshift_arr(obs.astype(np.int64) * inv_sc_q8, 8).astype(np.int32)
             self.static_bias_table_q8[:] = obs
             self._check_bs_s24_overflow()
             self.base_bs00_q8 = max(1, int(self.static_bias_table_q8[L, L]))
@@ -1432,7 +1448,7 @@ class FixedPointTracker:
         else:
             obs00_sym = int(obs[L, L])
             if 0 < obs00_sym <= ((self.base_bs00_q8 * 3) >> 1):
-                self.static_bias_table_q8[:] = self.static_bias_table_q8 + rrshift_arr(
+                self.static_bias_table_q8[:] = self.static_bias_table_q8 + sym_round_rshift_arr(
                     obs - self.static_bias_table_q8, 1
                 )
                 self._check_bs_s24_overflow()
@@ -1502,7 +1518,7 @@ class FixedPointTracker:
         else:
             lim = max(256, b00 >> 3)
             diff = np.clip(obs - self.static_bias_table_q8, -lim, lim)
-            self.static_bias_table_q8[:] = self.static_bias_table_q8 + rrshift_arr(diff, self.csbc_adapt_shift)
+            self.static_bias_table_q8[:] = self.static_bias_table_q8 + sym_round_rshift_arr(diff, self.csbc_adapt_shift)
             self._check_bs_s24_overflow()
             self.base_bs00_q8 = max(1, int(self.static_bias_table_q8[L, L]))
             if self.ae_scalar_mode == 'none':
@@ -1544,7 +1560,7 @@ class FixedPointTracker:
                         obs00 = self.eval_cov_fixed_q8(self.anchor_feat, cur_frame, 0, 0, apply_csbc=False)
                         self._frame_csbc_scan_evals += 1
                         min_var = min(self.anchor_var_q8, int(cur_raw_var_q8))
-                        if obs00 <= 0 or obs00 >= rrshift(min_var * 192, 8):
+                        if obs00 <= 0 or obs00 >= sym_round_rshift(min_var * 192, 8):
                             return False
                         budget -= 1
                     ref_cal = self.bg_cal_level if self.bg_cal_level > 0 else self.anchor_bg
@@ -1557,7 +1573,7 @@ class FixedPointTracker:
                     obs00 = self.eval_cov_fixed_q8(self.anchor_feat, cur_frame, 0, 0, apply_csbc=False)
                     self._frame_csbc_scan_evals += 1
                     min_var = min(self.anchor_var_q8, int(cur_raw_var_q8))
-                    if obs00 <= 0 or obs00 >= rrshift(min_var * 192, 8):
+                    if obs00 <= 0 or obs00 >= sym_round_rshift(min_var * 192, 8):
                         return False
                     obs, is_clean_peak_sym = self._compute_sym_csbc_obs(
                         self.anchor_feat, cur_frame, self.anchor_bg, self.cur_bg_level, return_quality=True
@@ -1572,7 +1588,7 @@ class FixedPointTracker:
                     if self.csbc_scan_lags_per_frame == 0 and self.cur_bg_level > 0:
                         inv_sc_q8 = self._compute_ae_inv_scale_q8(self.anchor_bg, self.cur_bg_level)
                         if inv_sc_q8 != 256:
-                            obs = rrshift_arr(obs.astype(np.int64) * inv_sc_q8, 8).astype(np.int32)
+                            obs = sym_round_rshift_arr(obs.astype(np.int64) * inv_sc_q8, 8).astype(np.int32)
 
                 self.static_bias_table_q8[:] = obs
                 self._check_bs_s24_overflow()
@@ -1619,7 +1635,7 @@ class FixedPointTracker:
             obs00_sym = int(obs[L, L])
             if is_clean_peak_sym and 0 < obs00_sym <= ((self.base_bs00_q8 * 3) >> 1):
                 sh = 1 if self.csbc_updates == 1 else (2 if self.csbc_updates < 4 else 3)
-                self.static_bias_table_q8[:] = self.static_bias_table_q8 + rrshift_arr(obs - self.static_bias_table_q8, sh)
+                self.static_bias_table_q8[:] = self.static_bias_table_q8 + sym_round_rshift_arr(obs - self.static_bias_table_q8, sh)
                 self._check_bs_s24_overflow()
                 self.base_bs00_q8 = max(1, int(self.static_bias_table_q8[L, L]))
                 self._update_csbc_thresholds(self.base_bs00_q8)
@@ -1678,7 +1694,7 @@ class FixedPointTracker:
         else:
             lim = max(256, b00 >> 3)
             diff = np.clip(obs - self.static_bias_table_q8, -lim, lim)
-            self.static_bias_table_q8[:] = self.static_bias_table_q8 + rrshift_arr(diff, self.csbc_adapt_shift)
+            self.static_bias_table_q8[:] = self.static_bias_table_q8 + sym_round_rshift_arr(diff, self.csbc_adapt_shift)
             self._check_bs_s24_overflow()
             self.base_bs00_q8 = max(1, int(self.static_bias_table_q8[L, L]))
             if self.ae_scalar_mode == 'none':
@@ -1689,7 +1705,7 @@ class FixedPointTracker:
         self._refresh_csbc_anchor(cur_frame, frame_idx, cur_var_q8=cur_raw_var_q8)
         return False
 
-    def _check_auto_surface_switch(self, raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
+    def _update_auto_surface_fsm(self, raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
         """
         Stage D 多材質共存自動切換 FSM (Schmitt Trigger 遲滯雙門檻 + surface_debounce 幀防抖)
         回傳 True 表示本幀觸發材質切換並重建參考幀 (保持 global_x_q8/global_y_q8 連續)。
@@ -1765,7 +1781,7 @@ class FixedPointTracker:
             else:
                 self.desk_frames += 1
         if self.ae_scalar_mode == 'raw_sum' or self.online_csbc_mode != 'off':
-            self.cur_bg_level = compute_bg_level_int(raw_frame)
+            self.cur_bg_level = compute_bg_sum_shr4(raw_frame)
         sat_before = self.fp_stats['sat_pixels']
         cur_frame = self.preprocess_frame_int(raw_frame)
         frame_sat_cnt = self.fp_stats['sat_pixels'] - sat_before
@@ -1809,7 +1825,7 @@ class FixedPointTracker:
         ):
             cur_raw_var_q8 = self.eval_cov_fixed_q8(cur_frame, cur_frame, 0, 0, apply_csbc=False)
             # 先檢核 Stage D 表面切換：若放在滑鼠墊上開機，立即切入 desk 模式 0 延遲追蹤
-            if not self._check_auto_surface_switch(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
+            if not self._update_auto_surface_fsm(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
                 kf_upd = self._step_zero_anchor_init_calib(cur_frame, frame_idx, cur_raw_var_q8)
                 if self._frame_csbc_scan_evals > self.max_corr_evals_per_frame:
                     self.max_corr_evals_per_frame = self._frame_csbc_scan_evals
@@ -1855,7 +1871,7 @@ class FixedPointTracker:
         ):
             cur_raw_var_q8 = self.eval_cov_fixed_q8(cur_frame, cur_frame, 0, 0, apply_csbc=False)
             kf_upd = False
-            if not self._check_auto_surface_switch(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
+            if not self._update_auto_surface_fsm(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
                 kf_upd = self._update_online_csbc_fsm(
                     cur_frame, frame_idx, 0, 0, False,
                     cur_raw_var_q8=cur_raw_var_q8, max_scan_budget=14
@@ -1880,14 +1896,14 @@ class FixedPointTracker:
                 'kf_updated': kf_upd,
             }
 
-        # AE 純量連動：每幀僅算 1 次 (0 通用除法，複用 xdivision2_round)，不再塞進 eval_cov_fixed_q8 迴圈
+        # AE 純量連動：每幀僅算 1 次 (0 通用除法，複用 frac_div_sat1_round)，不再塞進 eval_cov_fixed_q8 迴圈
         if self.ae_scalar_mode == 'raw_sum' and self.bg_cal_level > 0 and self.base_bs00_q8 > 0 and self.cur_bg_level > 0:
-            rc = compute_ratio_q8_fixed(self.cur_bg_level, self.bg_cal_level)
-            sc_self_q8 = max(64, min(1024, rrshift(rc * rc, 8)))
-            self._update_csbc_thresholds(rrshift(self.base_bs00_q8 * sc_self_q8, 8))
+            rc = ratio_q8_clamp_2x(self.cur_bg_level, self.bg_cal_level)
+            sc_self_q8 = max(64, min(1024, sym_round_rshift(rc * rc, 8)))
+            self._update_csbc_thresholds(sym_round_rshift(self.base_bs00_q8 * sc_self_q8, 8))
             if self.ref_bg_level > 0:
-                rr = compute_ratio_q8_fixed(self.ref_bg_level, self.bg_cal_level)
-                ae_scale_q8 = max(64, min(1024, rrshift(rr * rc, 8)))
+                rr = ratio_q8_clamp_2x(self.ref_bg_level, self.bg_cal_level)
+                ae_scale_q8 = max(64, min(1024, sym_round_rshift(rr * rc, 8)))
                 self._frame_ae_scale_q8 = ae_scale_q8
                 if not self._ae_scale_initialized:
                     self.ae_scale_min_q8 = ae_scale_q8
@@ -1902,8 +1918,8 @@ class FixedPointTracker:
         # 預測搜尋中心 (Q.8 -> 整數像素)
         pred_x_q8 = self.last_dx_q8 + self.vx_q8
         pred_y_q8 = self.last_dy_q8 + self.vy_q8
-        px = rrshift(pred_x_q8, 8)
-        py = rrshift(pred_y_q8, 8)
+        px = sym_round_rshift(pred_x_q8, 8)
+        py = sym_round_rshift(pred_y_q8, 8)
 
         r = self.r
         side = 2 * r + 1
@@ -2032,7 +2048,7 @@ class FixedPointTracker:
 
             # Stage D 多材質切換檢核; 若未切換再執行 Stage C 線上 CSBC 更新 (含單幀總運算 <= 14 Backpressure)
             rem_scan_budget = max(0, 14 - (side * side + self._frame_recenter_evals))
-            if self._check_auto_surface_switch(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
+            if self._update_auto_surface_fsm(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
                 kf_updated = True
             elif self._update_online_csbc_fsm(
                 cur_frame, frame_idx, fdx_q8, fdy_q8, is_coasting,
@@ -2042,7 +2058,7 @@ class FixedPointTracker:
                 kf_updated = True
         else:
             # 非 CSBC 路徑 (如 4-bit Corner3x3 滑鼠墊): 0 乘法/0 除法協方差匹配
-            squal_q8, sq_ovf = compute_squal_laplacian_int(cur_frame, return_ovf=True)
+            squal_q8, sq_ovf = compute_squal_lap_var_q8(cur_frame, return_ovf=True)
             if sq_ovf > 0:
                 self.fp_stats['overflow_count'] += sq_ovf
             squal_int = squal_q8 >> 8
@@ -2095,7 +2111,7 @@ class FixedPointTracker:
                 self.stats['keyframe_updates'] += 1
                 kf_updated = True
 
-            if self._check_auto_surface_switch(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
+            if self._update_auto_surface_fsm(raw_frame, cur_frame, frame_idx, cur_raw_var_q8, frame_sat_cnt):
                 kf_updated = True
 
         # 統計單幀相關引擎峰值負載 (主搜尋 (2r+1)^2 點 + Recenter 實算 3~5 點 + 線上 CSBC 掃描 lag 數；
@@ -2106,7 +2122,7 @@ class FixedPointTracker:
         if frame_corr_evals > self.max_steady_corr_evals_per_frame:
             self.max_steady_corr_evals_per_frame = frame_corr_evals
 
-        # 輸出後處理 (OptNavi Jitter Suppression + Hysteresis; 預設關閉時 out==raw 完全位元相等)
+        # 輸出後處理 (靜止防抖鎖定 + 換向遲滯; 預設關閉時 out==raw 完全位元相等)
         out_dx_q8, out_dy_q8 = self.post_proc.process(fdx_q8, fdy_q8, self.vx_q8, self.vy_q8)
         self.out_global_x_q8 += out_dx_q8
         self.out_global_y_q8 += out_dy_q8

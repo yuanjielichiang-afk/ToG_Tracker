@@ -25,6 +25,8 @@ import json
 from datetime import datetime
 import numpy as np
 import matplotlib.pyplot as plt
+plt.rcParams["font.sans-serif"] = ["Microsoft JhengHei", "DFKai-SB", "DejaVu Sans"]
+plt.rcParams["axes.unicode_minus"] = False
 
 # 確保專案根目錄在 sys.path
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -212,12 +214,6 @@ def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpas
     index_csv = os.path.join(seq_root, "runs_index.csv")
     return os.path.abspath(out_dir), os.path.abspath(latest_dir), os.path.abspath(index_csv), run_id
 
-
-def get_smart_output_dir(raw_path, base_out=None, tag=None, out_root="normal_mode_output"):
-    """相容舊介面的智能階層輸出目錄解析 (預設版本化)"""
-    out_dir, _, _, _ = resolve_output_paths(raw_path, base_out=base_out, tag=tag, out_root=out_root)
-    return out_dir
-
 def fit_kasa_circle(xs, ys):
     """Kasa 最小平方法正圓擬合，回傳 (xc, yc, r_fit, radial_rmse_px, aspect_ratio_xy)"""
     if len(xs) < 10 or (np.ptp(xs) < 1.0 and np.ptp(ys) < 1.0):
@@ -403,9 +399,9 @@ def main():
     parser.add_argument("--surface-mode", default="manual", choices=["manual", "auto"],
                         help="Stage D 雙路徑多材質切換模式 (manual=手動, auto=純影像四象限密度與能量自動切換)")
     parser.add_argument("--sup-jtr", type=int, default=0, choices=[0, 1],
-                        help="OptNavi 靜止防抖鎖定 (0=off 預設, 1=on)")
+                        help="靜止防抖鎖定開關 (0=off 預設, 1=on)")
     parser.add_argument("--hyster-mode", type=int, default=0, choices=[0, 1, 2],
-                        help="OptNavi 輸出換向遲滯模式 (0=off 預設, 1=indep, 2=dep_diag)")
+                        help="輸出換向遲滯模式 (0=off 預設, 1=indep, 2=dep_diag)")
     parser.add_argument("--hyster-thd", type=int, default=32,
                         help="輸出換向遲滯門檻 (Q.8 格式, 預設 32 = 2/16 px)")
     parser.add_argument("--no-timestamp", action="store_true", default=False,
@@ -790,11 +786,11 @@ def main():
         f.write(f"#   0. Gain_Normalization: {gain_norm_mode.upper()}\n")
         f.write(f"#   1. FPN_Suppression_Mode: {fpn_mode.upper()} ({fpn_desc_map[fpn_mode]})\n")
         f.write(f"#   2. Single_Stage_Filter: {filter_type.upper()} ({hw_specs['desc']})\n")
-        f.write(f"#   3. Corner_Filter: {'Enabled (OptNavi 4-Corner 0/45/90/135 deg)' if (use_corner_filter or filter_type == 'optnavi_ctrl') else 'Disabled (單級直出無串聯)'}\n")
+        f.write(f"#   3. Corner_Filter: {'Enabled (4-Corner 0/45/90/135 deg)' if (use_corner_filter or filter_type == 'optnavi_ctrl') else 'Disabled (單級直出無串聯)'}\n")
         f.write(f"#   4. SQUAL_&_Textureless_Gate: {'CSBC 純淨微塵能量檢測 + 無紋理慣性滑行 (Coasting)' if fpn_mode == 'csbc' else f'3x3 Laplacian Variance (閾值={squal_th_val})'}\n")
         f.write(f"#   5. Correlation_Surface: {'CSBC 去靜態偏置協方差曲面' if fpn_mode == 'csbc' else '面積補償去均值互協方差 (Pure Cross-Correlation)'} (搜尋半徑={search_radius}, {search_candidates} 點, CorrMAC~={corr_macs_per_frame}/frame)\n")
         f.write(f"#   6. Trajectory_Predictor: {args.predictor.upper()} (max_phys_v={max_phys_v}, max_accel={args.max_accel}, coast_decay={args.coast_decay}, numeric={args.numeric_mode})\n")
-        f.write(f"#   7. Subpixel_Interpolation: {'定點數無除法 xDivision2 (' + args.fixed_subpixel + ', 1/32 px)' if args.numeric_mode == 'fixed' else '解析解 2D 橢圓拋物面峰值擬合 (+ 安全1D退避, 1/32 px)'}\n")
+        f.write(f"#   7. Subpixel_Interpolation: {'定點數純小數移位減法 frac_div_sat1_round (' + args.fixed_subpixel + ', 1/32 px)' if args.numeric_mode == 'fixed' else '解析解 2D 橢圓拋物面峰值擬合 (+ 安全1D退避, 1/32 px)'}\n")
         f.write(f"# HARDWARE_RESOURCE: Line_Buffer={hw_specs['line_buffers']} 條 (視窗高={hw_specs['win_rows']}列, 節省 {hw_specs['sram_savings_pct']:.1f}%), FPN_Memory={fpn_mem_bytes} Bytes (節省 {fpn_mem_saving_pct:.1f}%), Filter={hw_specs['macs_per_pix']} MAC/pix, Corr={corr_macs_per_frame} MAC/frame\n")
         f.write(f"# TRACKING_METRICS: closure_error={closure_error_px:.2f}px, radius={r_est:.2f}px, radial_rmse={radial_rmse_px:.2f}px, global_traj_rmse={global_traj_rmse_px:.2f}px ({rmse_ref_type}), aspect_xy={aspect_ratio_xy:.3f}, mean_squal={np.mean(squals):.1f}\n")
         f.write(f"# STAGE_A_DIAGNOSTICS: pp_center_hit={diag['pp_center_hit_pct']:.1f}%, border_hit={diag['border_hit_pct']:.1f}%, coast_ratio={diag['coast_ratio_pct']:.1f}%, recenter={diag['recenter_frames']}, kf_updates={diag['keyframe_updates']}, spike_clamped={diag['spike_clamped_frames']}\n")

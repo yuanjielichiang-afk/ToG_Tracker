@@ -27,7 +27,7 @@ if SCRIPT_DIR not in sys.path:
 
 from step1_anchor_and_textureless_analyzer import OpniRawIO
 from tracker_core import NormalModeTracker
-from fixed_point_core import FixedPointTracker, rrshift
+from fixed_point_core import FixedPointTracker, sym_round_rshift
 from run_normal_mode import compute_circle_and_global_rmse, find_matched_gth_xy
 
 
@@ -318,7 +318,7 @@ def main():
             fontsize=9.5, fontweight="bold"
         )
         ax.set_aspect("equal"); ax.grid(True, linestyle="--", alpha=0.4); ax.legend(loc="best", fontsize=7.8)
-    fig.suptitle("Stage B: Float32 Golden vs Bit-True Fixed-Point (0-Mul CSD, 0-Div INV_Q16 + xDivision2)", fontsize=12.5, fontweight="bold")
+    fig.suptitle("Stage B: Float32 Golden vs Bit-True Fixed-Point (0-Mul CSD, 0-Div INV_Q16 + frac_div_sat1_round)", fontsize=12.5, fontweight="bold")
     plt.tight_layout(rect=[0, 0, 1, 0.96])
     plt.savefig(os.path.join(out_dir, "stage_b_float_vs_fixed_6datasets.png"), dpi=150)
     plt.close()
@@ -416,7 +416,7 @@ def main():
         f.write("| Feature Ref SRAM (`34×30`) | **S8** (玻璃) / **S4** (桌面)，**1,020 B** | S16 × 2 (5,184 B) | 單份 Ref SRAM + 2 條 Line Buffer (72 B) 共用 |\n")
         f.write("| 面積歸一化相關 | **S26** sum + **`INV_Q16` 72B ROM** -> Q.8 | S40 + 除法器/雙乘LUT | 復用 `OptNavi xNormalizeCorrelation` (**0 除法器**) |\n")
         f.write("| CSBC 靜態對稱表 | **41 × S24 (Q.8) = 123 B** (16b縮放可 82 B) | 123~164 B | 只在 `[-4, 4]` 查表扣除 |\n")
-        f.write("| 2D 拋物面 + 次像素 | **S40 det + `xDivision2` (3 cycles)** -> Q.5 | S40 + 16b LUT + NR | 復用 `OptNavi xDivision2` (**0 通用除法器**) |\n")
+        f.write("| 2D 拋物面 + 次像素 | **S28 det + `frac_div_sat1_round` (3 cycles)** -> Q.5 | S40 + 16b LUT + NR | 復用純小數移位減法器 (**0 通用除法器**) |\n")
         f.write("| `shift_iir` 與 Keyframe | **S16 Q.8 (`1/256 px`)** + 平方距離 | S16 + 平方比較 | `>>2`/`>>4` 移位更新，**0 乘法器、0 開根號** |\n")
 
     for fn in os.listdir(out_dir):
