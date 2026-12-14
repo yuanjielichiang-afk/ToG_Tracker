@@ -5,8 +5,8 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 次像素 C99 交接包（`handoff_2602/`, 2,000 筆向量 100% Bit-Exact PASS）+ 0 乘 0 除 2D 位元座標逼近探索 + 全管線 RTL Verification 向量匯出器（`export_rtl_vectors.py`, `2602`/`tog` 100 幀雙模式自檢 100% PASS, `0 Overflow`）全數驗證通過**。
-- **基準 Commit**：基於 `877ee28`（本次將自動提交 `export_rtl_vectors.py`、`.gitignore` 與本 `HANDOFF.md` 至 `origin/main`；大型 HEX 向量置於 `rtl_vectors/` 並已由 `.gitignore` 排除）。
+- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 C99 交接包 + 全管線 RTL 向量匯出器 + Step 2 ToG 4-bit 玻璃量產可行性完整壓測（全 9 組 Leo + Stage C `cold K=2` + `B_S 82B` 驗證 + Stage D 解除 8-bit 寫死）全數完成（全程 `Overflow = 0`）**。
+- **基準 Commit**：基於 `9495525`（本次將自動提交 `fixed_point_core.py` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
   - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威可調輸入設定檔（維持既有 Key 相容；檔頭已註明衍生位寬詳見 `fixed_point_core.py`）。
@@ -82,7 +82,11 @@
 - **白鼠墊 NG 序列實測 (`14_鋸齒不對稱(白鼠墊NG).raw`, `64×64 -> Leo 40×40`, `30,000` 幀)**：
   - **`3×7 + none`（Fixed 與 Float 皆已補齊觸邊重取樣）**：Fixed `recenter=2323`, `max_speed=0.322`, 終點 `(17.97, 6.44)`；Float 修復後 `recenter=2493`, `max_speed=0.309`, 終點 `(18.00, 6.44)`（修復前 Float 為 `recenter=0`, `max_speed=1.414` 劇烈毛刺）。
   - **`3×7 + CSBC + Sharp128`**：因週期性鼠墊布紋產生負偏置與寬峰，`CoastSharp=128` 誤擋 `10,356~16,953` 幀，證實 CSBC / Sharpness 僅適用於玻璃紋理。
-- **既有黃金基準**：Leo 9 組半徑線性度 `1.000 : 1.203 : 1.424`（`Ovf=0`）；Stage E `SupJtr+Hys2` 靜止 `223/300 -> 0/300 (Drift=0)`、動態反向毛刺 `-83.5% ~ -97.4%`。
+- **ToG 低位寬玻璃量產可行性壓測（`bandpass3x7 + CSBC + parabolic_2d_decomp + AE=raw_sum`, 全程 `Overflow = 0`）**：
+  - **全 9 組 Leo (`40×40`, 10-bit) 離線 CSBC**：`4b>>8` 達 **`1.000 : 1.196 : 1.426`**（`MeanRad = 78.39 px`），幾乎追平 `8b>>5`（`1.000 : 1.206 : 1.437`, `77.70 px`）；`5b>>7`（`79.01 px`）與 `6b>>6`（`76.87 px`）同樣穩定；**`4b>>9` 退化不可用**（`MeanRad = 108.29 px`, `Leo cold K=2` 無法暖機 `warm=-1`）。
+  - **Stage C 線上冷開機 (`cold, K=2`)**：**`5b>>7` 精度全面封王**（`Clean_1.0ips` `23.04` vs `8b>>5` `31.35 px`、`Clean_0.1ips-2` `40.71` vs `164.23 px`、`Dirty_0.1ips-1` `13.34 px`）；**`4b>>8`** 亦全面可用且於 4/5 序列優於或持平 `8b>>5`（`Clean_1.0ips` `29.31`、`Clean_0.1ips-2` `114.06`、`Dirty_0.1ips-1` `14.82`、`Leo_4ips Rad = 51.54` vs `177.32 px`），同時省 **50% Feature SRAM、75% MAC 面積與 33% `B_S`（`41×S16 = 82 B`）**。
+  - **`B_S` 壓縮至 `41 × S16 = 82 B` 驗證**：全 9 組 Leo + 5 組 Stage C（含 `AE ±25%`）中，`4b>>8` `csbc_bs_q8` 最大僅 `424`（`S10`, `+6 b` 餘裕）、`patch_cov_q8` 最大 `6,453`（`S14`）；`5b>>7` `B_S` 最大 `1,631`（`S12`, `+4 b` 餘裕），兩者皆嚴格 `0 Overflow` 可安心壓縮為 `82 B`。
+  - **Stage D 解除 8-bit 寫死驗證**：8-bit 既有基準（`run_stage_d_benchmark.py`）6/6 盲測、1D 抗鋸齒（`120.20 -> 2.90 px`）與即時跨材質流（`sw=2`, `Ovf=0`）100% 位元一致；`4b>>8` 盲測於 `Clean_1.0ips` (`sw=0`)、`MousePad-1` (`sw=1@f24`) 與 `Glass->MousePad->Glass` (`sw=2@f423/823`) 全數精準零震盪，唯獨 **`Dirty_0.1ips` 極重髒污段 (`f9222..9936`) 因 `4b` 飽和壓縮動態範圍出現 1 次短暫來回切換 (`5.2%` 幀)**，此為 4-bit 飽和物理限制，若產品重視極髒玻璃不誤切，建議採 **`5b>>7`** 或於 Stage D 改採未截斷之 `max_filt_acc` 輔助判別。
 
 ---
 

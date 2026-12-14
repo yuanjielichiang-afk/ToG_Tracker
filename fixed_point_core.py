@@ -904,6 +904,14 @@ class FixedPointTracker:
         self.glass_frames = 0
         self.desk_frames = 0
         self._glass_bias_table_q8 = self.static_bias_table_q8
+        if self.use_bandpass_filter and not self.use_corner_filter:
+            self._glass_feat_bits = int(self.feat_bits)
+            self._glass_feat_shift = int(self.feat_shift)
+            self._glass_bandpass_type = str(self.bandpass_type).lower()
+        else:
+            self._glass_feat_bits = 8
+            self._glass_feat_shift = 5
+            self._glass_bandpass_type = 'bandpass3x7'
 
         if self.surface_mode == 'auto':
             init_surf = (initial_surface or 'glass').lower()
@@ -994,11 +1002,11 @@ class FixedPointTracker:
             H, W = (40, 40) if P_in >= 10 else (36, 36)
 
         bt = str(self.bandpass_type).lower()
-        # SurfaceMode=auto 時共用同一組矽智財匯流排，依雙路徑最大可能位寬 (glass 8b bandpass3x7 + CSBC) 配置規格，避免 desk(4b)->glass(8b) 切換假溢位
+        # SurfaceMode=auto 時共用同一組矽智財匯流排，依雙路徑最大可能位寬 (max(desk 4b, glass _glass_feat_bits) + bandpass3x7 + CSBC) 配置規格，避免切換假溢位
         if self.surface_mode == 'auto':
             W_f, H_f = max(8, W - 2), max(8, H - 2)
             filt_bits, filt_formula = P_in + 9, "S(P_in+9) [auto]"
-            N = max(8, int(self.feat_bits))
+            N = max(4, int(self._glass_feat_bits), int(self.feat_bits))
             has_csbc = True
         elif bt == 'corner3x3' or (self.use_corner_filter and not self.use_bandpass_filter and bt == 'none'):
             W_f, H_f = max(8, W - 2), max(8, H - 2)
@@ -1221,9 +1229,9 @@ class FixedPointTracker:
             self.active_surface = 'glass'
             self.use_corner_filter = False
             self.use_bandpass_filter = True
-            self.bandpass_type = 'bandpass3x7'
-            self.feat_bits = 8
-            self.feat_shift = 5
+            self.bandpass_type = self._glass_bandpass_type
+            self.feat_bits = self._glass_feat_bits
+            self.feat_shift = self._glass_feat_shift
             self.static_bias_table_q8 = self._glass_bias_table_q8
             if self.static_bias_table_q8 is not None:
                 self.csbc_max_lag = (self.static_bias_table_q8.shape[0] - 1) // 2
@@ -1997,7 +2005,17 @@ class FixedPointTracker:
             return False
 
         if self.active_surface == 'glass':
-            ab = (np.abs(cur_frame) >= 16)
+            if self.feat_bits == 8:
+                act_th = 16
+                var_th = self.desk_enter_var_q8
+                quad_th = self.desk_enter_min_quad_act
+            else:
+                # 低位寬 (如 4b>>8) 因飽和裁切至 ±lim 會壓縮高紋理變異數，變異數門檻多右移 1 bit，四象限活躍門檻維持原值 (140) 防髒玻璃誤觸發
+                delta_sh = max(0, int(self.feat_shift) - 5)
+                act_th = max(1, 16 >> delta_sh)
+                var_th = max(256, self.desk_enter_var_q8 >> (2 * delta_sh + 1))
+                quad_th = self.desk_enter_min_quad_act
+            ab = (np.abs(cur_frame) >= act_th)
             fh, fw = ab.shape
             min_q = min(
                 int(np.sum(ab[:fh // 2, :fw // 2])),
@@ -2005,7 +2023,7 @@ class FixedPointTracker:
                 int(np.sum(ab[fh // 2:, :fw // 2])),
                 int(np.sum(ab[fh // 2:, fw // 2:])),
             )
-            want_desk = (cur_raw_var_q8 > self.desk_enter_var_q8) and (min_q >= self.desk_enter_min_quad_act)
+            want_desk = (cur_raw_var_q8 > var_th) and (min_q >= quad_th)
             if want_desk:
                 self.surface_debounce_cnt += 1
             else:
