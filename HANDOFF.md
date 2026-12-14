@@ -5,8 +5,8 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 對照組 + 全 Pipeline 參數化位寬規格與動態位寬體檢器 + 2602 次像素 C99 交接包（`handoff_2602/`, 2,000 筆向量 MSVC `/W4` 編譯實測 100% Bit-Exact PASS, `0` 差異）全數驗證通過**。
-- **基準 Commit**：基於 `bce4cdb`（本次將自動提交 `fixed_point_core.py`、`run_normal_mode.py`、`verify_subpel_clamp63_and_vectors.py`、`handoff_2602/*` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 次像素 C99 交接包（`handoff_2602/`, 2,000 筆向量 100% Bit-Exact PASS）+ 0 乘 0 除 2D 位元座標逼近探索 + 全管線 RTL Verification 向量匯出器（`export_rtl_vectors.py`, `2602`/`tog` 100 幀雙模式自檢 100% PASS, `0 Overflow`）全數驗證通過**。
+- **基準 Commit**：基於 `877ee28`（本次將自動提交 `export_rtl_vectors.py`、`.gitignore` 與本 `HANDOFF.md` 至 `origin/main`；大型 HEX 向量置於 `rtl_vectors/` 並已由 `.gitignore` 排除）。
 - **核心交付檔案**：
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
   - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威可調輸入設定檔（維持既有 Key 相容；檔頭已註明衍生位寬詳見 `fixed_point_core.py`）。
@@ -14,6 +14,7 @@
   - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（核心函式定名：`k_box2_saddle3`、`apply_feature_filter`、`eval_corr_cov`、`parabolic_1d`；`remove_fpn` 與 `normalize_frame_gain` 已解耦）。
   - [`run_normal_mode.py`](run_normal_mode.py)：`bitwidth_report` 固定寫入 `run_meta.json`，終端機預設靜音（僅超限警示，加 `--bw-report` 才印出完整體檢表）；CLI help 字串已同步更新。
   - [`handoff_2602/`](handoff_2602/)：2602 C-model 零外部相依標準 C99 交接大禮包（`subpel_2602_ref.h`、`subpel_2602_ref.c`、`test_subpel_2602.c`、`subpel_golden_vectors.csv` 共 2,000 筆向量，含 `CLAMP_Q6_63=0/1` 雙模式實測 `0` 差異）。
+  - [`export_rtl_vectors.py`](export_rtl_vectors.py)：全管線 RTL Testbench 向量匯出工具（支援 `--profile 2602 / tog`、`--start-frame`、`--num-frames`，匯出 `config_and_tables.json`、`frame_summary.csv`、`raw_frames.hex`、`feat_frames.hex`、`init_ref_frame.hex` 與 `README_VECTOR_FORMAT.md`，內建與原生 `FixedPointTracker.step()` 100% 位元一致自檢）。
   - [`verify_filter_csbc_hypotheses.py`](verify_filter_csbc_hypotheses.py)：Part B 獨立物理假說驗證腳本（Exp 0~3，結果輸出至 `ablation_output/filter_csbc_study/`）。
   - [`run_ablation.bat`](run_ablation.bat)：一鍵執行 `fpn / filter / numeric / stagec / coast / postproc / surface / all` 七大軸線消融實驗（固定輸出至 `ablation_output\`）。
 
@@ -41,6 +42,7 @@
   - **`Tier 2 (parabolic_2d_approx, 2 步 Gauss-Seidel, 4 小乘, 中間值 S10)`**：方波徹底抑制且高頻抖動微幅優於 Tier 3（`14` 號 `std_dd = 0.0428`, `Diff vs Full 2D = 0.2022 px`；`13` 號 `std_dd = 0.0457`, `Diff = 0.7017 px`）。
   - **`Tier 3 (parabolic_2d_decomp, 3 次 S8 8×8 乘 / 加 ±63 夾限可縮為 S7 7×7 乘或 6-cycle 0 乘法)`**：**與 Full 2D 貼合度最高**（`14` 號 `std_dd = 0.0431, Diff = 0.0510 px`、`13` 號 `std_dd = 0.0483, Diff = 0.1253 px`、`Clean_1.0ips` `Glb = 18.80 vs 18.75 px`，`MaxDet <= 4,096`）。
   - **`±63` 夾限 (`S7 7×7`) 與 6-cycle 0 乘法 A/B 實測（`14_NG` / `13_NG` / `Clean_1.0ips-1`, 62,347 幀 `Overflow = 0`）**：`(A) S8 無夾限` vs `(B) S7 ±63 夾限` vs `(C) 6-cycle 移位加 0 乘法` 軌跡精度 **4 位小數完全相同**（`Clean_1.0ips` `Glb=18.80 px`、`MaxQ6: 64 -> 63`，保證 `den_q12 >= 127 > 0`），且 `(B)` 與 `(C)` **100% 位元相等（0 差異）**。`handoff_2602/` C99 參考實作經 MSVC `/W4` 編譯驗證 `CLAMP_Q6_63=0` 與 `=1` 皆為 **2,000 / 2,000 筆 0 差異 PASS**。
+  - **0 乘 0 除 2D 位元座標逼近 (`zero_div_mul`, 獨立實驗 `ablation_output/zero_div_mul_subpel/`)**：`2-rnd/bit`（純移位加減比較，0 乘法器、0 除法器）在真實軌跡表現極佳（`14_NG`: `std_dd=0.0272, LineRMSE=0.0411 px, Diff=0.1594 px`；`13_NG`: `std_dd=0.0302, LineRMSE=0.0285 px, Diff=0.1438 px`；`Clean_1.0ips`: `Glb=18.73 px, Rad=4.92 px, Diff=0.2354 px`）；惟在極端高斜向耦合合成向量（`|a5|>=0.7*min(d_x,d_y)`）有 `±1~8 LSB` 座標下降停步誤差（2,000 筆中 `59.5%` 精確、`33.9%` `±1 LSB`、`6.6%` `>=2 LSB`），故 2602 主線仍維持數學精確的 `parabolic_2d_decomp`，`zero_div_mul (2-rnd/bit)` 列為極致低面積備選方案。
 - **濾波器與 CSBC 物理假說消融實驗（Part B Exp 1~3，全程 `Overflow = 0`）**：
   - **Exp 1（`corner` 消方波 vs `3×7` 微幅波浪根因，`14`/`13` 白鼠墊 `40×40`, `fpn=none`）**：
     - `box2_saddle3` 造成極強斜向耦合 `|a5|/sqrt(d_x*d_y) = 0.514 / 0.612`；加上 4 方向 `corner`（`optnavi_ctrl`）將耦合度壓低 **6×~7.5×** 至 `0.087 / 0.081`；而 `box2_saddle3 + parabolic_2d_decomp` 雖維持 `0.513 / 0.613`，但以數學直接解 $a_5$ 使 `std_dd` 降至 `0.0431 / 0.0483`（優於 `optnavi_ctrl + optnavi_3x3` 的 `0.0620 / 0.0670`）。
