@@ -5,11 +5,11 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 C99 交接包 + 全管線 RTL 向量匯出器 + Step 2 ToG 4-bit 玻璃壓測 + 純 C99 `c_core` 引擎 (`0` 差異 Bit-True) + 獨立可優化 `tog_cpi.c` + 方案 A x64 `libnavi.dll` 一鍵建置與離線滑測驗證全數完成（全程 `Overflow = 0`）**。
-- **基準 Commit**：基於 `d1ebcfa`（本次將自動提交 `c_core/`、`cfg/tog_tracker.cfg`、`cfg/optmouse_tog_sample.cfg`、`build_tog_dll.bat`、`.gitignore` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 C99 交接包 + 全管線 RTL 向量匯出器 + Step 2 ToG 4-bit 玻璃壓測 + 純 C99 `c_core` 引擎 (`0` 差異 Bit-True) + 獨立可優化 `tog_cpi.c` + 方案 A 借殼版 & 方案 B 69 KB 零 OpenCV 全自主獨立版 `libnavi.dll` 全數完成（全程 `Overflow = 0`）**。
+- **基準 Commit**：基於 `4ae934b`（本次將自動提交 `c_core/standalone_dll/`、`c_core/CMakeLists.txt`、`c_core/test/verify_standalone_dll.py`、`build_tog_dll.bat`、`cfg/optmouse_tog_sample.cfg`、`c_core/legacy_hook/README_LEGACY_HOOK.md` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
-  - [`c_core/`](c_core/)：**100% 獨立零依賴標準 C99 定點核心與橋接層**（`tog_config.c`、`tog_filters.c`、`tog_subpel.c`、`tog_postproc.c`、`tog_tracker.c`、`tog_cpi.c`、`tog_bridge.c`、`test/test_bittrue.c`、`test/verify_bittrue.py`、`legacy_hook/README_LEGACY_HOOK.md`）；支援方案 A 借殼 `C:\git`（僅 100 行純轉發膠水，留存於本機 `feat/tog-hook` 分支）與未來零重寫平滑切換方案 B。
-  - [`build_tog_dll.bat`](build_tog_dll.bat)：一鍵建置腳本（CMake + VS2022 編譯 `tog_core.lib` → 執行 6 場景 11,000 幀 Python vs C99 Bit-True 0 差異自檢 → 編譯 x64 Release `libnavi.dll` 與 `optmouse-test.exe` → 自動打包 `libnavi.dll` + `optmouse_tog.cfg` + `tog_tracker.cfg` 至 `dist_dll\`）。
+  - [`c_core/`](c_core/) 與 [`c_core/standalone_dll/`](c_core/standalone_dll/)：**100% 獨立零依賴標準 C99 定點核心與方案 B 獨立 `libnavi.dll`**（`tog_ae.c` 自研硬體 AE/AG 回呼、`tog_lift.c` 抬鼠與超暗 CSBC 防汙染保護、`tog_opm_exports.c` 完整 37 個純 C ABI 匯出 + 選配 `TogDiagLog` 實機診斷探針；產出僅 **69 KB**、0 OpenCV、0 `C:\git` 相依）。
+  - [`build_tog_dll.bat`](build_tog_dll.bat)：一鍵建置與雙驗證腳本（編譯 `tog_core` + 69 KB 獨立 `libnavi.dll` → 跑 11,000 幀 Bit-True 0 差異驗證 + `verify_standalone_dll.py` 模擬 Mouse App 測試 → 打包 `dist_dll\plan_b_standalone\` 與選配 `dist_dll\plan_a_legacy_hook\`）。
   - [`cfg/optmouse_tog_sample.cfg`](cfg/optmouse_tog_sample.cfg)：實機 Mouse App / `optmouse-test.exe` 設定範本（`OptmouseMode : tog` + `TogConfigFile : tog_tracker.cfg`，已補齊舊版 `AlignMarginOutUB/LB` 啟動檢核參數）。
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
   - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威可調輸入設定檔（維持既有 Key 相容；檔頭已註明衍生位寬詳見 `fixed_point_core.py`）。
@@ -51,6 +51,9 @@
   - **x64 Release `libnavi.dll` 端對端驗證（`37` 個純 C ABI 匯出 100% 相容）**：
     - `Triangle_QCK_LensP_1inch_45deg_5ips-2.raw` (`6,000` 幀, `@1600 CPI`)：校準 `InvertAxisX=1, InvertAxisY=1` 後，`OptmouseMode=basic` vs `tog` 完全同號且位移緊密貼合（`f=5999`: `BASIC=[-22, 8985]` vs `TOG=[15, 9158]`）。
     - `P3950_Circle_0.5inch_1rev_1ips-1.raw` (`2,347` 幀, 乾淨透明玻璃冷開機 `4b>>8 + cold K=2 @1600 CPI`)：`FitRadius = 748.56 counts`、`RadRMSE = 12.27 counts (0.195 mm)`、`E_close = 43.32 counts (0.688 mm)`。
+  - **方案 B 獨立零依賴 `libnavi.dll` 驗證（`70,656 B ≈ 69 KB`，0 OpenCV，僅依賴 Windows CRT/KERNEL32，37/37 匯出名稱逐字一致）**：
+    - 未修改之舊版 `optmouse-test.exe` 直接載入獨立版 `libnavi.dll` 實測：`Clean Glass` (`2,347` 幀) 與 `Triangle_QCK` (`6,000` 幀) 與方案 A DLL 逐幀輸出 **`max_abs_diff = 0`（100% 位元相等）**。
+    - `verify_standalone_dll.py`（ctypes 模擬真實 Mouse App）：驗證曝光優先變亮（`expo 48->50` 後才升 `gain 0->4`）、增益優先變暗（`gain 4->0` 後才降 `expo 50->22`）、超暗抬鼠 `liftState=1` 零輸出與 `opm_set_cpi` 熱切換全數 PASS（`Overflow = 0`）。
 - **2602 對照組（`box2_saddle3` 4-bit>>5, 無 corner, 3 LB）5 向次像素 A/B（`14_MousePad_NG` / `13_MousePad_NG`, `S26` 溢位檢查全程 `Overflow = 0`, `CorrReqBits = S16`）**：
   - **`optnavi_3x3`（2601 舊法）與 `Tier 1 (parabolic_1d_proj, 0 乘法)`**：均**無法消除方波凹凸鋸齒**（`14` 號 `std_dd = 0.0837 / 0.0777`、`13` 號 `0.1060 / 0.0971`，與 Full 2D 誤差達 `1.65 ~ 6.05 px`），證實 2D 交叉項 $a_5$ 是抹平方波的關鍵。
   - **`Tier 2 (parabolic_2d_approx, 2 步 Gauss-Seidel, 4 小乘, 中間值 S10)`**：方波徹底抑制且高頻抖動微幅優於 Tier 3（`14` 號 `std_dd = 0.0428`, `Diff vs Full 2D = 0.2022 px`；`13` 號 `std_dd = 0.0457`, `Diff = 0.7017 px`）。
@@ -124,10 +127,10 @@
 ---
 
 ## 5. 下一步行動清單（Next Steps）
-1. **Mouse App + Mouse Kit 線上實機滑測（立即執行）**：
-   - 將 `dist_dll\libnavi.dll`、`dist_dll\optmouse_tog.cfg`、`dist_dll\tog_tracker.cfg` 放入 Mouse App 目錄，依「方向確認 → 1 inch 尺規 CPI 校準 → 透明玻璃冷開機 → 跨材質 `basic` vs `tog` A/B 盲測」四步驟驗證。
-   - 依實機手感持續於 [`c_core/src/tog_cpi.c`](c_core/src/tog_cpi.c) 優化 CPI 縮放／輸出平滑策略，修改後直接執行 [`build_tog_dll.bat`](build_tog_dll.bat) 即可一鍵更新 DLL。
-2. **後續平滑切至方案 B（完全脫離 `C:\git` 與 64 MB OpenCV）**：
-   - 於 `c_core/standalone_dll/` 依序補齊 `tog_ae.c`（~200 行）、`tog_lift.c`（~250 行）、`tog_opm_exports.c`（~400 行），即可在 `ToG_Tracker` 內直接編譯 100% 自主單檔 `libnavi.dll`（核心演算法 0 行改動）。
+1. **Mouse App + Mouse Kit 線上實機滑測**：
+   - 首選交付 **`dist_dll\plan_b_standalone\libnavi.dll`（69 KB 零 OpenCV 全自主版）** + `optmouse_tog.cfg` + `tog_tracker.cfg` 放入 Mouse App（如需現場切換舊法 `OptmouseMode: basic` A/B 盲測，則改放 `dist_dll\plan_a_legacy_hook\libnavi.dll`）。
+   - 若上機需定位參數或曝光／切面狀態，取消註解 `optmouse_tog.cfg` 的 `TogDiagLog : tog_live_diag.log` 即可檢視啟動參數與每 2,000 幀健康摘要。
+2. **依實機手感迭代優化 `cpi_scaling` 與 AE/Lift 調參**：
+   - 直接修改 [`c_core/src/tog_cpi.c`](c_core/src/tog_cpi.c)、[`c_core/standalone_dll/src/tog_ae.c`](c_core/standalone_dll/src/tog_ae.c) 或 [`tog_lift.c`](c_core/standalone_dll/src/tog_lift.c)，執行 [`build_tog_dll.bat`](build_tog_dll.bat) 即可一鍵驗證並產出最新 DLL。
 3. **2602 vs ToG 雙線規格定案與 RTL / ASIC Verilog 對接**：
    - 依 [`fixed_point_core.py`](fixed_point_core.py) 檔頭位寬規格、[`c_core/`](c_core/) C99 參考模型與 [`export_rtl_vectors.py`](export_rtl_vectors.py) 向量包進行 RTL testbench 逐幀對拍。

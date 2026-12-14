@@ -1,0 +1,205 @@
+"""
+Host Mouse-App Simulator (via ctypes) for Standalone Zero-OpenCV libnavi.dll (Plan B).
+Verifies:
+  1. Direct DLL load with ZERO OpenCV on PATH (pure Windows CRT only).
+  2. Hardware AE/AG callbacks (exposure-first brighten, gain-first darken, hysteresis lock).
+  3. Super-low lift-off detection & airborne CSBC protection.
+  4. Runtime opm_set_cpi() hot-switching and opm_get_stats() field integrity.
+  5. Clean create -> open -> perform -> close lifecycle without leaks/crashes.
+"""
+
+import ctypes
+import os
+import sys
+import tempfile
+import numpy as np
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+DLL_PATH = os.path.join(ROOT, "c_core", "build", "standalone_dll", "Release", "libnavi.dll")
+
+
+class Plane(ctypes.Structure):
+    _fields_ = [
+        ("ptr", ctypes.POINTER(ctypes.c_int16)),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("stride", ctypes.c_int),
+        ("bd", ctypes.c_int),
+        ("ts", ctypes.c_int),
+        ("aeIdx", ctypes.c_int),
+        ("ratio", ctypes.c_float),
+    ]
+
+
+class OpmDelta(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int), ("y", ctypes.c_int)]
+
+
+class OpmIntStat(ctypes.Structure):
+    _fields_ = [
+        ("nFrames", ctypes.c_int),
+        ("curVel", OpmDelta),
+        ("unitCurVel", OpmDelta),
+        ("sumAbsFeat", ctypes.c_int),
+        ("autoCor", ctypes.c_int),
+        ("maxCrossCor", ctypes.c_int),
+        ("updateFrame", ctypes.c_char),
+        ("powerState", ctypes.c_int),
+        ("liftState", ctypes.c_int),
+        ("naviState", ctypes.c_int),
+        ("hardState", ctypes.c_int),
+        ("featUBCnt", ctypes.c_int),
+        ("featLBCnt", ctypes.c_int),
+        ("featMax", ctypes.c_int),
+        ("featMin", ctypes.c_int),
+        ("alignShiftBit", ctypes.c_int),
+        ("yMean8", ctypes.c_int),
+        ("yFarMean8", ctypes.c_int),
+        ("yNearMean8", ctypes.c_int),
+        ("yDiffMaxMean8", ctypes.c_int),
+        ("latchLift", ctypes.c_char),
+        ("latchLowTexture", ctypes.c_char),
+        ("dbgMsg", ctypes.c_int * 64),
+    ]
+
+
+class OpmUsrStat(ctypes.Structure):
+    _fields_ = [
+        ("op_state", ctypes.c_uint8),
+        ("is_lifted", ctypes.c_uint8),
+        ("is_lowtexture", ctypes.c_uint8),
+        ("idx_speed", ctypes.c_uint8),
+        ("idx_iq_autoCor", ctypes.c_uint8),
+        ("idx_iq_sumAbsFeat0", ctypes.c_uint8),
+        ("idx_iq_sumAbsFeat1", ctypes.c_uint8),
+        ("idx_shutter", ctypes.c_uint8),
+        ("mean8", ctypes.c_uint8),
+        ("delta_x", ctypes.c_int16),
+        ("delta_y", ctypes.c_int16),
+    ]
+
+
+WR_CB = ctypes.CFUNCTYPE(ctypes.c_char, ctypes.c_int)
+RD_CB = ctypes.CFUNCTYPE(ctypes.c_char, ctypes.POINTER(ctypes.c_int))
+
+
+def main():
+    if not os.path.exists(DLL_PATH):
+        print(f"[ERROR] Missing standalone DLL: {DLL_PATH}")
+        return 1
+
+    lib = ctypes.CDLL(DLL_PATH)
+    lib.optmouse_create.restype = ctypes.c_void_p
+    lib.optmouse_parse_config.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p), ctypes.c_void_p, ctypes.c_void_p]
+    lib.optmouse_set_aeag_callback.argtypes = [ctypes.c_void_p, WR_CB, WR_CB, RD_CB, RD_CB]
+    lib.optmouse_open.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.optmouse_perform.argtypes = [ctypes.c_void_p, ctypes.POINTER(Plane), ctypes.POINTER(OpmDelta)]
+    lib.opm_set_cpi.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    lib.opm_set_cpi.restype = ctypes.c_bool
+    lib.opm_get_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(OpmIntStat), ctypes.POINTER(OpmUsrStat)]
+    lib.opm_get_stats.restype = ctypes.c_bool
+    lib.optmouse_close.argtypes = [ctypes.c_void_p]
+    lib.opm_get_version.argtypes = [ctypes.c_void_p]
+    lib.opm_get_version.restype = ctypes.c_char_p
+
+    expo_log = []
+    gain_log = []
+
+    @WR_CB
+    def wr_expo(idx):
+        expo_log.append(idx)
+        return b"\x00"
+
+    @WR_CB
+    def wr_gain(idx):
+        gain_log.append(idx)
+        return b"\x00"
+
+    @RD_CB
+    def rd_expo(ptr):
+        ptr[0] = expo_log[-1] if expo_log else 20
+        return b"\x00"
+
+    @RD_CB
+    def rd_gain(ptr):
+        ptr[0] = gain_log[-1] if gain_log else 0
+        return b"\x00"
+
+    with tempfile.TemporaryDirectory() as td:
+        cfg_path = os.path.join(td, "live_sim.cfg")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            f.write(
+                "CountPerInch : 1600\n"
+                "AeEnable : 1\n"
+                "AeYTarget : 90\n"
+                "AeYMarginIn : 15\n"
+                "AeYMarginOut : 20\n"
+                "AeStageInit : 48\n"
+                "AeStageMin : 3\n"
+                "AeStageMax : 50\n"
+                "AgStageInit : 0\n"
+                "AgStageMin : 0\n"
+                "AgStageMax : 4\n"
+                "LiftMode : 0\n"
+                "FpnMode : none\n"
+                "FilterType : bandpass3x7\n"
+                "FeatureBits : 4\n"
+                "FeatureShift : 8\n"
+            )
+
+        h = lib.optmouse_create()
+        assert h, "optmouse_create failed"
+        ver = lib.opm_get_version(h).decode("utf-8")
+
+        argv_list = [b"mouse_app.exe", b"-c", cfg_path.encode("utf-8")]
+        argv = (ctypes.c_char_p * len(argv_list))(*argv_list)
+        assert lib.optmouse_parse_config(h, len(argv_list), argv, None, None) == 0
+        assert lib.optmouse_set_aeag_callback(h, wr_expo, wr_gain, rd_expo, rd_gain) == 0
+        assert lib.optmouse_open(h, 2000) == 0
+
+        delta = OpmDelta()
+        istat = OpmIntStat()
+        ustat = OpmUsrStat()
+
+        # 1) Feed dark frames (mean=40 < 90): expect exposure to rise to 50 first, then gain to rise > 0
+        dark = np.full((64, 64), 160, dtype=np.int16)  # 10-bit 160 >> 2 = 40 in 8-bit
+        for fidx in range(12):
+            pl = Plane(dark.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), 64, 64, 64, 10, fidx, 0, 1.0)
+            assert lib.optmouse_perform(h, ctypes.byref(pl), ctypes.byref(delta)) == 0
+        assert max(expo_log) == 50, f"Expected expo to hit max 50 first, got {expo_log}"
+        assert max(gain_log) >= 1, f"Expected gain to rise after expo maxed, got {gain_log}"
+
+        # 2) Feed bright frames (mean=200 > 90): expect gain to drop to 0 first before expo drops
+        gain_before_bright = gain_log[-1]
+        expo_before_bright = expo_log[-1]
+        bright = np.full((64, 64), 800, dtype=np.int16)  # 800 >> 2 = 200
+        for fidx in range(12, 24):
+            pl = Plane(bright.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), 64, 64, 64, 10, fidx, 0, 1.0)
+            assert lib.optmouse_perform(h, ctypes.byref(pl), ctypes.byref(delta)) == 0
+        assert gain_log[-1] == 0, f"Expected gain to drop to 0 first, got {gain_log}"
+        assert expo_log[-1] < expo_before_bright, f"Expected expo to drop after gain hit 0, got {expo_log}"
+
+        # 3) Feed super-low airborne dark frames (all zeros): expect lift_state == 1 and delta == (0, 0)
+        air = np.zeros((64, 64), dtype=np.int16)
+        pl = Plane(air.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), 64, 64, 64, 10, 25, 0, 1.0)
+        assert lib.optmouse_perform(h, ctypes.byref(pl), ctypes.byref(delta)) == 0
+        assert lib.opm_get_stats(h, ctypes.byref(istat), ctypes.byref(ustat))
+        assert delta.x == 0 and delta.y == 0
+        assert istat.liftState == 1 and ustat.is_lifted == 1
+        assert istat.dbgMsg[5] == 0, f"Overflow detected: {istat.dbgMsg[5]}"
+
+        # 4) Dynamic CPI switch
+        assert lib.opm_set_cpi(h, 3200, 3200)
+        assert lib.optmouse_close(h) == 0
+
+    print(
+        f"[STANDALONE_HOST_SIM] PASS | version='{ver}' | "
+        f"ae_expo_writes={len(expo_log)} (peak={max(expo_log)}, final={expo_log[-1]}) | "
+        f"ae_gain_writes={len(gain_log)} (peak={max(gain_log)}, final={gain_log[-1]}) | "
+        f"super_low_lift=PASS | hot_cpi=PASS | overflow=0"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -12,8 +12,9 @@
 - **一鍵重新編譯**：
   - 修改完 `c_core/src/tog_cpi.c` 或任何 ToG 核心後，直接執行專案根目錄的 [`build_tog_dll.bat`](../../build_tog_dll.bat) 即可一鍵產出最新 x64 Release `libnavi.dll`（並自動複製到 `dist_dll\` 方便交付給 Mouse App）與執行 Python vs C99 Bit-True 自檢！
 
-## 2. 未來平滑切換至方案 B（100% 獨立零依賴 `libnavi.dll`）
-當您希望徹底脫離 `C:\git` 與 64 MB OpenCV DLL 時，只需在 `c_core/standalone_dll/` 依序補齊 3 個小模組，**核心演算法與 `tog_cpi.c` 零行修改**：
-1. `tog_ae.c`（~200 行）：接收 `optmouse_set_aeag_callback` 控制硬體曝光／增益。
-2. `tog_lift.c`（~250 行）：依畫面均亮與特徵能量實作抬鼠防呆。
-3. `tog_opm_exports.c`（~400 行）：依 `OpmIf.h` 匯出 37 個 `extern "C"` ABI 函式。
+## 2. 方案 B 已完工（100% 獨立零依賴 `libnavi.dll`，約 69 KB）
+已於 [`c_core/standalone_dll/`](../standalone_dll/) 完整實作並驗證零 OpenCV 單檔獨立 `libnavi.dll`（與原版 37 個純 C 匯出符號 100% 一致，且無須任何 `C:\git` 檔案即可編譯）：
+1. `tog_ae.c`：自研硬體 AE/AG 閉迴路控制器（曝光優先變亮、增益優先變暗、遲滯防抖）。
+2. `tog_lift.c`：自研超暗與光學遠近區抬鼠保護（抬起即鎖定輸出並凍結 CSBC 防止汙染 `B_S`）。
+3. `tog_opm_exports.c`：完整 37 個 `extern "C"` ABI 匯出，支援單檔／分檔 cfg 與選配 `TogDiagLog` 實機診斷探針。
+- 直接執行 [`build_tog_dll.bat`](../../build_tog_dll.bat) 即可產出 `dist_dll\plan_b_standalone\libnavi.dll`（即使電腦沒有 `C:\git` 亦可獨立編譯）。
