@@ -5,8 +5,8 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 C99 交接包 + 全管線 RTL 向量匯出器 + Step 2 ToG 4-bit 玻璃壓測 + 純 C99 `c_core` 引擎 (`0` 差異 Bit-True) + 獨立可優化 `tog_cpi.c` (`auto_iir`) + 方案 A 借殼版 & 方案 B ~70 KB 零 OpenCV 全自主獨立版 `libnavi.dll`（含自研 AE/AG、3-Tier LoD、Run/Sleep1~3 省電、熱切換 API、防失控 Coasting 護欄與 CPI 手感評測台）全數完成（全程 `Overflow = 0`）**。
-- **基準 Commit**：基於 `289dfeb`（本次將自動提交 `tog_power.h/.c`、升級版 `tog_lift.h/.c`、`tog_cpi.h/.c`、`tog_tracker.c`、`tog_bridge.h/.c`、`tog_opm_exports.c`、`bench_cpi_feel.py`、`verify_standalone_dll.py`、`cfg/` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 C99 交接包 + 全管線 RTL 向量匯出器 + Step 2 ToG 4-bit 玻璃壓測 + 純 C99 `c_core` 引擎 (`0` 差異 Bit-True) + 獨立可優化 `tog_cpi.c` (`auto_iir`) + 方案 A/B 雙版 `libnavi.dll`（含自研 AE/AG、3-Tier LoD、Run/Sleep1~3、熱切換 API、防失控 Coasting 護欄、CPI 評測台及飛燕高速落地捕獲 3 方案 `proj1d / pyramid / sparse_probe`）全數完成（全程 `Overflow = 0`）**。
+- **基準 Commit**：基於 `9f697ed`（本次將自動提交 `tog_landing.h/.c`、`test_landing_skating.py`、更新後之 `tog_config/tog_tracker/tog_opm_exports/CMakeLists/cfg/build_tog_dll.bat` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`c_core/`](c_core/) 與 [`c_core/standalone_dll/`](c_core/standalone_dll/)：**100% 獨立零依賴標準 C99 定點核心與方案 B 獨立 `libnavi.dll`**（`tog_ae.c` 自研硬體 AE/AG 回呼、`tog_lift.c` 抬鼠與超暗 CSBC 防汙染保護、`tog_opm_exports.c` 完整 37 個純 C ABI 匯出 + 選配 `TogDiagLog` 實機診斷探針；產出僅 **69 KB**、0 OpenCV、0 `C:\git` 相依）。
   - [`build_tog_dll.bat`](build_tog_dll.bat)：一鍵建置與雙驗證腳本（編譯 `tog_core` + 69 KB 獨立 `libnavi.dll` → 跑 11,000 幀 Bit-True 0 差異驗證 + `verify_standalone_dll.py` 模擬 Mouse App 測試 → 打包 `dist_dll\plan_b_standalone\` 與選配 `dist_dll\plan_a_legacy_hook\`）。
@@ -55,6 +55,7 @@
     - 未修改之舊版 `optmouse-test.exe` 直接載入獨立版 `libnavi.dll` 實測：`Clean Glass` (`2,347` 幀) 與 `Triangle_QCK` (`6,000` 幀) 與方案 A DLL 逐幀輸出 **`max_abs_diff = 0`（100% 位元相等）**。
     - `verify_standalone_dll.py`（ctypes 模擬真實 Mouse App）：驗證曝光優先變亮（`expo 48->50` 後才升 `gain 0->4`）、增益優先變暗（`gain 4->0` 後才降 `expo 50->22`）、超暗與 3-Tier LoD 抬鼠、`Run -> Sleep1 -> Sleep2 -> Sleep3 -> Run` 狀態轉換與喚醒、`opm_set_cpi / opm_set_surface_filter_mode / opm_set_interpolation_mode` 熱切換全數 PASS（`Overflow = 0`）。
     - `bench_cpi_feel.py`（`Clean Glass 0.5in 1ips`, `400~8000 CPI` 跨 20× 縮放實測）：物理半徑 `FitR` 恆定 `11.880~11.883 mm`（0 累積漂移）、300 幀靜止 `StillDrift = 0 counts`；`auto_iir` 相較 `ratio_q16` 於 `400 CPI` 零延遲（`3.630`），於 `1600 / 3200 / 8000 CPI` 將高頻抖動 `NormJitter` 分別大幅壓低 **`-30% (1.089->0.764)` / `-60% (0.848->0.339)` / `-74.4% (0.750->0.192)`** 且 `E_close` 同步微幅改善。
+    - `test_landing_skating.py`（電競飛燕高速落地 `Lift -> Land` A/B 實測，迴避 PixArt US 9,684,384 B2 拼貼 `3×3` 專利，全程 `Overflow = 0`）：關閉 (`off`) 於 `25~54 ips` 全部失鎖（誤差 `5.31~11.66 px/f`）；**方案 2 (`pyramid`)** 全 5 組均僅 **`2 幀` (`0.5 ms @4kHz`)** 精準鎖定（誤差 `0.000~0.065 px`、`27.9~34.2 µs/f`）；**方案 1 (`proj1d`)** 全 5 組 **`2~4 幀`** 精準鎖定；**方案 3 (`sparse_probe`, 嚴格 `<= 9` 次/幀)** 全 5 組通過（水平 `8~11 幀`，極端斜向 `(9,-7)` 需 `45 幀`）。
 - **2602 對照組（`box2_saddle3` 4-bit>>5, 無 corner, 3 LB）5 向次像素 A/B（`14_MousePad_NG` / `13_MousePad_NG`, `S26` 溢位檢查全程 `Overflow = 0`, `CorrReqBits = S16`）**：
   - **`optnavi_3x3`（2601 舊法）與 `Tier 1 (parabolic_1d_proj, 0 乘法)`**：均**無法消除方波凹凸鋸齒**（`14` 號 `std_dd = 0.0837 / 0.0777`、`13` 號 `0.1060 / 0.0971`，與 Full 2D 誤差達 `1.65 ~ 6.05 px`），證實 2D 交叉項 $a_5$ 是抹平方波的關鍵。
   - **`Tier 2 (parabolic_2d_approx, 2 步 Gauss-Seidel, 4 小乘, 中間值 S10)`**：方波徹底抑制且高頻抖動微幅優於 Tier 3（`14` 號 `std_dd = 0.0428`, `Diff vs Full 2D = 0.2022 px`；`13` 號 `std_dd = 0.0457`, `Diff = 0.7017 px`）。

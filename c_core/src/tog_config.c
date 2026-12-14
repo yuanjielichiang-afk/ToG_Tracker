@@ -111,6 +111,12 @@ void tog_config_set_defaults(TogConfig *cfg) {
     cfg->invert_axis_x            = 1;
     cfg->invert_axis_y            = 1;
     cfg->swap_axis_xy             = 0;
+
+    cfg->landing_pred_mode        = TOG_LANDING_OFF;
+    cfg->landing_max_range        = 14;
+    cfg->landing_confirm_frames   = 2;
+    cfg->landing_sim_thd_q6       = 20;
+    cfg->landing_max_frames       = 24;
 }
 
 bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
@@ -263,6 +269,19 @@ bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
             cfg->invert_axis_y = atoi(tok);
         } else if (strcmp(key, "SwapAxisXY") == 0) {
             cfg->swap_axis_xy = atoi(tok);
+        } else if (strcmp(key, "LandingPredMode") == 0) {
+            if (streq_ci(tok, "off") || strcmp(tok, "0") == 0)              cfg->landing_pred_mode = TOG_LANDING_OFF;
+            else if (streq_ci(tok, "proj1d") || strcmp(tok, "1") == 0)      cfg->landing_pred_mode = TOG_LANDING_PROJ1D;
+            else if (streq_ci(tok, "pyramid") || strcmp(tok, "2") == 0)     cfg->landing_pred_mode = TOG_LANDING_PYRAMID;
+            else if (streq_ci(tok, "sparse_probe") || strcmp(tok, "3") == 0) cfg->landing_pred_mode = TOG_LANDING_SPARSE_PROBE;
+        } else if (strcmp(key, "LandingMaxRange") == 0) {
+            cfg->landing_max_range = atoi(tok);
+        } else if (strcmp(key, "LandingConfirmFrames") == 0) {
+            cfg->landing_confirm_frames = atoi(tok);
+        } else if (strcmp(key, "LandingSimThdQ6") == 0) {
+            cfg->landing_sim_thd_q6 = atoi(tok);
+        } else if (strcmp(key, "LandingMaxFrames") == 0) {
+            cfg->landing_max_frames = atoi(tok);
         }
     }
 

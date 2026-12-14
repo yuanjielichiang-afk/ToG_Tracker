@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "tog_config.h"
+#include "tog_landing.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -173,6 +174,9 @@ typedef struct {
 
     /* Stage 6 output post-processor */
     TogPostProc post_proc;
+
+    /* High-speed landing velocity acquisition (Skating guard, switchable Plan 1/2/3) */
+    TogLandingAcq landing;
 
     /* Diagnostics & overflow counters */
     uint32_t frames;

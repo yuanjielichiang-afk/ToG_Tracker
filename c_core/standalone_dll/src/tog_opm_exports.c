@@ -646,6 +646,11 @@ TOG_OPM_API bool opm_get_stats(OpmHandler *h, OpmIntStat *intStat, OpmUsrStat *u
         intStat->dbgMsg[3]      = h->last_out.is_coasting ? 1 : 0;
         intStat->dbgMsg[4]      = h->last_out.ae_scale_q8;
         intStat->dbgMsg[5]      = (int)h->last_out.overflow_count;
+        intStat->dbgMsg[6]      = (int)h->bridge.tracker.landing.state;
+        intStat->dbgMsg[7]      = (int)h->bridge.tracker.landing.total_locks;
+        intStat->dbgMsg[8]      = h->bridge.tracker.landing.last_lock_frames;
+        intStat->dbgMsg[9]      = h->bridge.tracker.landing.last_lock_vx;
+        intStat->dbgMsg[10]     = h->bridge.tracker.landing.last_lock_vy;
     }
     if (usrStat) {
         memset(usrStat, 0, sizeof(*usrStat));

@@ -73,6 +73,13 @@ typedef enum {
     TOG_CPI_MODE_AUTO_IIR   = 3  /* CPI-adaptive IIR (0 shift <800, >>1 <2400, >>2 >=2400, 0 drift) */
 } TogCpiScalingMode;
 
+typedef enum {
+    TOG_LANDING_OFF          = 0, /* Disabled (default; bit-exact with offline Python) */
+    TOG_LANDING_PROJ1D       = 1, /* Plan 1: Dual-axis 1D projection + Top-2x2 2D verify */
+    TOG_LANDING_PYRAMID      = 2, /* Plan 2: 2x2 raw downsampled pyramid + 3x3 refine */
+    TOG_LANDING_SPARSE_PROBE = 3  /* Plan 3: Cross-frame history + spiral probe (<=9 evals/f) */
+} TogLandingMode;
+
 typedef struct {
     /* 0. Mode & FPN */
     TogFpnMode        fpn_mode;
@@ -140,6 +147,13 @@ typedef struct {
     int32_t           invert_axis_x;          /* 0=normal, 1=negate dx */
     int32_t           invert_axis_y;          /* 0=normal, 1=negate dy */
     int32_t           swap_axis_xy;           /* 0=normal, 1=swap x/y */
+
+    /* 8. High-Speed Landing Velocity Acquisition (Gaming Skating Guard) */
+    TogLandingMode    landing_pred_mode;      /* 0=off, 1=proj1d, 2=pyramid, 3=sparse_probe */
+    int32_t           landing_max_range;      /* max search radius in px (default 14) */
+    int32_t           landing_confirm_frames; /* consecutive consistent frames (default 2) */
+    int32_t           landing_sim_thd_q6;     /* similarity threshold in Q.6 (default 20) */
+    int32_t           landing_max_frames;     /* timeout frames before fallback (default 24) */
 } TogConfig;
 
 /* Initialize TogConfig with verified ToG defaults (safe for live online testing). */

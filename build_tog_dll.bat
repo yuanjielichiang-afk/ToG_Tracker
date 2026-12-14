@@ -30,6 +30,8 @@ python "%CCORE_DIR%\test\verify_bittrue.py"
 if errorlevel 1 goto :fail
 python "%CCORE_DIR%\test\verify_standalone_dll.py"
 if errorlevel 1 goto :fail
+python "%CCORE_DIR%\test\test_landing_skating.py"
+if errorlevel 1 goto :fail
 
 echo.
 echo [3/4] Staging Plan B Standalone Zero-OpenCV package...

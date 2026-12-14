@@ -18,6 +18,7 @@ set(TOG_CORE_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tog_filters.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tog_subpel.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tog_postproc.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/tog_landing.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tog_tracker.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tog_cpi.c
     ${CMAKE_CURRENT_SOURCE_DIR}/src/tog_bridge.c
@@ -25,6 +26,7 @@ set(TOG_CORE_SRCS
 
 set(TOG_CORE_HDRS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/tog_config.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/tog_landing.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/tog_tracker.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/tog_cpi.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/tog_bridge.h

@@ -953,6 +953,13 @@ void tog_tracker_init(
     reset_csbc_scan_state(t);
     update_csbc_thresholds(t, t->csbc_bs00_q8);
     tog_postproc_init(&t->post_proc, &t->cfg);
+    tog_landing_init(&t->landing, &t->cfg);
+    /* Ensure velocity clamp accommodates acquired high-speed landing velocity */
+    if (t->cfg.landing_pred_mode != TOG_LANDING_OFF) {
+        int32_t min_phys_q8 = (t->landing.max_range + 2) << 8;
+        if (t->cfg.max_phys_v_q8 < min_phys_q8) t->cfg.max_phys_v_q8 = min_phys_q8;
+        if (t->cfg.max_accel_q8 < min_phys_q8)  t->cfg.max_accel_q8  = min_phys_q8;
+    }
 
     if (t->cfg.surface_mode == TOG_SURFACE_AUTO) {
         apply_surface_profile(t, t->cfg.initial_surface);
@@ -977,6 +984,8 @@ void tog_tracker_init(
 }
 
 void tog_tracker_on_lift_land(TogTracker *t) {
+    /* Capture pre-lift velocity & arm landing acquisition before clearing velocity */
+    tog_landing_on_lift(&t->landing, t->vx_q8, t->vy_q8);
     t->has_ref           = false;
     t->ref_idx           = -1;
     t->ref_bg_level      = 0;
@@ -1077,6 +1086,13 @@ bool tog_tracker_step(
         t->has_ref      = true;
         t->ref_idx      = frame_idx;
         t->ref_bg_level = t->cur_bg_level;
+        if (t->landing.mode != TOG_LANDING_OFF && t->landing.state == TOG_LAND_ARMED) {
+            t->landing.state = TOG_LAND_ACQUIRING;
+            t->landing.total_triggers++;
+            if (t->landing.mode == TOG_LANDING_PYRAMID) {
+                tog_landing_save_raw(&t->landing, raw_ptr, roi_w, roi_h, raw_stride);
+            }
+        }
         if (t->has_bs_table &&
             t->cfg.online_csbc_mode != TOG_ONLINE_CSBC_COLD &&
             t->cfg.online_csbc_mode != TOG_ONLINE_CSBC_ZERO_ANCHOR_COLD &&
@@ -1091,6 +1107,38 @@ bool tog_tracker_step(
             refresh_csbc_anchor(t, t->cur_feat, frame_idx, 0, false);
         }
         fill_zero_step_result(t, frame_idx, false, out_res);
+        return true;
+    }
+
+    /* High-speed landing velocity acquisition (Skating guard: Plan 1/2/3) */
+    if (t->landing.mode != TOG_LANDING_OFF && t->landing.state == TOG_LAND_ACQUIRING) {
+        int32_t locked_vx_q8 = 0, locked_vy_q8 = 0;
+        bool timed_out = false;
+        bool locked = tog_landing_step(
+            &t->landing, raw_ptr, roi_w, roi_h, raw_stride,
+            t->ref_feat, t->cur_feat, fw, fh,
+            t->has_bs_table, t->csbc_max_lag,
+            (TogEvalCovFn)eval_cov_fixed_q8, t,
+            &locked_vx_q8, &locked_vy_q8, &timed_out);
+
+        /* Always refresh ref_feat every frame during acquisition so large inter-frame shifts stay in bounds */
+        memcpy(t->ref_feat, t->cur_feat, feat_bytes);
+        t->ref_idx      = frame_idx;
+        t->ref_bg_level = t->cur_bg_level;
+        t->last_dx_q8   = 0;
+        t->last_dy_q8   = 0;
+        if (t->landing.mode == TOG_LANDING_PYRAMID && !locked && !timed_out) {
+            tog_landing_save_raw(&t->landing, raw_ptr, roi_w, roi_h, raw_stride);
+        }
+        if (locked) {
+            /* Seed tracker predictor so the very next frame's 3x3 window centers right on true motion! */
+            t->vx_q8 = locked_vx_q8;
+            t->vy_q8 = locked_vy_q8;
+        } else if (timed_out) {
+            t->vx_q8 = 0;
+            t->vy_q8 = 0;
+        }
+        fill_zero_step_result(t, frame_idx, true, out_res);
         return true;
     }
 
