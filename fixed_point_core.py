@@ -496,8 +496,8 @@ def subpel_parabolic_2d_fixed(patch_int, subpel_bit=5, return_meta=False, bw_out
       數學公式對應 (浮點最小平方法係數全部同乘 12 免除 /6 與 /4)：
         - a1..a4 原為 /6 -> *2；a5 原為 /4 -> *3；駐點方程 2*a3*x + a5*y = -a1, a5*x + 2*a4*y = -a2
         - 對應線性係數 d_x = -2*a3_fixed, d_y = -2*a4_fixed，故 det = 4*a3*a4 - a5^2
-      位寬規格 (輸入 patch_int 為 N-bit 有號數)：
-        - 原始係數最壞位寬: a1/a2/a5 為 S(N+4), a3/a4 為 S(N+5) (d_x/d_y 為 S(N+6))
+      位寬規格 (輸入 patch_int 為 P-bit 有號數)：
+        - 原始係數最壞位寬: a1/a2/a5 為 S(P+4), a3/a4 為 S(P+5) (d_x/d_y 為 S(P+6))
         - 經 CLZ 動態右移 sh = max(0, bit_length(m) - 12) 統一壓進 S13 ([-4095, +4095]) -> det/num 嚴格落於 S28
         - 最終輸出: Q.5 ([-16, +16] = S6: 1s+0i+5f，單位 1/32 px)
     回傳:
@@ -582,9 +582,9 @@ def _extract_parabolic_linear_sys(z):
         - d_x = -2 * a3_fixed = 4 * sum(2*z[:,1] - z[:,2] - z[:,0])  (>0 表 X 軸凹向下)
         - d_y = -2 * a4_fixed = 4 * sum(2*z[1,:] - z[2,:] - z[0,:])  (>0 表 Y 軸凹向下)
         - a5 = 3 * (z[2,2] - z[2,0] - z[0,2] + z[0,0])
-      位寬規格 (當輸入 patch_int 為 N-bit 有號數):
-        - a1 / a2 / a5 最壞位寬: S(N+4)
-        - d_x / d_y 最壞位寬   : S(N+6)
+      位寬規格 (當輸入 patch_int 為 P-bit 有號數):
+        - a1 / a2 / a5 最壞位寬: S(P+4)
+        - d_x / d_y 最壞位寬   : S(P+6)
     """
     a1 = (int(z[0, 2]) - int(z[0, 0]) + int(z[1, 2]) - int(z[1, 0]) + int(z[2, 2]) - int(z[2, 0])) << 1  # S(P+4) | exact 0-mul
     a2 = (int(z[2, 0]) - int(z[0, 0]) + int(z[2, 1]) - int(z[0, 1]) + int(z[2, 2]) - int(z[0, 2])) << 1  # S(P+4) | exact 0-mul
@@ -994,25 +994,37 @@ class FixedPointTracker:
             H, W = (40, 40) if P_in >= 10 else (36, 36)
 
         bt = str(self.bandpass_type).lower()
-        if bt == 'corner3x3' or (self.use_corner_filter and not self.use_bandpass_filter and bt == 'none'):
+        # SurfaceMode=auto 時共用同一組矽智財匯流排，依雙路徑最大可能位寬 (glass 8b bandpass3x7 + CSBC) 配置規格，避免 desk(4b)->glass(8b) 切換假溢位
+        if self.surface_mode == 'auto':
+            W_f, H_f = max(8, W - 2), max(8, H - 2)
+            filt_bits, filt_formula = P_in + 9, "S(P_in+9) [auto]"
+            N = max(8, int(self.feat_bits))
+            has_csbc = True
+        elif bt == 'corner3x3' or (self.use_corner_filter and not self.use_bandpass_filter and bt == 'none'):
             W_f, H_f = max(8, W - 2), max(8, H - 2)
             filt_bits, filt_formula = P_in + 2, "S(P_in+2)"
+            N = int(self.feat_bits)
+            has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
         elif bt == 'box2_saddle3':
             W_f, H_f = max(8, W - 3), max(8, H - 3)
             filt_bits, filt_formula = P_in + 4, "S(P_in+4)"
+            N = int(self.feat_bits)
+            has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
         elif bt == 'optnavi_ctrl':
             W_f, H_f = max(8, W - 5), max(8, H - 5)
             filt_bits, filt_formula = P_in + 6, "S(P_in+6)"
+            N = int(self.feat_bits)
+            has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
         else:
             W_f, H_f = max(8, W - 6), max(8, H - 2)
             filt_bits, filt_formula = P_in + 9, "S(P_in+9)"
+            N = int(self.feat_bits)
+            has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
 
-        N = int(self.feat_bits)
         lim = (1 << (N - 1)) - 1
         B_wh = (W * H - 1).bit_length() if (W * H) > 1 else 1
         B_A = (W_f * H_f - 1).bit_length() if (W_f * H_f) > 1 else 1
         B_H = (H_f - 1).bit_length() if H_f > 1 else 1
-        has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
 
         if not has_csbc:
             P = 2 * N + 7
@@ -1233,6 +1245,8 @@ class FixedPointTracker:
         if hasattr(self, 'fp_stats'):
             self.fp_stats['feature_bits'] = self.feat_bits
             self.fp_stats['feature_shift'] = self.feat_shift
+        if hasattr(self, '_bw_specs') and self._bw_specs:
+            self._init_bitwidth_specs()
 
     def _update_csbc_thresholds(self, bs00_q8):
         """以純整數依當前有效 B_S(0,0) 更新 CSBC 滑行與 Keyframe 門檻"""

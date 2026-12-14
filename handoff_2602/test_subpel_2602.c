@@ -1,0 +1,132 @@
+/*
+ * ==============================================================================
+ * 2602 C99 Bit-Exact Golden Vector Verifier
+ * ==============================================================================
+ * Reads subpel_golden_vectors.csv (2,000 vectors) and verifies 100% bit-exact
+ * match against Python fixed_point_core.py for:
+ *   - extract_parabolic_linear_sys (a1, a2, d_x, d_y, a5)
+ *   - frac_div_sat1_round (x0_q6, y0_q6, kx_q6, ky_q6)
+ *   - subpel_parabolic_2d_decomp_fixed (CLAMP_Q6_63=0 or 1)
+ *   - subpel_parabolic_2d_approx_fixed (CLAMP_Q6_63=0 or 1)
+ *   - subpel_parabolic_2d_clz_fixed
+ *
+ * Build examples:
+ *   GCC/Clang: gcc -std=c99 -O2 -Wall -Wextra -DCLAMP_Q6_63=0 test_subpel_2602.c subpel_2602_ref.c -o test_subpel_2602
+ *   MSVC     : cl /std:c11 /O2 /W4 /DCLAMP_Q6_63=0 test_subpel_2602.c subpel_2602_ref.c
+ * ==============================================================================
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "subpel_2602_ref.h"
+
+int main(int argc, char **argv) {
+    const char *csv_path = (argc > 1) ? argv[1] : "subpel_golden_vectors.csv";
+    FILE *fp = fopen(csv_path, "r");
+    if (!fp) {
+        fprintf(stderr, "[ERROR] Cannot open %s\n", csv_path);
+        return 1;
+    }
+
+    char line[1024];
+    if (!fgets(line, sizeof(line), fp)) {
+        fprintf(stderr, "[ERROR] Empty CSV file\n");
+        fclose(fp);
+        return 1;
+    }
+
+    int total = 0;
+    int mismatches = 0;
+
+    while (fgets(line, sizeof(line), fp)) {
+        if (line[0] == '\0' || line[0] == '\n' || line[0] == '\r') {
+            continue;
+        }
+        int id = 0;
+        char ctype[64];
+        long long z_ll[9];
+        long long exp_a1, exp_a2, exp_dx, exp_dy, exp_a5;
+        int exp_x0, exp_y0, exp_kx, exp_ky;
+        int d_dx, d_dy, d_fb;
+        int d63_dx, d63_dy, d63_fb;
+        int a_dx, a_dy, a_fb;
+        int a63_dx, a63_dy, a63_fb;
+        int c_dx, c_dy, c_fb;
+
+        int n = sscanf(
+            line,
+            "%d,%63[^,],"
+            "%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,"
+            "%lld,%lld,%lld,%lld,%lld,"
+            "%d,%d,%d,%d,"
+            "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+            &id, ctype,
+            &z_ll[0], &z_ll[1], &z_ll[2],
+            &z_ll[3], &z_ll[4], &z_ll[5],
+            &z_ll[6], &z_ll[7], &z_ll[8],
+            &exp_a1, &exp_a2, &exp_dx, &exp_dy, &exp_a5,
+            &exp_x0, &exp_y0, &exp_kx, &exp_ky,
+            &d_dx, &d_dy, &d_fb,
+            &d63_dx, &d63_dy, &d63_fb,
+            &a_dx, &a_dy, &a_fb,
+            &a63_dx, &a63_dy, &a63_fb,
+            &c_dx, &c_dy, &c_fb
+        );
+        if (n != 35) {
+            fprintf(stderr, "[ERROR] Malformed row at line %d (parsed %d fields)\n", total + 2, n);
+            fclose(fp);
+            return 2;
+        }
+
+        int64_t z[9];
+        for (int k = 0; k < 9; ++k) z[k] = (int64_t)z_ll[k];
+
+        ParabolicLinearSys sys;
+        extract_parabolic_linear_sys(z, &sys);
+        int32_t x0 = (sys.d_x > 0) ? frac_div_sat1_round(sys.a1, sys.d_x, 6) : 0;
+        int32_t y0 = (sys.d_y > 0) ? frac_div_sat1_round(sys.a2, sys.d_y, 6) : 0;
+        int32_t kx = (sys.d_x > 0) ? frac_div_sat1_round(sys.a5, sys.d_x, 6) : 0;
+        int32_t ky = (sys.d_y > 0) ? frac_div_sat1_round(sys.a5, sys.d_y, 6) : 0;
+
+        SubpelResult rd = subpel_parabolic_2d_decomp_fixed(z, 5);
+        SubpelResult ra = subpel_parabolic_2d_approx_fixed(z, 5);
+        SubpelResult rc = subpel_parabolic_2d_clz_fixed(z, 5);
+
+#if CLAMP_Q6_63
+        int ed_dx = d63_dx, ed_dy = d63_dy, ed_fb = d63_fb;
+        int ea_dx = a63_dx, ea_dy = a63_dy, ea_fb = a63_fb;
+#else
+        int ed_dx = d_dx, ed_dy = d_dy, ed_fb = d_fb;
+        int ea_dx = a_dx, ea_dy = a_dy, ea_fb = a_fb;
+#endif
+
+        bool ok =
+            (sys.a1 == (int64_t)exp_a1 && sys.a2 == (int64_t)exp_a2 &&
+             sys.d_x == (int64_t)exp_dx && sys.d_y == (int64_t)exp_dy &&
+             sys.a5 == (int64_t)exp_a5) &&
+            (x0 == exp_x0 && y0 == exp_y0 && kx == exp_kx && ky == exp_ky) &&
+            (rd.dx_q == ed_dx && rd.dy_q == ed_dy && (int)rd.used_fallback_1d == ed_fb) &&
+            (ra.dx_q == ea_dx && ra.dy_q == ea_dy && (int)ra.used_fallback_1d == ea_fb) &&
+            (rc.dx_q == c_dx && rc.dy_q == c_dy && (int)rc.used_fallback_1d == c_fb);
+
+        if (!ok) {
+            if (mismatches < 10) {
+                fprintf(stderr,
+                    "[MISMATCH] id=%d (%s) | decomp=(%d,%d,%d) vs (%d,%d,%d) | approx=(%d,%d,%d) vs (%d,%d,%d) | clz=(%d,%d,%d) vs (%d,%d,%d)\n",
+                    id, ctype,
+                    rd.dx_q, rd.dy_q, (int)rd.used_fallback_1d, ed_dx, ed_dy, ed_fb,
+                    ra.dx_q, ra.dy_q, (int)ra.used_fallback_1d, ea_dx, ea_dy, ea_fb,
+                    rc.dx_q, rc.dy_q, (int)rc.used_fallback_1d, c_dx, c_dy, c_fb
+                );
+            }
+            mismatches++;
+        }
+        total++;
+    }
+
+    fclose(fp);
+    printf("[C99 VERIFY | CLAMP_Q6_63=%d] Checked %d vectors -> Mismatches = %d (%s)\n",
+           CLAMP_Q6_63, total, mismatches, (mismatches == 0) ? "100% BIT-EXACT PASS" : "FAIL");
+    return (mismatches == 0) ? 0 : 1;
+}

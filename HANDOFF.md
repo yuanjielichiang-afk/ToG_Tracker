@@ -5,14 +5,15 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 對照組 (`box2_saddle3` 4-bit + 三階梯次像素) + Part A/B 物理假說消融實驗 + 全 Pipeline 參數化位寬規格總表與動態位寬體檢器 (`get_bitwidth_report()`, 16 節點 100% 位元等價 `0 Overflow`) 全數驗證通過**。
-- **基準 Commit**：基於 `f4d3a8f`（本次將自動提交 `fixed_point_core.py`、`run_normal_mode.py`、`cfg/tog_tracker.cfg` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 對照組 + 全 Pipeline 參數化位寬規格與動態位寬體檢器 + 2602 次像素 C99 交接包（`handoff_2602/`, 2,000 筆向量 MSVC `/W4` 編譯實測 100% Bit-Exact PASS, `0` 差異）全數驗證通過**。
+- **基準 Commit**：基於 `bce4cdb`（本次將自動提交 `fixed_point_core.py`、`run_normal_mode.py`、`verify_subpel_clamp63_and_vectors.py`、`handoff_2602/*` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`AGENTS.md`](AGENTS.md) 與 [`.agents/skills/tog-handoff/SKILL.md`](.agents/skills/tog-handoff/SKILL.md)：常駐開發／彙報規則，及驗證改善後自動更新 Handoff + 推送 GitHub 的標準流程。
   - [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：唯一權威可調輸入設定檔（維持既有 Key 相容；檔頭已註明衍生位寬詳見 `fixed_point_core.py`）。
-  - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型與**唯一位寬規格來源（Single Source of Truth）**（檔頭含 Stage 0~6 參數化「表 A：Storage/Memory Buffers」與「表 B：Datapath Wires/Accumulators」；關鍵函式已補齊統一單行位寬註解；內建 `get_bitwidth_report()` / `format_bitwidth_report()` 動態體檢 16 個管線節點之 `spec_bits / measured_max_abs / used_bits / margin_bits / ovf_count`）。
+  - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型與唯一位寬規格來源（`SurfaceMode=auto` 已同步依最大可能位寬 `glass 8b` 配置避免切換假溢位；次像素 docstring 統一採 `P-bit` 標示）。
   - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（核心函式定名：`k_box2_saddle3`、`apply_feature_filter`、`eval_corr_cov`、`parabolic_1d`；`remove_fpn` 與 `normalize_frame_gain` 已解耦）。
-  - [`run_normal_mode.py`](run_normal_mode.py)：`--numeric-mode fixed` 自動將 `tracker.get_bitwidth_report()` 寫入 `run_meta.json` 並於終端機印出精簡位寬體檢表；補齊 `--csbc-seed` 與 `fpn_mode='full'` 統一套用 `crop_roi`；`fixed` 模式 `csbc_mem_bytes` 對齊 `123 B` (`41 × S24`)。
+  - [`run_normal_mode.py`](run_normal_mode.py)：`bitwidth_report` 固定寫入 `run_meta.json`，終端機預設靜音（僅超限警示，加 `--bw-report` 才印出完整體檢表）；CLI help 字串已同步更新。
+  - [`handoff_2602/`](handoff_2602/)：2602 C-model 零外部相依標準 C99 交接大禮包（`subpel_2602_ref.h`、`subpel_2602_ref.c`、`test_subpel_2602.c`、`subpel_golden_vectors.csv` 共 2,000 筆向量，含 `CLAMP_Q6_63=0/1` 雙模式實測 `0` 差異）。
   - [`verify_filter_csbc_hypotheses.py`](verify_filter_csbc_hypotheses.py)：Part B 獨立物理假說驗證腳本（Exp 0~3，結果輸出至 `ablation_output/filter_csbc_study/`）。
   - [`run_ablation.bat`](run_ablation.bat)：一鍵執行 `fpn / filter / numeric / stagec / coast / postproc / surface / all` 七大軸線消融實驗（固定輸出至 `ablation_output\`）。
 
@@ -38,7 +39,8 @@
 - **2602 對照組（`box2_saddle3` 4-bit>>5, 無 corner, 3 LB）5 向次像素 A/B（`14_MousePad_NG` / `13_MousePad_NG`, `S26` 溢位檢查全程 `Overflow = 0`, `CorrReqBits = S16`）**：
   - **`optnavi_3x3`（2601 舊法）與 `Tier 1 (parabolic_1d_proj, 0 乘法)`**：均**無法消除方波凹凸鋸齒**（`14` 號 `std_dd = 0.0837 / 0.0777`、`13` 號 `0.1060 / 0.0971`，與 Full 2D 誤差達 `1.65 ~ 6.05 px`），證實 2D 交叉項 $a_5$ 是抹平方波的關鍵。
   - **`Tier 2 (parabolic_2d_approx, 2 步 Gauss-Seidel, 4 小乘, 中間值 S10)`**：方波徹底抑制且高頻抖動微幅優於 Tier 3（`14` 號 `std_dd = 0.0428`, `Diff vs Full 2D = 0.2022 px`；`13` 號 `std_dd = 0.0457`, `Diff = 0.7017 px`）。
-  - **`Tier 3 (parabolic_2d_decomp, 3 次 S8 8×8 乘 / 加 ±63 夾限可縮為 S7 7×7 乘)`**：**與 Full 2D 貼合度最高**（`14` 號 `std_dd = 0.0431, Diff = 0.0510 px`、`13` 號 `std_dd = 0.0483, Diff = 0.1253 px`、`Clean_1.0ips` `Glb = 18.80 vs 18.75 px`，`MaxDet <= 4,096`）。
+  - **`Tier 3 (parabolic_2d_decomp, 3 次 S8 8×8 乘 / 加 ±63 夾限可縮為 S7 7×7 乘或 6-cycle 0 乘法)`**：**與 Full 2D 貼合度最高**（`14` 號 `std_dd = 0.0431, Diff = 0.0510 px`、`13` 號 `std_dd = 0.0483, Diff = 0.1253 px`、`Clean_1.0ips` `Glb = 18.80 vs 18.75 px`，`MaxDet <= 4,096`）。
+  - **`±63` 夾限 (`S7 7×7`) 與 6-cycle 0 乘法 A/B 實測（`14_NG` / `13_NG` / `Clean_1.0ips-1`, 62,347 幀 `Overflow = 0`）**：`(A) S8 無夾限` vs `(B) S7 ±63 夾限` vs `(C) 6-cycle 移位加 0 乘法` 軌跡精度 **4 位小數完全相同**（`Clean_1.0ips` `Glb=18.80 px`、`MaxQ6: 64 -> 63`，保證 `den_q12 >= 127 > 0`），且 `(B)` 與 `(C)` **100% 位元相等（0 差異）**。`handoff_2602/` C99 參考實作經 MSVC `/W4` 編譯驗證 `CLAMP_Q6_63=0` 與 `=1` 皆為 **2,000 / 2,000 筆 0 差異 PASS**。
 - **濾波器與 CSBC 物理假說消融實驗（Part B Exp 1~3，全程 `Overflow = 0`）**：
   - **Exp 1（`corner` 消方波 vs `3×7` 微幅波浪根因，`14`/`13` 白鼠墊 `40×40`, `fpn=none`）**：
     - `box2_saddle3` 造成極強斜向耦合 `|a5|/sqrt(d_x*d_y) = 0.514 / 0.612`；加上 4 方向 `corner`（`optnavi_ctrl`）將耦合度壓低 **6×~7.5×** 至 `0.087 / 0.081`；而 `box2_saddle3 + parabolic_2d_decomp` 雖維持 `0.513 / 0.613`，但以數學直接解 $a_5$ 使 `std_dd` 降至 `0.0431 / 0.0483`（優於 `optnavi_ctrl + optnavi_3x3` 的 `0.0620 / 0.0670`）。

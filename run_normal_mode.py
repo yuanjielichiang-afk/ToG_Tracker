@@ -353,7 +353,7 @@ def main():
     parser.add_argument("--tag", default=None, help="輸出目錄自訂標籤後綴 (例如: csbc, nofpn, bp3x7)")
     parser.add_argument("--fpn", default=None, help="指定 FPN 模型路徑 (.raw 檔；若指定則自動切換為 full 模式)")
     parser.add_argument("--fpn-mode", default="csbc", choices=["csbc", "none", "full"],
-                        help="背景雜訊抑制模式: csbc=無影像FPN互相關純量扣除(預設,僅82B省93.7%%面積), none=極致0-Byte純濾波, full=傳統整張FPN影像(1296B)")
+                        help="背景雜訊抑制模式: csbc=無影像FPN互相關純量扣除(預設,fixed為41xS24=123B省90.5%%面積), none=極致0-Byte純濾波, full=傳統整張FPN影像(1296B)")
     parser.add_argument("--radius", "-r", type=int, default=None, help="搜尋半徑 (預設: 36x36/40x40 ROI 為 1)")
     parser.add_argument("--plot", action="store_true", default=True, help="是否生成 2D 軌跡折線圖 (預設開啟)")
     parser.add_argument("--filter", default="bandpass3x7", 
@@ -387,7 +387,7 @@ def main():
                         help="定點數前處理對稱右移位元數 (預設: bandpass3x7 為 >>5, corner3x3 為 >>2)")
     parser.add_argument("--fixed-subpixel", default="parabolic_2d",
                         choices=["parabolic_2d", "parabolic_2d_decomp", "parabolic_2d_approx", "parabolic_1d_proj", "optnavi_3x3"],
-                        help="定點數無除法次像素演算法 (parabolic_2d=CLZ S13 13x13, parabolic_2d_decomp=先除後乘精確2D 7x7, parabolic_2d_approx=1步近似2D, parabolic_1d_proj=3x3投影1D 0乘法, optnavi_3x3)")
+                        help="定點數無除法次像素演算法 (parabolic_2d=CLZ S13 13x13, parabolic_2d_decomp=先除後乘精確2D S8 8x8/可選±63縮S7 7x7, parabolic_2d_approx=2步Gauss-Seidel近似2D, parabolic_1d_proj=3x3投影1D 0乘法, optnavi_3x3)")
     parser.add_argument("--ae-scalar", default="none", choices=["none", "raw_sum"],
                         help="Stage C 零像素增益 AE 純量 B_S 連動模式 (none=關閉, raw_sum=複用AE總和純量縮放B_S與門檻)")
     parser.add_argument("--csbc-online", default="off", choices=["off", "adapt", "cold", "zero_anchor_cold"],
@@ -406,6 +406,8 @@ def main():
                         help="輸出換向遲滯門檻 (Q.8 格式, 預設 32 = 2/16 px)")
     parser.add_argument("--no-timestamp", action="store_true", default=False,
                         help="停用時間戳記子目錄，固定覆寫寫入 runs/latest_<config>/")
+    parser.add_argument("--bw-report", action="store_true", default=False,
+                        help="在終端機印出完整全 Pipeline 動態位寬體檢表 (預設僅寫入 run_meta.json，有超限才警示)")
 
     cfg_dict = {}
     if pre_args.cfg:
@@ -1038,8 +1040,11 @@ def main():
         print(f"  Coast Sharp防呆統計: sharp_thd={fp_stats['coast_sharp_thd_q8']}, exit_cnt={fp_stats['coast_exit_cnt']}, sharp_rej={fp_stats['coast_sharp_rejects']}, exit_hold={fp_stats['coast_exit_holds']}")
         print(f"  Output 後處理統計 : sup_jtr={fp_stats['sup_jtr_mode']} (supp={fp_stats['jtr_suppressed_frames']}), hyster={fp_stats['hyster_mode']} (held={fp_stats['hyster_held_frames']}), rev_glitch={fp_stats['reversal_glitches_before']}->{fp_stats['reversal_glitches_after']}")
         if bw_report is not None:
-            print("-" * 75)
-            print(tracker.format_bitwidth_report())
+            if args.bw_report:
+                print("-" * 75)
+                print(tracker.format_bitwidth_report())
+            elif bw_report['total_ovf_count'] > 0:
+                print(f"  [警告] Bit-Width 體檢發現 {bw_report['total_ovf_count']} 次理論位寬超限 (詳見 run_meta.json 或加 --bw-report 檢視)")
     print("=" * 75 + "\n")
 
 if __name__ == '__main__':
