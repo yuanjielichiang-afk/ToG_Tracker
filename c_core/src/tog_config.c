@@ -71,6 +71,7 @@ void tog_config_set_defaults(TogConfig *cfg) {
     cfg->max_phys_v_q8            = 4 * 256;
     cfg->max_accel_q8             = 4 * 256;
     cfg->coast_decay_interval     = 0;
+    cfg->max_coast_frames         = 0;
     cfg->coast_sharp_thd_q8       = 128;
     cfg->coast_exit_count         = 1;
     cfg->keyframe_dist_q8         = 640; /* 2.5 px */
@@ -103,6 +104,8 @@ void tog_config_set_defaults(TogConfig *cfg) {
 
     cfg->cpi_scaling_mode         = TOG_CPI_MODE_RATIO_Q16;
     cfg->cpi_out_iir_shift        = 0;
+    cfg->cpi_auto_iir_thd0        = 800;
+    cfg->cpi_auto_iir_thd1        = 2400;
     cfg->sensor_pitch_um          = 30;
     /* Align sign convention with legacy OptNavi (mouse motion = -image texture shift) */
     cfg->invert_axis_x            = 1;
@@ -186,6 +189,8 @@ bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
             cfg->max_accel_q8 = parse_q8_float(tok, cfg->max_accel_q8);
         } else if (strcmp(key, "CoastDecayInterval") == 0) {
             cfg->coast_decay_interval = atoi(tok);
+        } else if (strcmp(key, "MaxCoastFrames") == 0) {
+            cfg->max_coast_frames = atoi(tok);
         } else if (strcmp(key, "CoastSharpThdQ8") == 0) {
             cfg->coast_sharp_thd_q8 = atoi(tok);
         } else if (strcmp(key, "CoastExitCount") == 0) {
@@ -242,8 +247,13 @@ bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
             if (streq_ci(tok, "ratio_q16"))       cfg->cpi_scaling_mode = TOG_CPI_MODE_RATIO_Q16;
             else if (streq_ci(tok, "smooth_iir")) cfg->cpi_scaling_mode = TOG_CPI_MODE_SMOOTH_IIR;
             else if (streq_ci(tok, "raw_subpel")) cfg->cpi_scaling_mode = TOG_CPI_MODE_RAW_SUBPEL;
+            else if (streq_ci(tok, "auto_iir"))   cfg->cpi_scaling_mode = TOG_CPI_MODE_AUTO_IIR;
         } else if (strcmp(key, "CpiOutIirShift") == 0) {
             cfg->cpi_out_iir_shift = atoi(tok);
+        } else if (strcmp(key, "CpiAutoIirThd0") == 0) {
+            cfg->cpi_auto_iir_thd0 = atoi(tok);
+        } else if (strcmp(key, "CpiAutoIirThd1") == 0) {
+            cfg->cpi_auto_iir_thd1 = atoi(tok);
         } else if (strcmp(key, "SensorPitchUm") == 0) {
             int p = atoi(tok);
             if (p > 0) cfg->sensor_pitch_um = p;

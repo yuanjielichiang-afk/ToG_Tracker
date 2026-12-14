@@ -13,6 +13,7 @@
 #include "tog_bridge.h"
 #include "tog_ae.h"
 #include "tog_lift.h"
+#include "tog_power.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,10 +62,16 @@ struct OpmHandler {
     /* Subsystems (100% owned in ToG_Tracker) */
     TogAeConfig     ae_cfg;
     TogLiftConfig   lift_cfg;
+    TogPowerConfig  power_cfg;
     TogAeController ae;
     TogLiftDetector lift;
+    TogPowerManager power;
     TogBridge       bridge;
     TogBridgeOutput last_out;
+    int32_t         sleep_dn_time[3];
+    int32_t         sleep_dn_unit[3];
+    int32_t         run_to_slp_prd;
+    int32_t         run_to_slp_unit;
 
     /* Runtime stats & diagnostic probe */
     int32_t  n_frames;
@@ -265,6 +272,11 @@ static void apply_kv_option(OpmHandler *h, const char *key, const char *val) {
     /* Lift parameters */
     else if (streq_ci(key, "LiftMode")) {
         h->lift_cfg.lift_mode = atoi(tok);
+    } else if (streq_ci(key, "SuperLowEnable")) {
+        h->lift_cfg.super_low_enable = atoi(tok);
+    } else if (streq_ci(key, "LodThdIQ")) {
+        int n = parse_int_list(val, arr, 6);
+        for (int k = 0; k < n && k < 6; ++k) h->lift_cfg.lod_thd_iq[k] = arr[k];
     } else if (streq_ci(key, "AeZoneNear")) {
         if (parse_int_list(val, arr, 4) == 4) {
             h->lift_cfg.near_x0 = arr[0]; h->lift_cfg.near_y0 = arr[1];
@@ -294,6 +306,28 @@ static void apply_kv_option(OpmHandler *h, const char *key, const char *val) {
         h->lift_cfg.lock_in_count = atoi(tok);
     } else if (streq_ci(key, "LodEscapeCount")) {
         h->lift_cfg.escape_count = atoi(tok);
+    }
+    /* Power / Sleep parameters */
+    else if (streq_ci(key, "SleepEnable")) {
+        h->power_cfg.enable = atoi(tok);
+    } else if (streq_ci(key, "DeepSleepClearBs")) {
+        h->power_cfg.deep_sleep_clear_bs = atoi(tok);
+    } else if (streq_ci(key, "RunToSleepPeriod")) {
+        h->run_to_slp_prd = atoi(tok);
+    } else if (streq_ci(key, "RunToSleepPeriodUnit")) {
+        h->run_to_slp_unit = atoi(tok);
+    } else if (streq_ci(key, "SleepDownShiftTime")) {
+        int n = parse_int_list(val, arr, 3);
+        for (int k = 0; k < n && k < 3; ++k) h->sleep_dn_time[k] = arr[k];
+    } else if (streq_ci(key, "SleepDownShiftTimeUnit")) {
+        int n = parse_int_list(val, arr, 3);
+        for (int k = 0; k < n && k < 3; ++k) h->sleep_dn_unit[k] = arr[k];
+    } else if (streq_ci(key, "Sleep1Ms")) {
+        h->power_cfg.run_to_sleep1_ms = atoi(tok);
+    } else if (streq_ci(key, "Sleep2Ms")) {
+        h->power_cfg.sleep1_to_sleep2_ms = atoi(tok);
+    } else if (streq_ci(key, "Sleep3Ms")) {
+        h->power_cfg.sleep2_to_sleep3_ms = atoi(tok);
     }
 }
 
@@ -334,6 +368,7 @@ TOG_OPM_API OpmHandler *optmouse_create(void) {
     h->latch_period   = 1000;
     tog_ae_config_defaults(&h->ae_cfg);
     tog_lift_config_defaults(&h->lift_cfg);
+    tog_power_config_defaults(&h->power_cfg);
     return h;
 }
 
@@ -412,6 +447,16 @@ TOG_OPM_API ErrorCodes optmouse_open(OpmHandler *h, int frameRate) {
 
     tog_ae_init(&h->ae, &h->ae_cfg, h->wr_expo, h->wr_gain, h->rd_expo, h->rd_gain);
     tog_lift_init(&h->lift, &h->lift_cfg);
+    if (h->run_to_slp_prd > 0 && h->run_to_slp_unit > 0) {
+        h->power_cfg.run_to_sleep1_ms = h->run_to_slp_prd * h->run_to_slp_unit;
+    }
+    if (h->sleep_dn_time[0] > 0 && h->sleep_dn_unit[0] > 0) {
+        h->power_cfg.sleep1_to_sleep2_ms = h->sleep_dn_time[0] * h->sleep_dn_unit[0];
+    }
+    if (h->sleep_dn_time[1] > 0 && h->sleep_dn_unit[1] > 0) {
+        h->power_cfg.sleep2_to_sleep3_ms = h->sleep_dn_time[1] * h->sleep_dn_unit[1];
+    }
+    tog_power_init(&h->power, &h->power_cfg, h->frame_rate);
 
     if (!tog_bridge_init(
             &h->bridge,
@@ -484,16 +529,26 @@ TOG_OPM_API ErrorCodes optmouse_perform(OpmHandler *h, Plane *curBuf, OpmDelta *
     /* 1. Hardware AE/AG & 8-bit luminance stats */
     tog_ae_step(&h->ae, roi_ptr, rw, rh, st, bd - h->bridge.raw_shrink_bit, curBuf->aeIdx);
 
-    /* 2. Lift-off / super-low airborne protection */
+    /* 2. 3-tier LoD Lift-off / super-low airborne protection */
+    int32_t prev_iq = (h->n_frames > 0) ? h->last_out.squal_int : (h->ae.last_y_max8 - h->ae.last_y_min8);
     bool is_lifted = tog_lift_step(
         &h->lift, roi_ptr, rw, rh, st, bd - h->bridge.raw_shrink_bit,
-        h->ae.last_y_mean8, h->ae.last_y_max8);
+        h->ae.last_y_mean8, h->ae.last_y_max8, prev_iq);
     h->last_lifted = is_lifted;
     if (is_lifted) h->latch_lift_cnt = (h->latch_period > 0) ? h->latch_period : 1;
     else if (h->latch_lift_cnt > 0) h->latch_lift_cnt--;
 
     /* 3. ToG Bit-True Tracker + Independent CPI Scaler */
     tog_bridge_step(&h->bridge, curBuf->ptr, fw, fh, st, is_lifted, &h->last_out);
+
+    /* 4. Power / Sleep state machine (Light Sleep preserves 82B B_S; Deep Sleep optional clear) */
+    tog_power_step(&h->power, h->last_out.raw_dx_q8, h->last_out.raw_dy_q8,
+                   h->last_out.delta_x, h->last_out.delta_y, is_lifted);
+    if (h->power.just_woke_deep) {
+        tog_bridge_on_sleep_wake(&h->bridge, h->power_cfg.deep_sleep_clear_bs != 0);
+    } else if (h->power.just_woke_light) {
+        tog_bridge_on_sleep_wake(&h->bridge, false);
+    }
 
     delta->x = h->last_out.delta_x;
     delta->y = h->last_out.delta_y;
@@ -578,6 +633,7 @@ TOG_OPM_API bool opm_get_stats(OpmHandler *h, OpmIntStat *intStat, OpmUsrStat *u
         intStat->sumAbsFeat     = h->last_out.squal_int;
         intStat->maxCrossCor    = h->last_out.best_score;
         intStat->updateFrame    = h->last_out.kf_updated ? 1 : 0;
+        intStat->powerState     = (int)h->power.state;
         intStat->liftState      = h->last_lifted ? 1 : 0;
         intStat->yMean8         = h->ae.last_y_mean8;
         intStat->yNearMean8     = h->lift.y_near_mean8;
@@ -593,14 +649,20 @@ TOG_OPM_API bool opm_get_stats(OpmHandler *h, OpmIntStat *intStat, OpmUsrStat *u
     }
     if (usrStat) {
         memset(usrStat, 0, sizeof(*usrStat));
+        usrStat->op_state      = (uint8_t)h->power.state;
         usrStat->is_lifted     = h->last_lifted ? 1 : 0;
         usrStat->is_lowtexture = h->last_out.is_coasting ? 1 : 0;
+        int spd = (abs(h->last_out.raw_dx_q8) + abs(h->last_out.raw_dy_q8)) >> 3;
+        usrStat->idx_speed     = (uint8_t)(spd > 255 ? 255 : spd);
+        int ac = (h->last_out.best_score > 0) ? (h->last_out.best_score >> 7) : 0;
+        usrStat->idx_iq_autoCor = (uint8_t)(ac > 255 ? 255 : ac);
         usrStat->idx_shutter   = (uint8_t)((h->ae.expo_idx < 0) ? 0 : (h->ae.expo_idx > 255 ? 255 : h->ae.expo_idx));
         usrStat->mean8         = (uint8_t)((h->ae.last_y_mean8 < 0) ? 0 : (h->ae.last_y_mean8 > 255 ? 255 : h->ae.last_y_mean8));
         usrStat->delta_x       = (int16_t)h->last_out.delta_x;
         usrStat->delta_y       = (int16_t)h->last_out.delta_y;
         int sq = h->last_out.squal_int;
         usrStat->idx_iq_sumAbsFeat0 = (uint8_t)((sq < 0) ? 0 : (sq > 255 ? 255 : sq));
+        usrStat->idx_iq_sumAbsFeat1 = usrStat->idx_iq_sumAbsFeat0;
     }
     return true;
 }
@@ -614,8 +676,20 @@ TOG_OPM_API bool opm_set_cpi(OpmHandler *h, const int cpix, const int cpiy) {
 }
 
 TOG_OPM_API bool opm_set_surface_filter_mode(OpmHandler *h, const char *filterList, const char *customFilterName) {
-    (void)filterList; (void)customFilterName;
-    return (h != NULL);
+    (void)customFilterName;
+    if (!h || !filterList) return false;
+    if (!h->initialized) return true;
+    /* Map common host filter names cleanly to ToG_Tracker filter types */
+    if (strstr(filterList, "3x7") || strstr(filterList, "bandpass")) {
+        tog_bridge_set_filter(&h->bridge, TOG_FILTER_BANDPASS3X7);
+    } else if (strstr(filterList, "box2") && strstr(filterList, "corner")) {
+        tog_bridge_set_filter(&h->bridge, TOG_FILTER_OPTNAVI_CTRL);
+    } else if (strstr(filterList, "box2") || strstr(filterList, "saddle3")) {
+        tog_bridge_set_filter(&h->bridge, TOG_FILTER_BOX2_SADDLE3);
+    } else if (strstr(filterList, "corner")) {
+        tog_bridge_set_filter(&h->bridge, TOG_FILTER_CORNER3X3);
+    }
+    return true;
 }
 
 TOG_OPM_API bool opm_set_align_shift_mode(OpmHandler *h, const int mode) {
@@ -624,8 +698,17 @@ TOG_OPM_API bool opm_set_align_shift_mode(OpmHandler *h, const int mode) {
 }
 
 TOG_OPM_API bool opm_set_interpolation_mode(OpmHandler *h, const int mode) {
-    (void)mode;
-    return (h != NULL);
+    if (!h) return false;
+    if (!h->initialized) return true;
+    /* Map UI mode selector 0..4 to ToG subpixel solvers */
+    switch (mode) {
+    case 0:  tog_bridge_set_subpixel(&h->bridge, TOG_SUBPEL_OPTNAVI_3X3); break;
+    case 1:  tog_bridge_set_subpixel(&h->bridge, TOG_SUBPEL_PARABOLIC_1D_PROJ); break;
+    case 2:  tog_bridge_set_subpixel(&h->bridge, TOG_SUBPEL_PARABOLIC_2D_APPROX); break;
+    case 3:  tog_bridge_set_subpixel(&h->bridge, TOG_SUBPEL_PARABOLIC_2D_DECOMP); break;
+    default: tog_bridge_set_subpixel(&h->bridge, TOG_SUBPEL_PARABOLIC_2D); break;
+    }
+    return true;
 }
 
 TOG_OPM_API bool opm_set_raw_image_size(OpmHandler *h, const int width, const int height, const int bitdepth) {

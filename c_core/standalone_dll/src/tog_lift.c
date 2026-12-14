@@ -1,6 +1,6 @@
 /*
  * ==============================================================================
- * ToG Standalone DLL - Pure C99 Lift-off Detector Implementation
+ * ToG Standalone DLL - Pure C99 3-Tier LoD Lift-off Detector Implementation
  * ==============================================================================
  */
 
@@ -51,6 +51,9 @@ void tog_lift_config_defaults(TogLiftConfig *cfg) {
     cfg->near_x0 = 4; cfg->near_y0 = 0;  cfg->near_w = 28; cfg->near_h = 2;
     cfg->far_x0  = 4; cfg->far_y0  = 34; cfg->far_w  = 28; cfg->far_h  = 2;
 
+    cfg->lod_thd_iq[0] = 40; cfg->lod_thd_iq[1] = 20; cfg->lod_thd_iq[2] = 15;
+    cfg->lod_thd_iq[3] = 45; cfg->lod_thd_iq[4] = 25; cfg->lod_thd_iq[5] = 20;
+
     cfg->lod_thd_y_mean_in  = 70;
     cfg->lod_thd_y_mean_out = 75;
     cfg->lod_diff_max_in    = 20;
@@ -71,17 +74,18 @@ void tog_lift_init(TogLiftDetector *ld, const TogLiftConfig *cfg) {
 bool tog_lift_step(
     TogLiftDetector *ld,
     const int16_t *roi_ptr, int32_t roi_w, int32_t roi_h, int32_t stride,
-    int32_t bit_depth, int32_t y_mean8, int32_t y_max8)
+    int32_t bit_depth, int32_t y_mean8, int32_t y_max8, int32_t iq_metric)
 {
     if (!ld || !roi_ptr) return false;
 
     int bd_shift = (bit_depth > 8) ? (bit_depth - 8) : 0;
-    ld->y_near_mean8 = compute_zone_mean8(
+    ld->y_near_mean8   = compute_zone_mean8(
         roi_ptr, roi_w, roi_h, stride, bd_shift,
         ld->cfg.near_x0, ld->cfg.near_y0, ld->cfg.near_w, ld->cfg.near_h);
-    ld->y_far_mean8 = compute_zone_mean8(
+    ld->y_far_mean8    = compute_zone_mean8(
         roi_ptr, roi_w, roi_h, stride, bd_shift,
         ld->cfg.far_x0, ld->cfg.far_y0, ld->cfg.far_w, ld->cfg.far_h);
+    ld->last_iq_metric = iq_metric;
 
     /* 1. Immediate super-low luminance cutoff (airborne/dark sensor) */
     if (ld->cfg.super_low_enable) {
@@ -100,13 +104,34 @@ bool tog_lift_step(
         return false;
     }
 
-    /* 2. Optical LoD near/far zone gradient + luminance contrast hysteresis */
+    /*
+     * 2. 3-tier LoD decision:
+     *    - High contrast (yMax-yMean > diff_max): definite surface contact (not lifted).
+     *    - Otherwise check 3 IQ tiers combined with yMean & optical near/far zone gradient:
+     *        * Very low IQ (< iq_low) and dim (yMean < y_thd) => lifted
+     *        * Medium-low IQ (< iq_med) and strong near/far gradient (> diff_zone) => lifted
+     *        * Extreme near/far gradient (> diff_zone * 2) with IQ < iq_high => lifted
+     */
     int32_t diff_mm   = y_max8 - y_mean8;
     int32_t diff_zone = i32_abs(ld->y_far_mean8 - ld->y_near_mean8);
 
     if (!ld->is_lifted) {
-        bool cond_lift = (diff_mm <= ld->cfg.lod_diff_max_in) &&
-                         ((y_mean8 < ld->cfg.lod_thd_y_mean_in) || (diff_zone > ld->cfg.lod_diff_zone_in));
+        int32_t iq_h = ld->cfg.lod_thd_iq[0];
+        int32_t iq_m = ld->cfg.lod_thd_iq[1];
+        int32_t iq_l = ld->cfg.lod_thd_iq[2];
+
+        bool strong_contrast = (diff_mm > ld->cfg.lod_diff_max_in);
+        bool cond_lift = false;
+        if (!strong_contrast) {
+            if (y_mean8 < ld->cfg.lod_thd_y_mean_in && iq_metric < iq_l) {
+                cond_lift = true;
+            } else if (diff_zone > ld->cfg.lod_diff_zone_in && iq_metric < iq_m) {
+                cond_lift = true;
+            } else if (ld->cfg.lift_mode >= 3 && diff_zone > (ld->cfg.lod_diff_zone_in << 1) && iq_metric < iq_h) {
+                cond_lift = true;
+            }
+        }
+
         if (cond_lift) {
             ld->enter_cnt++;
             if (ld->enter_cnt >= (ld->cfg.lock_in_count > 0 ? ld->cfg.lock_in_count : 1)) {
@@ -118,8 +143,14 @@ bool tog_lift_step(
             ld->enter_cnt = 0;
         }
     } else {
+        int32_t iq_h = ld->cfg.lod_thd_iq[3];
+        int32_t iq_m = ld->cfg.lod_thd_iq[4];
+        int32_t iq_l = ld->cfg.lod_thd_iq[5];
+
         bool cond_land = (diff_mm > ld->cfg.lod_diff_max_out) ||
-                         ((y_mean8 >= ld->cfg.lod_thd_y_mean_out) && (diff_zone <= ld->cfg.lod_diff_zone_out));
+                         (iq_metric >= iq_h) ||
+                         (y_mean8 >= ld->cfg.lod_thd_y_mean_out && iq_metric >= iq_l && diff_zone <= ld->cfg.lod_diff_zone_out) ||
+                         (iq_metric >= iq_m && diff_zone <= ld->cfg.lod_diff_zone_out);
         if (cond_land) {
             ld->exit_cnt++;
             if (ld->exit_cnt >= (ld->cfg.escape_count > 0 ? ld->cfg.escape_count : 1)) {

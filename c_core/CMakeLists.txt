@@ -53,11 +53,13 @@ if(TOG_BUILD_STANDALONE_DLL)
     set(TOG_STANDALONE_SRCS
         ${CMAKE_CURRENT_SOURCE_DIR}/standalone_dll/src/tog_ae.c
         ${CMAKE_CURRENT_SOURCE_DIR}/standalone_dll/src/tog_lift.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/standalone_dll/src/tog_power.c
         ${CMAKE_CURRENT_SOURCE_DIR}/standalone_dll/src/tog_opm_exports.c
     )
     set(TOG_STANDALONE_HDRS
         ${CMAKE_CURRENT_SOURCE_DIR}/standalone_dll/include/tog_ae.h
         ${CMAKE_CURRENT_SOURCE_DIR}/standalone_dll/include/tog_lift.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/standalone_dll/include/tog_power.h
         ${CMAKE_CURRENT_SOURCE_DIR}/standalone_dll/include/tog_opm_abi.h
     )
     add_library(libnavi_standalone SHARED ${TOG_STANDALONE_SRCS} ${TOG_STANDALONE_HDRS})

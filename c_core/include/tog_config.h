@@ -68,8 +68,9 @@ typedef enum {
 
 typedef enum {
     TOG_CPI_MODE_RATIO_Q16  = 0, /* Exact Q.16 fixed-point ratio + remainder accumulator */
-    TOG_CPI_MODE_SMOOTH_IIR = 1, /* Ratio Q.16 + optional output IIR smoothing with remainder */
-    TOG_CPI_MODE_RAW_SUBPEL = 2  /* Direct subpixel output (Q.subpel_out_bit) when CPI==0 */
+    TOG_CPI_MODE_SMOOTH_IIR = 1, /* Ratio Q.16 + fixed output IIR smoothing with remainder */
+    TOG_CPI_MODE_RAW_SUBPEL = 2, /* Direct subpixel output (Q.subpel_out_bit) when CPI==0 */
+    TOG_CPI_MODE_AUTO_IIR   = 3  /* CPI-adaptive IIR (0 shift <800, >>1 <2400, >>2 >=2400, 0 drift) */
 } TogCpiScalingMode;
 
 typedef struct {
@@ -97,6 +98,7 @@ typedef struct {
     int32_t           max_phys_v_q8;          /* default 4.0 * 256 = 1024 */
     int32_t           max_accel_q8;           /* default 4.0 * 256 = 1024 */
     int32_t           coast_decay_interval;   /* default 0 */
+    int32_t           max_coast_frames;       /* default 0=unlimited (bit-exact); >0 caps runaway skating */
     int32_t           coast_sharp_thd_q8;     /* default 128 */
     int32_t           coast_exit_count;       /* default 1 */
     int32_t           keyframe_dist_q8;       /* default 2.5 * 256 = 640 */
@@ -132,6 +134,8 @@ typedef struct {
     /* 7. Real-Time DLL Output & Independent CPI Scaling */
     TogCpiScalingMode cpi_scaling_mode;       /* default RATIO_Q16 */
     int32_t           cpi_out_iir_shift;      /* for SMOOTH_IIR mode, 0=off */
+    int32_t           cpi_auto_iir_thd0;      /* default 800 CPI (below => shift 0) */
+    int32_t           cpi_auto_iir_thd1;      /* default 2400 CPI (above => shift 2) */
     int32_t           sensor_pitch_um;        /* default 30 um -> 846.67 native px/in */
     int32_t           invert_axis_x;          /* 0=normal, 1=negate dx */
     int32_t           invert_axis_y;          /* 0=normal, 1=negate dy */

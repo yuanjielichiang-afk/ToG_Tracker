@@ -67,6 +67,8 @@ bool tog_bridge_init(
     int32_t raw_subpel_bit);
 
 void tog_bridge_set_cpi(TogBridge *b, int32_t cpi_x, int32_t cpi_y);
+void tog_bridge_set_filter(TogBridge *b, TogFilterType flt);
+void tog_bridge_set_subpixel(TogBridge *b, TogSubpixelMode mode);
 void tog_bridge_on_lift(TogBridge *b);
 void tog_bridge_on_sleep_wake(TogBridge *b, bool deep_sleep);
 

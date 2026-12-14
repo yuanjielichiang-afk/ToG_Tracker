@@ -38,6 +38,8 @@ void tog_cpi_init(TogCpiScaler *sc, const TogConfig *cfg, int32_t cpi_x, int32_t
     sc->mode            = cfg ? cfg->cpi_scaling_mode : TOG_CPI_MODE_RATIO_Q16;
     sc->sensor_pitch_um = (cfg && cfg->sensor_pitch_um > 0) ? cfg->sensor_pitch_um : 30;
     sc->out_iir_shift   = cfg ? cfg->cpi_out_iir_shift : 0;
+    sc->auto_iir_thd0   = (cfg && cfg->cpi_auto_iir_thd0 > 0) ? cfg->cpi_auto_iir_thd0 : 800;
+    sc->auto_iir_thd1   = (cfg && cfg->cpi_auto_iir_thd1 > 0) ? cfg->cpi_auto_iir_thd1 : 2400;
     sc->invert_axis_x   = cfg ? cfg->invert_axis_x : 0;
     sc->invert_axis_y   = cfg ? cfg->invert_axis_y : 0;
     sc->swap_axis_xy    = cfg ? cfg->swap_axis_xy : 0;
@@ -49,6 +51,16 @@ void tog_cpi_set_cpi(TogCpiScaler *sc, int32_t cpi_x, int32_t cpi_y) {
     if (!sc) return;
     sc->cpi_x = (cpi_x > 0) ? cpi_x : 0;
     sc->cpi_y = (cpi_y > 0) ? cpi_y : sc->cpi_x;
+    if (sc->mode == TOG_CPI_MODE_AUTO_IIR) {
+        int32_t c = (sc->cpi_x > sc->cpi_y) ? sc->cpi_x : sc->cpi_y;
+        if (c < sc->auto_iir_thd0)      sc->active_iir_shift = 0;
+        else if (c < sc->auto_iir_thd1) sc->active_iir_shift = 1;
+        else                            sc->active_iir_shift = 2;
+    } else if (sc->mode == TOG_CPI_MODE_SMOOTH_IIR) {
+        sc->active_iir_shift = (sc->out_iir_shift > 0) ? sc->out_iir_shift : 0;
+    } else {
+        sc->active_iir_shift = 0;
+    }
     tog_cpi_reset_remainders(sc);
 }
 
@@ -99,8 +111,8 @@ void tog_cpi_scale(
         ox = extract_rounded_quotient(&sc->rem_num_x, denom);
         oy = extract_rounded_quotient(&sc->rem_num_y, denom);
 
-        if (sc->mode == TOG_CPI_MODE_SMOOTH_IIR && sc->out_iir_shift > 0) {
-            int sh = sc->out_iir_shift;
+        if ((sc->mode == TOG_CPI_MODE_SMOOTH_IIR || sc->mode == TOG_CPI_MODE_AUTO_IIR) && sc->active_iir_shift > 0) {
+            int sh = sc->active_iir_shift;
             int32_t rx = sc->iir_rem_x + ox;
             int32_t ry = sc->iir_rem_y + oy;
             int32_t sx = (rx >= 0) ? (rx >> sh) : -((-rx) >> sh);

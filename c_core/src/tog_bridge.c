@@ -61,6 +61,24 @@ void tog_bridge_set_cpi(TogBridge *b, int32_t cpi_x, int32_t cpi_y) {
     tog_cpi_set_cpi(&b->cpi, cpi_x, cpi_y);
 }
 
+void tog_bridge_set_filter(TogBridge *b, TogFilterType flt) {
+    if (!b || !b->initialized) return;
+    b->cfg.filter_type            = flt;
+    b->tracker.cfg.filter_type    = flt;
+    b->tracker.active_filter      = flt;
+    if (flt != TOG_FILTER_CORNER3X3) {
+        b->tracker.glass_filter_type = flt;
+    }
+    /* Reset reference frame safely because feature dimensions may change across filters */
+    tog_tracker_on_lift_land(&b->tracker);
+}
+
+void tog_bridge_set_subpixel(TogBridge *b, TogSubpixelMode mode) {
+    if (!b || !b->initialized) return;
+    b->cfg.subpixel_mode         = mode;
+    b->tracker.cfg.subpixel_mode = mode;
+}
+
 void tog_bridge_on_lift(TogBridge *b) {
     if (!b || !b->initialized) return;
     tog_tracker_on_lift_land(&b->tracker);

@@ -96,6 +96,10 @@ def main():
     lib.optmouse_perform.argtypes = [ctypes.c_void_p, ctypes.POINTER(Plane), ctypes.POINTER(OpmDelta)]
     lib.opm_set_cpi.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     lib.opm_set_cpi.restype = ctypes.c_bool
+    lib.opm_set_surface_filter_mode.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.opm_set_surface_filter_mode.restype = ctypes.c_bool
+    lib.opm_set_interpolation_mode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.opm_set_interpolation_mode.restype = ctypes.c_bool
     lib.opm_get_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(OpmIntStat), ctypes.POINTER(OpmUsrStat)]
     lib.opm_get_stats.restype = ctypes.c_bool
     lib.optmouse_close.argtypes = [ctypes.c_void_p]
@@ -188,15 +192,61 @@ def main():
         assert istat.liftState == 1 and ustat.is_lifted == 1
         assert istat.dbgMsg[5] == 0, f"Overflow detected: {istat.dbgMsg[5]}"
 
-        # 4) Dynamic CPI switch
+        # 4) Dynamic CPI, filter, subpixel hot-switches + Power Sleep1->Run wake test
         assert lib.opm_set_cpi(h, 3200, 3200)
+        assert lib.opm_set_surface_filter_mode(h, b"box2, saddle3", b"")
+        assert lib.opm_set_interpolation_mode(h, 3)
         assert lib.optmouse_close(h) == 0
+
+        # 5) Power/Sleep1/2/3 & 3-tier LoD verification
+        cfg_pwr = os.path.join(td, "pwr_lod.cfg")
+        with open(cfg_pwr, "w", encoding="utf-8") as f:
+            f.write(
+                "CountPerInch : 1600\n"
+                "SleepEnable : 1\n"
+                "Sleep1Ms : 5\n"
+                "Sleep2Ms : 5\n"
+                "Sleep3Ms : 5\n"
+                "LiftMode : 3\n"
+                "LodLockInCount : 2\n"
+                "LodEscapeCount : 2\n"
+                "FpnMode : none\n"
+                "FilterType : bandpass3x7\n"
+                "FeatureBits : 4\n"
+                "FeatureShift : 8\n"
+                "MaxCoastFrames : 10\n"
+                "CpiScalingMode : auto_iir\n"
+            )
+        h2 = lib.optmouse_create()
+        argv2_list = [b"mouse_app.exe", b"-c", cfg_pwr.encode("utf-8")]
+        argv2 = (ctypes.c_char_p * len(argv2_list))(*argv2_list)
+        assert lib.optmouse_parse_config(h2, len(argv2_list), argv2, None, None) == 0
+        assert lib.optmouse_open(h2, 1000) == 0  # 1000 fps => 5 ms = 5 frames per sleep stage
+
+        rng = np.random.default_rng(7)
+        tex = rng.integers(100, 220, size=(36, 36), dtype=np.int16)
+        states_seen = set()
+        for fidx in range(20):
+            pl = Plane(tex.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), 36, 36, 36, 8, fidx, 0, 1.0)
+            assert lib.optmouse_perform(h2, ctypes.byref(pl), ctypes.byref(delta)) == 0
+            assert lib.opm_get_stats(h2, ctypes.byref(istat), ctypes.byref(ustat))
+            states_seen.add(ustat.op_state)
+        assert {0, 1, 2, 3}.issubset(states_seen), f"Expected Sleep0..3 transitions, saw {states_seen}"
+
+        # Shift texture by 2 px => immediate wake back to OP_RUN (0)
+        tex_moved = np.roll(tex, shift=2, axis=1).copy()
+        pl_mv = Plane(tex_moved.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), 36, 36, 36, 8, 21, 0, 1.0)
+        assert lib.optmouse_perform(h2, ctypes.byref(pl_mv), ctypes.byref(delta)) == 0
+        assert lib.opm_get_stats(h2, ctypes.byref(istat), ctypes.byref(ustat))
+        assert ustat.op_state == 0, f"Expected immediate wake to RUN (0), got {ustat.op_state}"
+        assert istat.dbgMsg[5] == 0
+        assert lib.optmouse_close(h2) == 0
 
     print(
         f"[STANDALONE_HOST_SIM] PASS | version='{ver}' | "
         f"ae_expo_writes={len(expo_log)} (peak={max(expo_log)}, final={expo_log[-1]}) | "
         f"ae_gain_writes={len(gain_log)} (peak={max(gain_log)}, final={gain_log[-1]}) | "
-        f"super_low_lift=PASS | hot_cpi=PASS | overflow=0"
+        f"super_low_lift=PASS | hot_cpi_flt_subpel=PASS | sleep0..3_wake=PASS | overflow=0"
     )
     return 0
 

@@ -1237,11 +1237,22 @@ bool tog_tracker_step(
         }
 
         if (is_coasting) {
-            fdx_q8 = t->vx_q8;
-            fdy_q8 = t->vy_q8;
-            dx_q8  = t->last_dx_q8 + fdx_q8;
-            dy_q8  = t->last_dy_q8 + fdy_q8;
-            update_velocity_fixed(t, fdx_q8, fdy_q8, true);
+            if (t->cfg.max_coast_frames > 0 && t->consec_coast >= t->cfg.max_coast_frames) {
+                /* Runaway skating guard: halt inertia cleanly after extended textureless gap */
+                t->vx_q8 = 0;
+                t->vy_q8 = 0;
+                fdx_q8   = 0;
+                fdy_q8   = 0;
+                dx_q8    = t->last_dx_q8;
+                dy_q8    = t->last_dy_q8;
+                update_velocity_fixed(t, 0, 0, true);
+            } else {
+                fdx_q8 = t->vx_q8;
+                fdy_q8 = t->vy_q8;
+                dx_q8  = t->last_dx_q8 + fdx_q8;
+                dy_q8  = t->last_dy_q8 + fdy_q8;
+                update_velocity_fixed(t, fdx_q8, fdy_q8, true);
+            }
         } else {
             if (u_idx == r && v_idx == r) t->center_hit_frames++;
             else if (u_idx == 0 || u_idx == 2 * r || v_idx == 0 || v_idx == 2 * r) t->border_hit_frames++;

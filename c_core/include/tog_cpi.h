@@ -26,6 +26,9 @@ typedef struct {
     int32_t           cpi_y;
     int32_t           raw_subpel_bit;  /* Used only when cpi==0 (default 4 = 1/16 px) */
     int32_t           out_iir_shift;   /* For TOG_CPI_MODE_SMOOTH_IIR */
+    int32_t           auto_iir_thd0;   /* For TOG_CPI_MODE_AUTO_IIR */
+    int32_t           auto_iir_thd1;
+    int32_t           active_iir_shift;
     int32_t           invert_axis_x;
     int32_t           invert_axis_y;
     int32_t           swap_axis_xy;
