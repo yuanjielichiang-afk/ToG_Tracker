@@ -660,16 +660,56 @@ def subpel_parabolic_2d_approx_fixed(patch_int, subpel_bit=5, bw_out=None):
     return dx_q, dy_q, False
 
 
-def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False, bw_out=None):
+def subpel_parabolic_2d_approx_s7_fixed(patch_int, subpel_bit=5, bw_out=None):
+    """
+    2602 改良版 2 步 Gauss-Seidel 近似 2D 修正 (每步強制 S7 [-63,+63] 夾限，全部乘法嚴格 7x7 -> S13):
+      - x0_q6, y0_q6, kx_q6, ky_q6 與每步 x_q6, y_q6 皆立即夾限於 [-63, +63] (S7: 1s+0i+6f)
+      - 4 步乘積最大 63*63 = 3969 (S13)，加法最大 63 + 62 = 125 (S8)，徹底省去 8x10 大乘法器
+      - 最終輸出: Q.5 ([-16, +16] = S6: 1s+0i+5f)
+    """
+    a1, a2, d_x, d_y, a5 = _extract_parabolic_linear_sys(patch_int)
+    if bw_out is not None:
+        bw_out['a1_a2_a5'] = max(abs(a1), abs(a2), abs(a5))
+        bw_out['dx_dy'] = max(abs(d_x), abs(d_y))
+    lim = 1 << (subpel_bit - 1)
+    q_shift = max(0, 6 - subpel_bit)
+    x0_q6 = max(-63, min(63, frac_div_sat1_round(a1, d_x, frac_bits=6))) if d_x > 0 else 0  # S7 (1s+0i+6f) | SAT [-63,+63]
+    y0_q6 = max(-63, min(63, frac_div_sat1_round(a2, d_y, frac_bits=6))) if d_y > 0 else 0  # S7 (1s+0i+6f) | SAT [-63,+63]
+    if d_x <= 0 or d_y <= 0 or abs(a5) >= d_x or abs(a5) >= d_y:
+        if bw_out is not None:
+            bw_out['det_or_den'] = max(abs(x0_q6), abs(y0_q6))
+        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))    # S6 (1s+0i+5f) | SYM_ROUND + SAT
+        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))    # S6 (1s+0i+5f) | SYM_ROUND + SAT
+        return dx_fb, dy_fb, True
+
+    kx_q6 = max(-63, min(63, frac_div_sat1_round(a5, d_x, frac_bits=6)))  # S7 (1s+0i+6f) | SAT [-63,+63]
+    ky_q6 = max(-63, min(63, frac_div_sat1_round(a5, d_y, frac_bits=6)))  # S7 (1s+0i+6f) | SAT [-63,+63]
+    # 4 步皆為 7x7 mul (S13, max 3969) -> rshift>>6 ([-62,+62]) -> S8 add ([-125,+125]) -> S7 clamp
+    p1 = kx_q6 * y0_q6
+    x_q6 = max(-63, min(63, x0_q6 + sym_round_rshift(p1, 6)))            # S7 (1s+0i+6f) | SAT [-63,+63]
+    p2 = ky_q6 * x_q6
+    y_q6 = max(-63, min(63, y0_q6 + sym_round_rshift(p2, 6)))            # S7 (1s+0i+6f) | SAT [-63,+63]
+    p3 = kx_q6 * y_q6
+    x_q6 = max(-63, min(63, x0_q6 + sym_round_rshift(p3, 6)))            # S7 (1s+0i+6f) | SAT [-63,+63]
+    p4 = ky_q6 * x_q6
+    y_q6 = max(-63, min(63, y0_q6 + sym_round_rshift(p4, 6)))            # S7 (1s+0i+6f) | SAT [-63,+63]
+    if bw_out is not None:
+        bw_out['det_or_den'] = max(abs(p1), abs(p2), abs(p3), abs(p4))   # S13 (<=3969) | 7x7 mul product check
+    dx_q = max(-lim, min(lim, sym_round_rshift(x_q6, q_shift)))          # S6 (1s+0i+5f) | SYM_ROUND + SAT
+    dy_q = max(-lim, min(lim, sym_round_rshift(y_q6, q_shift)))          # S6 (1s+0i+5f) | SYM_ROUND + SAT
+    return dx_q, dy_q, False
+
+
+def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False, bw_out=None,
+                                     clamp_q6_63=False, den_damp_q12=0):
     """
     2602 化簡階梯 3: 「先除後乘」精確分解 2D 拋物面 (與完整 parabolic_2d 數學 100% 等價！)
       - 係數來源: _extract_parabolic_linear_sys (同乘 12，d_x=-2*a3_fixed, d_y=-2*a4_fixed; a1/a2/a5: S(P+4), d_x/d_y: S(P+6))
       - 0 通用除法器、0 大乘法器：
-        無額外夾限時 x0/y0/kx/ky 範圍 [-64, +64] 為 S8 (1s+1i+6f)，需 3 次 8x8 小乘法 (最大 64*64=4096)；
-        若 RTL 額外對 Q.6 夾限於 ±63，則可縮為 S7 (1s+0i+6f) 與 7x7 小乘法 (或 6-cycle 移位加減 = 0 乘法器)
-      - 0 乘法凹向防呆: d_x > 0, d_y > 0 且 |a5| < min(d_x, d_y) 自動保證 1 - kx*ky > 0
-      - 計算式: x = (x0 + kx*y0) / (1 - kx*ky),  y = (y0 + ky*x0) / (1 - kx*ky)
-      - 位寬: x0/y0/kx/ky 為 S8 (1s+1i+6f, Q.6)；nx_q12/ny_q12/den_q12 嚴格落於 S16；最終輸出為 Q.5 ([-16, +16] = S6: 1s+0i+5f)
+        clamp_q6_63=False 時 x0/y0/kx/ky 範圍 [-64, +64] 為 S8 (1s+1i+6f)，需 3 次 8x8 小乘法 (最大 4096)；
+        clamp_q6_63=True  時夾限於 ±63 縮為 S7 (1s+0i+6f) 與 7x7 小乘法 (最大 3969，且 den_q12 >= 127 > 0 永不除零)
+      - 可選阻尼 den_damp_q12 (預設 0): den_q12 = 4096 - kx*ky + den_damp_q12，壓抑 45° 斜向刮痕雜訊放大
+      - 位寬: x0/y0/kx/ky 為 S8 (或 S7)；nx_q12/ny_q12/den_q12 嚴格落於 S16；最終輸出為 Q.5 ([-16, +16] = S6: 1s+0i+5f)
     """
     a1, a2, d_x, d_y, a5 = _extract_parabolic_linear_sys(patch_int)
     if bw_out is not None:
@@ -679,6 +719,9 @@ def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False,
     q_shift = max(0, 6 - subpel_bit)
     x0_q6 = frac_div_sat1_round(a1, d_x, frac_bits=6) if d_x > 0 else 0  # S8 (1s+1i+6f) | [-64,+64]
     y0_q6 = frac_div_sat1_round(a2, d_y, frac_bits=6) if d_y > 0 else 0  # S8 (1s+1i+6f) | [-64,+64]
+    if clamp_q6_63:
+        x0_q6 = max(-63, min(63, x0_q6))                                 # S7 (1s+0i+6f) | SAT [-63,+63]
+        y0_q6 = max(-63, min(63, y0_q6))                                 # S7 (1s+0i+6f) | SAT [-63,+63]
 
     if d_x <= 0 or d_y <= 0 or abs(a5) >= d_x or abs(a5) >= d_y:
         if bw_out is not None:
@@ -691,10 +734,13 @@ def subpel_parabolic_2d_decomp_fixed(patch_int, subpel_bit=5, return_meta=False,
 
     kx_q6 = frac_div_sat1_round(a5, d_x, frac_bits=6)                    # S8 (1s+1i+6f) | [-64,+64]
     ky_q6 = frac_div_sat1_round(a5, d_y, frac_bits=6)                    # S8 (1s+1i+6f) | [-64,+64]
-    # 8x8 小乘法 (無 ±63 夾限時 S8 [-64,+64] 最大 64*64=4096；加 ±63 夾限則為 S7 7x7 乘法)
-    nx_q12 = (x0_q6 << 6) + kx_q6 * y0_q6                                # S15 (1s+2i+12f)| 8x8 mul (max 8192, chk S16)
-    ny_q12 = (y0_q6 << 6) + ky_q6 * x0_q6                                # S15 (1s+2i+12f)| 8x8 mul (max 8192, chk S16)
-    den_q12 = (1 << 12) - kx_q6 * ky_q6                                  # U13 (0s+1i+12f)| 8x8 mul (max 4096, chk S16)
+    if clamp_q6_63:
+        kx_q6 = max(-63, min(63, kx_q6))                                 # S7 (1s+0i+6f) | SAT [-63,+63]
+        ky_q6 = max(-63, min(63, ky_q6))                                 # S7 (1s+0i+6f) | SAT [-63,+63]
+    # 8x8 (or S7 7x7 when clamp_q6_63=True) 小乘法
+    nx_q12 = (x0_q6 << 6) + kx_q6 * y0_q6                                # S15 (1s+2i+12f)| 8x8/7x7 mul (chk S16)
+    ny_q12 = (y0_q6 << 6) + ky_q6 * x0_q6                                # S15 (1s+2i+12f)| 8x8/7x7 mul (chk S16)
+    den_q12 = (1 << 12) - kx_q6 * ky_q6 + int(den_damp_q12)              # U13/S15        | optional ridge damping (chk S16)
     if bw_out is not None:
         bw_out['det_or_den'] = max(abs(nx_q12), abs(ny_q12), abs(den_q12))
     # 顯式 S16 檢查 (理論上限 <= 8192)
@@ -776,6 +822,7 @@ class FixedPointTracker:
                  sup_jtr_mode=0, sup_jtr_in_thd_q8=48, sup_jtr_out_thd_q8=48,
                  sup_jtr_in_cnt=10, hyster_mode=0, hyster_step_thd_q8=32,
                  hyster_diag_min_len_q8=64,
+                 subpel_clamp63=False, subpel_den_damp_q12=0, recenter_hill_climb=False,
                  raw_bits=None, roi_shape=None):
         self.r = int(search_radius)
         # subpixel_scale=32 -> subpel_bit=5
@@ -786,6 +833,9 @@ class FixedPointTracker:
         self.use_bandpass_filter = bool(use_bandpass_filter)
         self.bandpass_type = (bandpass_type or 'bandpass3x7').lower()
         self.subpixel_mode = (subpixel_mode or 'parabolic_2d').lower()
+        self.subpel_clamp63 = bool(subpel_clamp63)
+        self.subpel_den_damp_q12 = max(0, int(subpel_den_damp_q12))
+        self.recenter_hill_climb = bool(recenter_hill_climb)
         self.zero_mean_cov = bool(zero_mean_cov)
 
         if self.use_corner_filter and not self.use_bandpass_filter:
@@ -954,6 +1004,7 @@ class FixedPointTracker:
             'center_hit_frames': 0,
             'border_hit_frames': 0,
             'recenter_frames': 0,
+            'hill_climb_frames': 0,
             'keyframe_updates': 0,
             'spike_clamped_frames': 0,
         }
@@ -1049,6 +1100,8 @@ class FixedPointTracker:
             det_bits, det_formula = 28, "S28 (CLZ S13)"
         elif sm == 'parabolic_2d_decomp':
             det_bits, det_formula = 16, "S16 (Q.12)"
+        elif sm == 'parabolic_2d_approx_s7':
+            det_bits, det_formula = 13, "S13 (7x7 mul prod)"
         elif sm == 'parabolic_2d_approx':
             det_bits, det_formula = 10, "S10 (2-step Q.6)"
         else:
@@ -1467,13 +1520,18 @@ class FixedPointTracker:
             dx_q, dy_q, _ = subpel_optnavi_3x3_fixed(patch_int, subpel_bit=self.subpel_bit, bw_out=bw)
         elif self.subpixel_mode == 'parabolic_1d_proj':
             dx_q, dy_q, _ = subpel_parabolic_1d_proj_fixed(patch_int, subpel_bit=self.subpel_bit, bw_out=bw)
+        elif self.subpixel_mode == 'parabolic_2d_approx_s7':
+            dx_q, dy_q, fb1d = subpel_parabolic_2d_approx_s7_fixed(patch_int, subpel_bit=self.subpel_bit, bw_out=bw)
+            if fb1d:
+                self.fp_stats['subpel_fallback_1d_count'] += 1
         elif self.subpixel_mode == 'parabolic_2d_approx':
             dx_q, dy_q, fb1d = subpel_parabolic_2d_approx_fixed(patch_int, subpel_bit=self.subpel_bit, bw_out=bw)
             if fb1d:
                 self.fp_stats['subpel_fallback_1d_count'] += 1
         elif self.subpixel_mode == 'parabolic_2d_decomp':
             dx_q, dy_q, fb1d, abs_den, ovf = subpel_parabolic_2d_decomp_fixed(
-                patch_int, subpel_bit=self.subpel_bit, return_meta=True, bw_out=bw
+                patch_int, subpel_bit=self.subpel_bit, return_meta=True, bw_out=bw,
+                clamp_q6_63=self.subpel_clamp63, den_damp_q12=self.subpel_den_damp_q12,
             )
             if abs_den > self.fp_stats['max_subpel_det']:
                 self.fp_stats['max_subpel_det'] = abs_den
@@ -2070,6 +2128,49 @@ class FixedPointTracker:
                 return True
         return False
 
+    def _maybe_hill_climb_patch(self, cur_frame, patch, dx_int, dy_int, apply_csbc):
+        """
+        Recenter 後之 1-Step Integer Hill-Climb (選配開關 recenter_hill_climb):
+          - 僅在 patch 外圍 8 格最大值「嚴格大於」中心 patch[1,1] 時觸發 (防止 45° 山脊滑動)
+          - CSBC 啟用時加上邊界防呆: 新中心須滿足 |new_dx|, |new_dy| <= csbc_max_lag - 1，避免跨出 B_S 靜態偏置表
+          - 複用舊 patch 重疊格，僅補算新方向缺漏 3~5 點並計入 _frame_recenter_evals
+        """
+        if not self.recenter_hill_climb:
+            return patch, dx_int, dy_int
+        best_val = int(patch[1, 1])
+        best_dr, best_dc = 0, 0
+        for r2 in range(3):
+            for c2 in range(3):
+                if r2 == 1 and c2 == 1:
+                    continue
+                v = int(patch[r2, c2])
+                if v > best_val:
+                    best_val = v
+                    best_dr = r2 - 1
+                    best_dc = c2 - 1
+        if best_dr == 0 and best_dc == 0:
+            return patch, dx_int, dy_int
+        new_dx = dx_int + best_dc
+        new_dy = dy_int + best_dr
+        if apply_csbc and self.static_bias_table_q8 is not None:
+            lim_lag = self.csbc_max_lag - 1
+            if abs(new_dx) > lim_lag or abs(new_dy) > lim_lag:
+                return patch, dx_int, dy_int
+        new_patch = np.zeros((3, 3), dtype=np.int64)
+        for dy2 in range(-1, 2):
+            for dx2 in range(-1, 2):
+                old_r = 1 + best_dr + dy2
+                old_c = 1 + best_dc + dx2
+                if 0 <= old_r <= 2 and 0 <= old_c <= 2:
+                    new_patch[dy2 + 1, dx2 + 1] = patch[old_r, old_c]
+                else:
+                    new_patch[dy2 + 1, dx2 + 1] = self.eval_cov_fixed_q8(
+                        self.ref_frame, cur_frame, new_dx + dx2, new_dy + dy2, apply_csbc=apply_csbc
+                    )
+                    self._frame_recenter_evals += 1
+        self.stats['hill_climb_frames'] += 1
+        return new_patch, new_dx, new_dy
+
     def step(self, raw_frame, frame_idx):
         """單幀 Bit-True 純定點數追蹤主迴圈 (內部無任何浮點運算)"""
         self.stats['frames'] += 1
@@ -2327,6 +2428,8 @@ class FixedPointTracker:
                                     self.ref_frame, cur_frame, dx_int + dx2, dy_int + dy2, apply_csbc=True
                                 )
                                 self._frame_recenter_evals += 1
+                    patch, dx_int, dy_int = self._maybe_hill_climb_patch(cur_frame, patch, dx_int, dy_int, apply_csbc=True)
+                    int_peak = (int(dx_int), int(dy_int))
                 sx_q5, sy_q5 = self._compute_subpixel(patch)
                 q_shift = 8 - self.subpel_bit  # 5->3
                 dx_q8 = ((dx_int << self.subpel_bit) + sx_q5) << q_shift
@@ -2397,6 +2500,8 @@ class FixedPointTracker:
                                 self.ref_frame, cur_frame, dx_int + dx2, dy_int + dy2, apply_csbc=False
                             )
                             self._frame_recenter_evals += 1
+                patch, dx_int, dy_int = self._maybe_hill_climb_patch(cur_frame, patch, dx_int, dy_int, apply_csbc=False)
+                int_peak = (int(dx_int), int(dy_int))
             sx_q5, sy_q5 = self._compute_subpixel(patch)
 
             q_shift = 8 - self.subpel_bit
@@ -2471,6 +2576,7 @@ class FixedPointTracker:
             'border_hit_frames': self.stats['border_hit_frames'],
             'border_hit_pct': round(100.0 * self.stats['border_hit_frames'] / n_match, 2),
             'recenter_frames': self.stats['recenter_frames'],
+            'hill_climb_frames': self.stats['hill_climb_frames'],
             'keyframe_updates': self.stats['keyframe_updates'],
             'spike_clamped_frames': self.stats['spike_clamped_frames'],
         }
@@ -2527,4 +2633,5 @@ class FixedPointTracker:
             'coast_exit_cnt': self.coast_exit_cnt,
             'coast_sharp_rejects': self.stats['coast_sharp_rejects'],
             'coast_exit_holds': self.stats['coast_exit_holds'],
+            'hill_climb_frames': self.stats['hill_climb_frames'],
         }

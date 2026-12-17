@@ -131,9 +131,9 @@ SubpelResult subpel_parabolic_2d_decomp_fixed(const int64_t z[9], int subpel_bit
     ky_q6 = i32_clamp(ky_q6, -63, 63);  /* S7 (1s+0i+6f) | SAT [-63,+63] */
 #endif
 
-    int32_t nx_q12  = (x0_q6 << 6) + kx_q6 * y0_q6;   /* S15 (1s+2i+12f) | 8x8 (or 7x7) mul, chk S16 */
-    int32_t ny_q12  = (y0_q6 << 6) + ky_q6 * x0_q6;   /* S15 (1s+2i+12f) | 8x8 (or 7x7) mul, chk S16 */
-    int32_t den_q12 = (1 << 12) - kx_q6 * ky_q6;      /* U13 (0s+1i+12f) | >=127 if CLAMP_Q6_63=1 */
+    int32_t nx_q12  = (x0_q6 << 6) + kx_q6 * y0_q6;                /* S15 (1s+2i+12f) | 8x8 (or 7x7) mul, chk S16 */
+    int32_t ny_q12  = (y0_q6 << 6) + ky_q6 * x0_q6;                /* S15 (1s+2i+12f) | 8x8 (or 7x7) mul, chk S16 */
+    int32_t den_q12 = (1 << 12) - kx_q6 * ky_q6 + (DEN_DAMP_Q12);  /* U13/S15         | >=127 if CLAMP_Q6_63=1 */
 
     if (den_q12 <= 0) {
         res.dx_q = i32_clamp((int32_t)sym_round_rshift(x0_q6, q_shift), -lim, lim);
@@ -185,6 +185,39 @@ SubpelResult subpel_parabolic_2d_approx_fixed(const int64_t z[9], int subpel_bit
 
     res.dx_q = i32_clamp((int32_t)sym_round_rshift(x_q6, q_shift), -lim, lim);  /* S6 (1s+0i+5f) */
     res.dy_q = i32_clamp((int32_t)sym_round_rshift(y_q6, q_shift), -lim, lim);  /* S6 (1s+0i+5f) */
+    res.used_fallback_1d = false;
+    return res;
+}
+
+SubpelResult subpel_parabolic_2d_approx_s7_fixed(const int64_t z[9], int subpel_bit) {
+    ParabolicLinearSys sys;
+    extract_parabolic_linear_sys(z, &sys);
+
+    int32_t lim = ((int32_t)1) << (subpel_bit - 1);
+    int q_shift = (6 > subpel_bit) ? (6 - subpel_bit) : 0;
+
+    int32_t x0_q6 = (sys.d_x > 0) ? i32_clamp(frac_div_sat1_round(sys.a1, sys.d_x, 6), -63, 63) : 0; /* S7 */
+    int32_t y0_q6 = (sys.d_y > 0) ? i32_clamp(frac_div_sat1_round(sys.a2, sys.d_y, 6), -63, 63) : 0; /* S7 */
+
+    SubpelResult res;
+    if (sys.d_x <= 0 || sys.d_y <= 0 || i64_abs(sys.a5) >= sys.d_x || i64_abs(sys.a5) >= sys.d_y) {
+        res.dx_q = i32_clamp((int32_t)sym_round_rshift(x0_q6, q_shift), -lim, lim);
+        res.dy_q = i32_clamp((int32_t)sym_round_rshift(y0_q6, q_shift), -lim, lim);
+        res.used_fallback_1d = true;
+        return res;
+    }
+
+    int32_t kx_q6 = i32_clamp(frac_div_sat1_round(sys.a5, sys.d_x, 6), -63, 63); /* S7 */
+    int32_t ky_q6 = i32_clamp(frac_div_sat1_round(sys.a5, sys.d_y, 6), -63, 63); /* S7 */
+
+    /* All 4 steps strictly 7x7 -> S13 mul (max 3969), S8 add (max 125), S7 clamp [-63,+63] */
+    int32_t x_q6 = i32_clamp(x0_q6 + (int32_t)sym_round_rshift((int64_t)kx_q6 * y0_q6, 6), -63, 63);
+    int32_t y_q6 = i32_clamp(y0_q6 + (int32_t)sym_round_rshift((int64_t)ky_q6 * x_q6,  6), -63, 63);
+    x_q6         = i32_clamp(x0_q6 + (int32_t)sym_round_rshift((int64_t)kx_q6 * y_q6,  6), -63, 63);
+    y_q6         = i32_clamp(y0_q6 + (int32_t)sym_round_rshift((int64_t)ky_q6 * x_q6,  6), -63, 63);
+
+    res.dx_q = i32_clamp((int32_t)sym_round_rshift(x_q6, q_shift), -lim, lim);   /* S6 (1s+0i+5f) */
+    res.dy_q = i32_clamp((int32_t)sym_round_rshift(y_q6, q_shift), -lim, lim);   /* S6 (1s+0i+5f) */
     res.used_fallback_1d = false;
     return res;
 }

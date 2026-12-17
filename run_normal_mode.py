@@ -386,8 +386,14 @@ def main():
     parser.add_argument("--feature-shift", type=int, default=None,
                         help="定點數前處理對稱右移位元數 (預設: bandpass3x7 為 >>5, corner3x3 為 >>2)")
     parser.add_argument("--fixed-subpixel", default="parabolic_2d",
-                        choices=["parabolic_2d", "parabolic_2d_decomp", "parabolic_2d_approx", "parabolic_1d_proj", "optnavi_3x3"],
-                        help="定點數無除法次像素演算法 (parabolic_2d=CLZ S13 13x13, parabolic_2d_decomp=先除後乘精確2D S8 8x8/可選±63縮S7 7x7, parabolic_2d_approx=2步Gauss-Seidel近似2D, parabolic_1d_proj=3x3投影1D 0乘法, optnavi_3x3)")
+                        choices=["parabolic_2d", "parabolic_2d_decomp", "parabolic_2d_approx", "parabolic_2d_approx_s7", "parabolic_1d_proj", "optnavi_3x3"],
+                        help="定點數無除法次像素演算法 (parabolic_2d=CLZ S13 13x13, parabolic_2d_decomp=先除後乘精確2D S8 8x8/可選±63縮S7 7x7, parabolic_2d_approx=2步Gauss-Seidel近似2D, parabolic_2d_approx_s7=每步S7夾限7x7乘, parabolic_1d_proj=3x3投影1D 0乘法, optnavi_3x3)")
+    parser.add_argument("--subpel-clamp63", action="store_true", default=False,
+                        help="於 parabolic_2d_decomp 啟用 x0/y0/kx/ky ±63 飽和夾限 (縮減乘法器為 S7 7x7)")
+    parser.add_argument("--subpel-den-damp", type=int, default=0,
+                        help="於 parabolic_2d_decomp 分母加入常數阻尼 den_damp_q12 (預設 0=關閉; 建議測試 64/128/256)")
+    parser.add_argument("--recenter-hill-climb", action="store_true", default=False,
+                        help="Recenter 補齊 3x3 後若外圍最大嚴格高於中心，再執行 1-step 整數 Hill-Climb (預設關閉)")
     parser.add_argument("--ae-scalar", default="none", choices=["none", "raw_sum"],
                         help="Stage C 零像素增益 AE 純量 B_S 連動模式 (none=關閉, raw_sum=複用AE總和純量縮放B_S與門檻)")
     parser.add_argument("--csbc-online", default="off", choices=["off", "adapt", "cold", "zero_anchor_cold"],
@@ -711,6 +717,9 @@ def main():
             hyster_mode=args.hyster_mode,
             hyster_step_thd_q8=args.hyster_thd,
             hyster_diag_min_len_q8=cfg_dict.get("HysterDiagMinLenQ8", 64),
+            subpel_clamp63=args.subpel_clamp63,
+            subpel_den_damp_q12=args.subpel_den_damp,
+            recenter_hill_climb=args.recenter_hill_climb,
             raw_bits=bit_depth,
             roi_shape=(roi_h, roi_w),
         )

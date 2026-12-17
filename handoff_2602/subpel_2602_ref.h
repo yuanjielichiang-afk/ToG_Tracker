@@ -55,6 +55,10 @@
 #define CLAMP_Q6_63 0
 #endif
 
+#ifndef DEN_DAMP_Q12
+#define DEN_DAMP_Q12 0
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -100,6 +104,13 @@ SubpelResult subpel_parabolic_2d_decomp_fixed(const int64_t z[9], int subpel_bit
  *   - 2-step intermediate x_q6, y_q6: S10 (1s+3i+6f).
  */
 SubpelResult subpel_parabolic_2d_approx_fixed(const int64_t z[9], int subpel_bit);
+
+/*
+ * Tier 2 (S7 Hardware-Hardened): 2-Step Gauss-Seidel with Per-Step S7 [-63, +63] Clamp.
+ *   - All inputs and per-step x_q6/y_q6 clamped to S7 (1s+0i+6f).
+ *   - Strictly 7x7 -> S13 multiplier (max 3969) and S8 adder (max 125).
+ */
+SubpelResult subpel_parabolic_2d_approx_s7_fixed(const int64_t z[9], int subpel_bit);
 
 /*
  * Full 2D Golden Reference: CLZ Dynamic Shift to S13 + 13x13 Cramer's Rule.
