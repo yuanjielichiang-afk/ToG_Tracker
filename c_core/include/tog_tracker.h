@@ -235,6 +235,26 @@ TogFilterMeta tog_filter_optnavi_ctrl(
     const int16_t *raw, int w, int h, int stride,
     int shift_bits, int feat_bits, int flat_bias, int32_t *scratch_i32, int16_t *out_feat);
 
+TogFilterMeta tog_filter_bandpass3x7_r0(
+    const int16_t *raw, int w, int h, int stride,
+    int shift_bits, int feat_bits, int16_t *out_feat);
+
+TogFilterMeta tog_filter_box2_lap4(
+    const int16_t *raw, int w, int h, int stride,
+    int shift_bits, int feat_bits, int32_t *scratch_i32, int16_t *out_feat);
+
+TogFilterMeta tog_filter_box2_lap8(
+    const int16_t *raw, int w, int h, int stride,
+    int shift_bits, int feat_bits, int32_t *scratch_i32, int16_t *out_feat);
+
+TogFilterMeta tog_filter_dog5x5_zn(
+    const int16_t *raw, int w, int h, int stride,
+    int shift_bits, int feat_bits, int16_t *out_feat);
+
+TogFilterMeta tog_filter_wide_dog5x5(
+    const int16_t *raw, int w, int h, int stride,
+    int shift_bits, int feat_bits, int16_t *out_feat);
+
 /* Subpixel primitives */
 typedef struct {
     int32_t dx_q;

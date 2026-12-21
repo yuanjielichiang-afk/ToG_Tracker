@@ -686,8 +686,18 @@ TOG_OPM_API bool opm_set_surface_filter_mode(OpmHandler *h, const char *filterLi
     if (!h || !filterList) return false;
     if (!h->initialized) return true;
     /* Map common host filter names cleanly to ToG_Tracker filter types */
-    if (strstr(filterList, "3x7") || strstr(filterList, "bandpass")) {
+    if (strstr(filterList, "3x7_r0") || strstr(filterList, "bp3x7_r0")) {
+        tog_bridge_set_filter(&h->bridge, TOG_FILTER_BANDPASS3X7_R0);
+    } else if (strstr(filterList, "3x7") || strstr(filterList, "bandpass")) {
         tog_bridge_set_filter(&h->bridge, TOG_FILTER_BANDPASS3X7);
+    } else if (strstr(filterList, "lap4")) {
+        tog_bridge_set_filter(&h->bridge, TOG_FILTER_BOX2_LAP4);
+    } else if (strstr(filterList, "lap8")) {
+        tog_bridge_set_filter(&h->bridge, TOG_FILTER_BOX2_LAP8);
+    } else if (strstr(filterList, "wide_dog")) {
+        tog_bridge_set_filter(&h->bridge, TOG_FILTER_WIDE_DOG5X5);
+    } else if (strstr(filterList, "dog")) {
+        tog_bridge_set_filter(&h->bridge, TOG_FILTER_DOG5X5_ZN);
     } else if (strstr(filterList, "box2") && strstr(filterList, "corner")) {
         tog_bridge_set_filter(&h->bridge, TOG_FILTER_OPTNAVI_CTRL);
     } else if (strstr(filterList, "box2") || strstr(filterList, "saddle3")) {

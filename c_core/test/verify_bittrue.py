@@ -202,6 +202,20 @@ def main():
             "AeScalarMode": "raw_sum", "OnlineCsbcMode": "zero_anchor_cold", "CsbcScanLagsPerFrame": 2,
             "SurfaceMode": "manual",
         })
+        # Case 3b: v3 5 new 0-mul filters on Glass (4b + Online Cold K=2 + CLZ S9)
+        for cname, flt, fsh in [
+            ("v3_bp3x7r0_4b7_ColdK2_Glass", "bandpass3x7_r0", 7),
+            ("v3_box2lap4_4b4_ColdK2_Glass", "box2_lap4", 4),
+            ("v3_box2lap8_4b5_ColdK2_Glass", "box2_lap8", 5),
+            ("v3_dog5x5zn_4b5_ColdK2_Glass", "dog5x5_zn", 5),
+            ("v3_widedog5_4b6_ColdK2_Glass", "wide_dog5x5", 6),
+        ]:
+            all_ok &= run_case(exe_path, cname, f_glass[:1000], {
+                "FpnMode": "csbc", "FilterType": flt, "FeatureBits": 4, "FeatureShift": fsh,
+                "SubpixelMode": "parabolic_2d_clz_s9", "CoastSharpThdQ8": 128, "CoastExitCount": 1,
+                "AeScalarMode": "raw_sum", "OnlineCsbcMode": "cold", "CsbcScanLagsPerFrame": 2,
+                "SurfaceMode": "manual",
+            })
     else:
         print(f"[WARN] Glass dataset not found: {glass_1ips}")
 
@@ -224,6 +238,18 @@ def main():
             "SubpixelMode": "parabolic_2d_clz_s8", "CoastSharpThdQ8": 0, "OnlineCsbcMode": "off",
             "SurfaceMode": "manual",
         })
+        for cname, flt, fsh in [
+            ("v3_bp3x7r0_4b8_CLZ_S9_LeoMP14", "bandpass3x7_r0", 8),
+            ("v3_box2lap4_4b5_CLZ_S9_LeoMP14", "box2_lap4", 5),
+            ("v3_box2lap8_4b6_CLZ_S9_LeoMP14", "box2_lap8", 6),
+            ("v3_dog5x5zn_4b6_CLZ_S9_LeoMP14", "dog5x5_zn", 6),
+            ("v3_widedog5_4b7_CLZ_S9_LeoMP14", "wide_dog5x5", 7),
+        ]:
+            all_ok &= run_case(exe_path, cname, f_mp[:1000], {
+                "FpnMode": "none", "FilterType": flt, "FeatureBits": 4, "FeatureShift": fsh,
+                "SubpixelMode": "parabolic_2d_clz_s9", "CoastSharpThdQ8": 0, "OnlineCsbcMode": "off",
+                "SurfaceMode": "manual",
+            })
         # Case 5: Stage D Auto Surface Switch (Glass -> MousePad -> Glass synthetic concat on 36x36)
         if os.path.exists(glass_1ips):
             f_mp36 = f_mp[:400, 2:38, 2:38]

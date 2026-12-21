@@ -5,10 +5,11 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Release v2 完成（次像素 `CLZ S7 0-mul / S8 / S9` 極致化簡 + `handoff_2602` 2,500 筆向量 `/W4 /WX` `0` 差異 + 15,000 幀 `c_core` Bit-True `0` 差異 + `15_NG / 16_NG / 17_NG` 全 `@Certain Angle` 與玻璃回歸共 63 組全程 `Overflow = 0`，`c_core` 預設次像素升級為 `CLZ S9`）**；正依序推進五階段演進計畫（`v1: 7803f35` → `v2` 已完成 → 下一版 `v3`）。
-- **基準 Commit**：本版提交將建立 `v2` 里程碑於 `origin/main`（詳見 [v2_subpel_report.md](reports/v2_subpel_latest/v2_subpel_report.md) 與 [v1_cli_cfg_report.md](reports/v1_cli_cfg_latest/v1_cli_cfg_report.md)）。
+- **當前進度**：**Release v3 完成（新增 5 組 0 乘法器濾波器：`bandpass3x7_r0`、`box2_lap4`、`box2_lap8`、`dog5x5_zn`、`wide_dog5x5` 於 Python + C99 完整實作並通過 `verify_bittrue.py` 0 差異、126 組雙戰場消融全程 `Overflow = 0`）**；正依序推進五階段演進計畫（`v1: 7803f35` → `v2: 33bffe1` → `v3` 本版 → 下一版 `v4`）。
+- **基準 Commit**：本版提交將建立 `v3` 里程碑於 `origin/main`（詳見 [v3_filter_report.md](reports/v3_filter_latest/v3_filter_report.md)、[v2_subpel_report.md](reports/v2_subpel_latest/v2_subpel_report.md) 與 [v1_cli_cfg_report.md](reports/v1_cli_cfg_latest/v1_cli_cfg_report.md)）。
 - **核心交付檔案**：
-  - [`run_v2_subpel_simplification.py`](run_v2_subpel_simplification.py) 與 [`reports/v2_subpel_latest/v2_subpel_report.md`](reports/v2_subpel_latest/v2_subpel_report.md)：`v2` `CLZ S7/S8/S9/S10/S13` vs `decomp_max` 63 組消融腳本、圖表與報告。
+  - [`run_v3_filter_ablation.py`](run_v3_filter_ablation.py) 與 [`reports/v3_filter_latest/v3_filter_report.md`](reports/v3_filter_latest/v3_filter_report.md)：`v3` 5 組 0 乘法器新濾波器於方波／玻璃雙戰場共 126 組 L1 對齊消融腳本、圖表與報告。
+  - [`run_v2_subpel_simplification.py`](run_v2_subpel_simplification.py) 與 [`reports/v2_subpel_latest/v2_subpel_report.md`](reports/v2_subpel_latest/v2_subpel_report.md)：`v2` `CLZ S7 0-mul / S8 / S9` 63 組消融腳本、圖表與報告（Commit `33bffe1`）。
   - [`test_cli_cfg_alignment.py`](test_cli_cfg_alignment.py) 與 [`reports/v1_cli_cfg_latest/v1_cli_cfg_report.md`](reports/v1_cli_cfg_latest/v1_cli_cfg_report.md)：`v1` CLI/cfg/C99 1:1 對齊驗證測試與報告（Commit `7803f35`）。
   - [`c_core/`](c_core/) 與 [`c_core/standalone_dll/`](c_core/standalone_dll/)：**100% 獨立零依賴標準 C99 定點核心與方案 B 獨立 `libnavi.dll`**（`tog_ae.c` 自研硬體 AE/AG 回呼、`tog_lift.c` 抬鼠與超暗 CSBC 防汙染保護、`tog_opm_exports.c` 完整 37 個純 C ABI 匯出 + 選配 `TogDiagLog` 實機診斷探針；產出僅 **69 KB**、0 OpenCV、0 `C:\git` 相依）。
   - [`build_tog_dll.bat`](build_tog_dll.bat)：一鍵建置與雙驗證腳本（編譯 `tog_core` + 69 KB 獨立 `libnavi.dll` → 跑 11,000 幀 Bit-True 0 差異驗證 + `verify_standalone_dll.py` 模擬 Mouse App 測試 → 打包 `dist_dll\plan_b_standalone\` 與選配 `dist_dll\plan_a_legacy_hook\`）。
@@ -43,6 +44,10 @@
 ---
 
 ## 3. 最新基準測試關鍵數據（全程 `Overflow = 0`）
+- **v3 0-mul 等向微塵強化濾波器雙戰場消融（7 濾波器 × 11 資料集共 `126` 組，L1 對齊 `L1/2^base_sh8 ∈ [8,11]`，全組 `Overflow = 0`；Python vs C99 10 組新增 Bit-True 全數 `0` 差異）**：
+  - **`box2_lap8` (`3 LB, 0-mul, S18`)**：P3950 ToG `Online Cold K=2` 全面擊敗 `bandpass3x7`（`Clean_1ips` `RadRMSE 8.82 vs 17.52`、`-49.6%`；`Clean_0.1ips` `21.05 vs 24.37`；`Glass_0.005ips` `3.38 vs 17.16`、`-80.3%`；`Dirty_0.1ips` `GRMSE 15.01 vs 15.75`），且於一般鼠墊 (`13_NG / 14_NG`) 顯著壓低 `45°` 交叉偶合 `-36%`（`0.256/0.212` vs `0.400/0.338`）及 `rev_glitch -35%`（`3,919` vs `6,063`）。
+  - **`bandpass3x7_r0` (`2 LB, 0-mul CSD, S20`)**：Leo 10-bit `Offline CSBC` (`Leo_2ips` `RadRMSE 41.09 vs 63.03`、`Leo_4ips` `72.05 vs 89.72`) 與 `@Certain Angle 15/16_NG` (`perp_RMSE 0.0395/0.0243`) 表現最尖銳，但受限水平消失矩導致 `|d_x/d_y| = 1.79~3.16` 及 `0.005ips` Cold Start 發散 (`RadRMSE 971.03`)。
+  - **誠實負面揭露**：在 `@Certain Angle 15/16_NG` 斜紋上，`box2_saddle3` (`perp 0.0400/0.0245`) 仍略優於 `box2_lap4` (`0.0488/0.0372`) 與 `box2_lap8` (`0.0573/0.0481`)；此外 Leo `2ips/4ips` `Cold K=2` 下除 `bp3x7` 外其餘 6 核受限 `192/256` (75%) FPN 暖機閘門鎖死在 `E_close=0.00`，將由 v4 修正。
 - **2D 次像素強各向異性 `@Certain Angle` 修復消融（`decomp_max Q6/Q7/Q8` vs `CLZ S9/S10/S11/S13`，4 資料集 × 10 變體 = 40 組，全程 `Overflow = 0`）**：
   - **C99 Bit-Exact 驗證**：`handoff_2602/test_subpel_2602.c` 經 MSVC `/W4 /WX`（0 warning）於 3 組編譯開關全數通過 **2,500 / 2,500 筆（含 500 筆高各向異性向量）0 差異 PASS**；`c_core` 同步新增 6 種模式後 11,000 幀 Bit-True 維持 **0 差異、Overflow = 0**。
   - **主戰場 `15_NG (@Certain Angle, 80,000 幀, box2_saddle3 4b>>5)`**：
@@ -152,10 +157,12 @@
    - **真實 Leo 抬鼠亮度特性**：Leo 懸空時 `yMean8 ≈ 30~42`（非 `< 8` 的全黑），故實機抬鼠判定必須啟用 `LiftMode : 3`（依賴 `yMax - yMean` 對比跳變與遠近區梯度，不可只靠 `SuperLow`）；`tog_lift.c` 亦已補齊預設 `AeZoneFar` 對 `40×40` ROI 的自動貼齊。
 9. **舊版 `parabolic_2d_decomp` 的 `|a5| >= min(d_x, d_y)` 假退避地雷與 `decomp_max Q.6` 微抖動**：
    - 在強各向異性特定角度（`15_NG`, $\lambda_1/\lambda_2 > 5.83$）下，舊版 `decomp` 會將合法 2D 橢圓峰大規模誤殺退回 1D（`FB1D = 22.0%`）產生方波；改採 `decomp_max` 可將 `FB1D` 歸零，但 `Q.6` 位寬在小分母下仍殘留 `rev_glitch = 16,275` 高頻微抖動，故 `decomp_max` 至少需 `Q.8`，或直接改採 `CLZ S9 / S10`（僅 2 次 `frac_div` 且微抖動最低）。
+10. **10-bit Leo 高速 `Cold K=2` `obs00 < 0.75 * min_var` 暖機鎖死（v3 發現、v4 修復）**：
+    - `Leo_2ips / 4ips` 靜態 FPN 佔比極高，當高速微塵模糊後 `obs00` 常高於 `0.75 * min_var` (`192/256`)，造成較低高頻增益核在 `cold` 模式下永久卡死於第 1 筆掃描 (`E_close=0`)。v4 將提高移動去相關閘門至 `244/256` (~0.953)。
 
 ---
 
 ## 5. 下一步行動清單（Next Steps）
-1. **推進 Release v3（新一代各向同性微塵強化通用 Filter 研發、雙戰場消融與 C99 同步）**：
-   - 於 [`fixed_point_core.py`](fixed_point_core.py)、[`tracker_core.py`](tracker_core.py)、[`run_normal_mode.py`](run_normal_mode.py) 與 [`c_core/`](c_core/) 實作 **`bandpass3x7_r0`、`box2_lap4`、`box2_lap8`、`dog5x5_zn`、`wide_dog5x5`** 等 0 乘法器核，並於 5 組方波資料集與 7 組玻璃資料集同場 PK `(b2+sad3)+(2d_parabolic)` 與 `bp3x7`。
-2. **後續依序推進 `v4`（CSBC 迷你/零 Anchor 生命週期建表 + 非 CSBC 替代方案）→ `v5`（Power Saving + 全場景 Skating + 總回歸套件）**。
+1. **推進 Release v4（CSBC 迷你 Anchor `mini_anchor_cold` + 共用 `ref_feat` 生命週期建表 `lifecycle_0a` + 非 CSBC 線上 FPN 替代方案）**：
+   - 於 [`fixed_point_core.py`](fixed_point_core.py) 與 [`c_core/`](c_core/) 實作 Stride-2 `mini_anchor_cold` (`128~162 B`) 與 `lifecycle_0a` (`0 B` Anchor, Boot/Lift-Land/異常衰減重建時機)，同步實作 `spatial_dz`、`online_feat_iir` 對照並跑 C99 Bit-True + 動態注塵恢復消融。
+2. **推進 Release v5（Power Saving `Run0..3 + Sleep1..3` CSBC 喚醒 + 全場景 Skating + 總回歸套件 + IC 交接架構總結）**。

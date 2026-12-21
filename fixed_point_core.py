@@ -483,6 +483,185 @@ def box2_saddle3_int(raw_frame, shift_bits=5, feat_bits=4):
     return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
 
 
+def csd_bandpass3x7_r0_int(raw_frame, shift_bits=5, feat_bits=8):
+    """
+    0 硬體乘法器 CSD 逐列零和 3x7 雙消失矩帶通濾波器:
+      - Row0/2 = [4, -4, -8, 16, -8, -4, 4] (row_sum=0, 消滅水平 Row-FPN 與二次光暈)
+      - Row1   = [6, -20, 0, 28, 0, -20, 6] (row_sum=0, L1=176)
+      - 僅需 2 條 Line Buffer，累加器 S20 檢查，valid -> (h-2, w-6)
+    """
+    x = np.asarray(raw_frame, dtype=np.int32)
+    h, w = x.shape
+
+    s0_p4 = (
+        x[0:h - 2, 0:w - 6] + x[0:h - 2, 6:w]
+        + x[2:h, 0:w - 6] + x[2:h, 6:w]
+    )
+    s0_m4 = (
+        x[0:h - 2, 1:w - 5] + x[0:h - 2, 5:w - 1]
+        + x[2:h, 1:w - 5] + x[2:h, 5:w - 1]
+    )
+    s0_m8 = (
+        x[0:h - 2, 2:w - 4] + x[0:h - 2, 4:w - 2]
+        + x[2:h, 2:w - 4] + x[2:h, 4:w - 2]
+    )
+    s0_p16 = x[0:h - 2, 3:w - 3] + x[2:h, 3:w - 3]
+
+    s1_p6 = x[1:h - 1, 0:w - 6] + x[1:h - 1, 6:w]
+    s1_m20 = x[1:h - 1, 1:w - 5] + x[1:h - 1, 5:w - 1]
+    s1_p28 = x[1:h - 1, 3:w - 3]
+
+    acc = (
+        (s0_p16 << 4) + (s0_p4 << 2) - (s0_m4 << 2) - (s0_m8 << 3)
+        + (s1_p28 << 5) - (s1_p28 << 2)
+        + (s1_p6 << 2) + (s1_p6 << 1)
+        - (s1_m20 << 4) - (s1_m20 << 2)
+    )
+
+    max_acc = int(np.max(np.abs(acc)))
+    ovf_cnt = int(np.sum((acc > ((1 << 19) - 1)) | (acc < -(1 << 19))))
+
+    q = sym_round_rshift_arr(acc, shift_bits)
+    lim = (1 << (feat_bits - 1)) - 1
+    sat_cnt = int(np.sum((q > lim) | (q < -lim)))
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
+
+
+def box2_lap4_int(raw_frame, shift_bits=5, feat_bits=4):
+    """
+    0 硬體乘法器 等向微塵強化濾波器: box2 + 4-neighbor Laplacian
+      - Stage 1: box2 (2x2 純加法總和, valid -> (h-1, w-1), 1 LB)
+      - Stage 2: 4*center - N - S - W - E (valid -> (h-3, w-3), 2 LB, L1=16, chk S16)
+    """
+    x = np.asarray(raw_frame, dtype=np.int32)
+    b = x[:-1, :-1] + x[:-1, 1:] + x[1:, :-1] + x[1:, 1:]
+    acc = (
+        (b[1:-1, 1:-1] << 2)
+        - b[:-2, 1:-1] - b[2:, 1:-1]
+        - b[1:-1, :-2] - b[1:-1, 2:]
+    )
+    max_acc = int(np.max(np.abs(acc)))
+    ovf_cnt = int(np.sum((acc > 32767) | (acc < -32768)))
+
+    q = sym_round_rshift_arr(acc, shift_bits)
+    lim = (1 << (feat_bits - 1)) - 1
+    sat_cnt = int(np.sum((q > lim) | (q < -lim)))
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
+
+
+def box2_lap8_int(raw_frame, shift_bits=5, feat_bits=4):
+    """
+    0 硬體乘法器 等向微塵強化濾波器: box2 + 8-neighbor Laplacian
+      - Stage 1: box2 (2x2 純加法總和, valid -> (h-1, w-1), 1 LB)
+      - Stage 2: 8*center - ring8 (valid -> (h-3, w-3), 2 LB, L1=40, chk S18)
+    """
+    x = np.asarray(raw_frame, dtype=np.int32)
+    b = x[:-1, :-1] + x[:-1, 1:] + x[1:, :-1] + x[1:, 1:]
+    ring8 = (
+        b[:-2, :-2] + b[:-2, 1:-1] + b[:-2, 2:]
+        + b[1:-1, :-2] + b[1:-1, 2:]
+        + b[2:, :-2] + b[2:, 1:-1] + b[2:, 2:]
+    )
+    acc = (b[1:-1, 1:-1] << 3) - ring8
+    max_acc = int(np.max(np.abs(acc)))
+    ovf_cnt = int(np.sum((acc > ((1 << 17) - 1)) | (acc < -(1 << 17))))
+
+    q = sym_round_rshift_arr(acc, shift_bits)
+    lim = (1 << (feat_bits - 1)) - 1
+    sat_cnt = int(np.sum((q > lim) | (q < -lim)))
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
+
+
+def dog5x5_zn_int(raw_frame, shift_bits=5, feat_bits=4):
+    """
+    0 硬體乘法器 5x5 零均值等向高斯差分 (DoG) 濾波器:
+      [[ 0,-1,-2,-1, 0],
+       [-1, 0, 2, 0,-1],
+       [-2, 2, 8, 2,-2],
+       [-1, 0, 2, 0,-1],
+       [ 0,-1,-2,-1, 0]]
+      - 權重均為 {±1, ±2, +8} (純移位加減, 0 mul, 4 LB, valid -> (h-4, w-4), L1=32, chk S18)
+    """
+    x = np.asarray(raw_frame, dtype=np.int32)
+    h, w = x.shape
+    s_p8 = x[2:h - 2, 2:w - 2]
+    s_p2 = (
+        x[1:h - 3, 2:w - 2] + x[3:h - 1, 2:w - 2]
+        + x[2:h - 2, 1:w - 3] + x[2:h - 2, 3:w - 1]
+    )
+    s_m1 = (
+        x[0:h - 4, 1:w - 3] + x[0:h - 4, 3:w - 1]
+        + x[1:h - 3, 0:w - 4] + x[1:h - 3, 4:w]
+        + x[3:h - 1, 0:w - 4] + x[3:h - 1, 4:w]
+        + x[4:h, 1:w - 3] + x[4:h, 3:w - 1]
+    )
+    s_m2 = (
+        x[0:h - 4, 2:w - 2] + x[4:h, 2:w - 2]
+        + x[2:h - 2, 0:w - 4] + x[2:h - 2, 4:w]
+    )
+    acc = (s_p8 << 3) + (s_p2 << 1) - (s_m2 << 1) - s_m1
+    max_acc = int(np.max(np.abs(acc)))
+    ovf_cnt = int(np.sum((acc > ((1 << 17) - 1)) | (acc < -(1 << 17))))
+
+    q = sym_round_rshift_arr(acc, shift_bits)
+    lim = (1 << (feat_bits - 1)) - 1
+    sat_cnt = int(np.sum((q > lim) | (q < -lim)))
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
+
+
+def wide_dog5x5_int(raw_frame, shift_bits=5, feat_bits=4):
+    """
+    0 硬體乘法器 5x5 寬頻等向高斯差分 (Wide DoG) 濾波器:
+      [[-1,-2,-3,-2,-1],
+       [-2, 2, 4, 2,-2],
+       [-3, 4, 8, 4,-3],
+       [-2, 2, 4, 2,-2],
+       [-1,-2,-3,-2,-1]]
+      - 權重為 {-1,-2,-3,+2,+4,+8} (純移位加減, 0 mul, 4 LB, valid -> (h-4, w-4), L1=64, chk S18)
+    """
+    x = np.asarray(raw_frame, dtype=np.int32)
+    h, w = x.shape
+    s_p8 = x[2:h - 2, 2:w - 2]
+    s_p4 = (
+        x[1:h - 3, 2:w - 2] + x[3:h - 1, 2:w - 2]
+        + x[2:h - 2, 1:w - 3] + x[2:h - 2, 3:w - 1]
+    )
+    s_p2 = (
+        x[1:h - 3, 1:w - 3] + x[1:h - 3, 3:w - 1]
+        + x[3:h - 1, 1:w - 3] + x[3:h - 1, 3:w - 1]
+    )
+    s_m1 = (
+        x[0:h - 4, 0:w - 4] + x[0:h - 4, 4:w]
+        + x[4:h, 0:w - 4] + x[4:h, 4:w]
+    )
+    s_m2 = (
+        x[0:h - 4, 1:w - 3] + x[0:h - 4, 3:w - 1]
+        + x[1:h - 3, 0:w - 4] + x[1:h - 3, 4:w]
+        + x[3:h - 1, 0:w - 4] + x[3:h - 1, 4:w]
+        + x[4:h, 1:w - 3] + x[4:h, 3:w - 1]
+    )
+    s_m3 = (
+        x[0:h - 4, 2:w - 2] + x[4:h, 2:w - 2]
+        + x[2:h - 2, 0:w - 4] + x[2:h - 2, 4:w]
+    )
+    acc = (
+        (s_p8 << 3) + (s_p4 << 2) + (s_p2 << 1)
+        - s_m1 - (s_m2 << 1) - ((s_m3 << 1) + s_m3)
+    )
+    max_acc = int(np.max(np.abs(acc)))
+    ovf_cnt = int(np.sum((acc > ((1 << 17) - 1)) | (acc < -(1 << 17))))
+
+    q = sym_round_rshift_arr(acc, shift_bits)
+    lim = (1 << (feat_bits - 1)) - 1
+    sat_cnt = int(np.sum((q > lim) | (q < -lim)))
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
+
+
 def optnavi_ctrl_int(raw_frame, shift_bits=5, feat_bits=8, flat_bias=0):
     """
     純整數 OptNavi 原廠對照組濾波器 (0 乘法器):
@@ -1214,9 +1393,25 @@ class FixedPointTracker:
             filt_bits, filt_formula = P_in + 2, "S(P_in+2)"
             N = int(self.feat_bits)
             has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
-        elif bt == 'box2_saddle3':
+        elif bt == 'bandpass3x7_r0':
+            W_f, H_f = max(8, W - 6), max(8, H - 2)
+            filt_bits, filt_formula = P_in + 8, "S(P_in+8)"
+            N = int(self.feat_bits)
+            has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
+        elif bt in ('box2_saddle3', 'box2_lap4', 'box2_lap8'):
             W_f, H_f = max(8, W - 3), max(8, H - 3)
-            filt_bits, filt_formula = P_in + 4, "S(P_in+4)"
+            if bt == 'box2_lap8':
+                filt_bits, filt_formula = P_in + 6, "S(P_in+6)"
+            else:
+                filt_bits, filt_formula = P_in + 4, "S(P_in+4)"
+            N = int(self.feat_bits)
+            has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
+        elif bt in ('dog5x5_zn', 'wide_dog5x5'):
+            W_f, H_f = max(8, W - 4), max(8, H - 4)
+            if bt == 'wide_dog5x5':
+                filt_bits, filt_formula = P_in + 6, "S(P_in+6)"
+            else:
+                filt_bits, filt_formula = P_in + 5, "S(P_in+5)"
             N = int(self.feat_bits)
             has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
         elif bt == 'optnavi_ctrl':
@@ -1414,20 +1609,17 @@ class FixedPointTracker:
     def _validate_filter_config(self):
         """嚴格檢查定點數模式濾波器配置，禁止靜默 fallback 回 bandpass3x7"""
         bt = str(self.bandpass_type).lower()
-        if bt == 'corner3x3':
+        if bt in ('corner3x3', 'optnavi_ctrl', 'box2_saddle3', 'box2_lap4', 'box2_lap8', 'dog5x5_zn', 'wide_dog5x5'):
             return
         if self.use_corner_filter and (not self.use_bandpass_filter) and bt == 'none':
             return
-        if bt == 'optnavi_ctrl':
-            return
-        if bt == 'box2_saddle3':
-            return
-        if self.use_bandpass_filter and bt == 'bandpass3x7':
+        if self.use_bandpass_filter and bt in ('bandpass3x7', 'bandpass3x7_r0'):
             return
         raise ValueError(
             f"FixedPointTracker 不支援的濾波器設定: bandpass_type={self.bandpass_type!r}, "
             f"use_bandpass_filter={self.use_bandpass_filter}, use_corner_filter={self.use_corner_filter}。"
-            f"支援選項: 'bandpass3x7', 'optnavi_ctrl', 'box2_saddle3', 'corner3x3'。"
+            f"支援選項: 'bandpass3x7', 'bandpass3x7_r0', 'box2_lap4', 'box2_lap8', "
+            f"'dog5x5_zn', 'wide_dog5x5', 'optnavi_ctrl', 'box2_saddle3', 'corner3x3'。"
         )
 
     def _apply_surface_profile(self, surf):
@@ -1504,6 +1696,26 @@ class FixedPointTracker:
             feat, sat_c, tot_p, m_acc, ovf = box2_saddle3_int(
                 raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
             )
+        elif bt == 'box2_lap4':
+            feat, sat_c, tot_p, m_acc, ovf = box2_lap4_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
+            )
+        elif bt == 'box2_lap8':
+            feat, sat_c, tot_p, m_acc, ovf = box2_lap8_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
+            )
+        elif bt == 'dog5x5_zn':
+            feat, sat_c, tot_p, m_acc, ovf = dog5x5_zn_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
+            )
+        elif bt == 'wide_dog5x5':
+            feat, sat_c, tot_p, m_acc, ovf = wide_dog5x5_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
+            )
+        elif self.use_bandpass_filter and bt == 'bandpass3x7_r0':
+            feat, sat_c, tot_p, m_acc, ovf = csd_bandpass3x7_r0_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
+            )
         elif self.use_bandpass_filter and bt == 'bandpass3x7':
             feat, sat_c, tot_p, m_acc, ovf = csd_bandpass3x7_int(
                 raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
@@ -1512,7 +1724,8 @@ class FixedPointTracker:
             raise ValueError(
                 f"FixedPointTracker 不支援的濾波器設定: bandpass_type={self.bandpass_type!r}, "
                 f"use_bandpass_filter={self.use_bandpass_filter}, use_corner_filter={self.use_corner_filter}。"
-                f"支援選項: 'bandpass3x7', 'optnavi_ctrl', 'box2_saddle3', 'corner3x3'。"
+                f"支援選項: 'bandpass3x7', 'bandpass3x7_r0', 'box2_lap4', 'box2_lap8', "
+                f"'dog5x5_zn', 'wide_dog5x5', 'optnavi_ctrl', 'box2_saddle3', 'corner3x3'。"
             )
 
         self.fp_stats['sat_pixels'] += sat_c
@@ -2263,8 +2476,19 @@ class FixedPointTracker:
                 var_th = self.desk_enter_var_q8
                 quad_th = self.desk_enter_min_quad_act
             else:
-                # 低位寬 (如 4b>>8) 因飽和裁切至 ±lim 會壓縮高紋理變異數，變異數門檻多右移 1 bit，四象限活躍門檻維持原值 (140) 防髒玻璃誤觸發
-                delta_sh = max(0, int(self.feat_shift) - 5)
+                # 低位寬 (如 4b>>base_sh8) 因飽和裁切至 ±lim 會壓縮高紋理變異數，變異數門檻多右移 1 bit，四象限活躍門檻維持原值防髒玻璃誤觸發
+                base_sh8_map = {
+                    'bandpass3x7': 5,
+                    'bandpass3x7_r0': 4,
+                    'box2_lap4': 1,
+                    'box2_lap8': 2,
+                    'dog5x5_zn': 2,
+                    'wide_dog5x5': 3,
+                    'box2_saddle3': 1,
+                    'optnavi_ctrl': 2,
+                }
+                base_sh8 = base_sh8_map.get(str(self.bandpass_type).lower(), 5)
+                delta_sh = max(0, int(self.feat_shift) - base_sh8)
                 act_th = max(1, 16 >> delta_sh)
                 var_th = max(256, self.desk_enter_var_q8 >> (2 * delta_sh + 1))
                 quad_th = self.desk_enter_min_quad_act

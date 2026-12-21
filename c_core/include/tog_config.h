@@ -30,10 +30,15 @@ typedef enum {
 } TogFpnMode;
 
 typedef enum {
-    TOG_FILTER_BANDPASS3X7  = 0,
-    TOG_FILTER_CORNER3X3    = 1,
-    TOG_FILTER_BOX2_SADDLE3 = 2,
-    TOG_FILTER_OPTNAVI_CTRL = 3
+    TOG_FILTER_BANDPASS3X7    = 0,
+    TOG_FILTER_CORNER3X3      = 1,
+    TOG_FILTER_BOX2_SADDLE3   = 2,
+    TOG_FILTER_OPTNAVI_CTRL   = 3,
+    TOG_FILTER_BANDPASS3X7_R0 = 4,
+    TOG_FILTER_BOX2_LAP4      = 5,
+    TOG_FILTER_BOX2_LAP8      = 6,
+    TOG_FILTER_DOG5X5_ZN      = 7,
+    TOG_FILTER_WIDE_DOG5X5    = 8
 } TogFilterType;
 
 typedef enum {

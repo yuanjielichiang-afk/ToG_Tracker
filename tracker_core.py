@@ -100,6 +100,41 @@ class NormalModeTracker:
         ], dtype=np.float32)
         self.k_bandpass3x7_r0_norm = self.k_bandpass3x7_r0 / (np.sum(np.abs(self.k_bandpass3x7_r0)) + 1e-6) * 4.0
 
+        # 0b2. v3 0-mul 等向微塵強化核: box2_lap4, box2_lap8, dog5x5_zn, wide_dog5x5
+        self.k_box2_lap4 = np.array([
+            [ 0, -1, -1,  0],
+            [-1,  2,  2, -1],
+            [-1,  2,  2, -1],
+            [ 0, -1, -1,  0]
+        ], dtype=np.float32)
+        self.k_box2_lap4_norm = self.k_box2_lap4 / (np.sum(np.abs(self.k_box2_lap4)) + 1e-6) * 4.0
+
+        self.k_box2_lap8 = np.array([
+            [-1, -2, -2, -1],
+            [-2,  5,  5, -2],
+            [-2,  5,  5, -2],
+            [-1, -2, -2, -1]
+        ], dtype=np.float32)
+        self.k_box2_lap8_norm = self.k_box2_lap8 / (np.sum(np.abs(self.k_box2_lap8)) + 1e-6) * 4.0
+
+        self.k_dog5x5_zn = np.array([
+            [ 0, -1, -2, -1,  0],
+            [-1,  0,  2,  0, -1],
+            [-2,  2,  8,  2, -2],
+            [-1,  0,  2,  0, -1],
+            [ 0, -1, -2, -1,  0]
+        ], dtype=np.float32)
+        self.k_dog5x5_zn_norm = self.k_dog5x5_zn / (np.sum(np.abs(self.k_dog5x5_zn)) + 1e-6) * 4.0
+
+        self.k_wide_dog5x5 = np.array([
+            [-1, -2, -3, -2, -1],
+            [-2,  2,  4,  2, -2],
+            [-3,  4,  8,  4, -3],
+            [-2,  2,  4,  2, -2],
+            [-1, -2, -3, -2, -1]
+        ], dtype=np.float32)
+        self.k_wide_dog5x5_norm = self.k_wide_dog5x5 / (np.sum(np.abs(self.k_wide_dog5x5)) + 1e-6) * 4.0
+
         # 0c. 5x7 扁長方形零均值帶通核 (需 4 條 Line Buffer, 35 MAC, 中心補償至 206 使總和為 0.0)
         self.k_bandpass5x7 = np.array([
             [ 2,  -5, -11, -17, -11,  -5,   2],
@@ -241,6 +276,14 @@ class NormalModeTracker:
             return self.apply_corner_filter(flt, mode='valid', flat_bias=0.0)
         elif self.bandpass_type == 'box2_saddle3':
             return convolve2d(frame, self.k_box2_saddle3, mode='valid')
+        elif self.bandpass_type == 'box2_lap4':
+            return convolve2d(frame, self.k_box2_lap4_norm, mode='valid')
+        elif self.bandpass_type == 'box2_lap8':
+            return convolve2d(frame, self.k_box2_lap8_norm, mode='valid')
+        elif self.bandpass_type == 'dog5x5_zn':
+            return convolve2d(frame, self.k_dog5x5_zn_norm, mode='valid')
+        elif self.bandpass_type == 'wide_dog5x5':
+            return convolve2d(frame, self.k_wide_dog5x5_norm, mode='valid')
         elif self.bandpass_type == 'corner3x3':
             return self.apply_corner_filter(frame, mode='valid')
         else:

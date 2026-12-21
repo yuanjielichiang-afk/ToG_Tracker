@@ -172,10 +172,15 @@ bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
         } else if (strcmp(key, "RawShrinkBit") == 0) {
             cfg->raw_shrink_bit = atoi(tok);
         } else if (strcmp(key, "FilterType") == 0) {
-            if (streq_ci(tok, "bandpass3x7"))       cfg->filter_type = TOG_FILTER_BANDPASS3X7;
-            else if (streq_ci(tok, "corner3x3"))    cfg->filter_type = TOG_FILTER_CORNER3X3;
-            else if (streq_ci(tok, "box2_saddle3")) cfg->filter_type = TOG_FILTER_BOX2_SADDLE3;
-            else if (streq_ci(tok, "optnavi_ctrl")) cfg->filter_type = TOG_FILTER_OPTNAVI_CTRL;
+            if (streq_ci(tok, "bandpass3x7"))         cfg->filter_type = TOG_FILTER_BANDPASS3X7;
+            else if (streq_ci(tok, "bandpass3x7_r0")) cfg->filter_type = TOG_FILTER_BANDPASS3X7_R0;
+            else if (streq_ci(tok, "box2_lap4"))      cfg->filter_type = TOG_FILTER_BOX2_LAP4;
+            else if (streq_ci(tok, "box2_lap8"))      cfg->filter_type = TOG_FILTER_BOX2_LAP8;
+            else if (streq_ci(tok, "dog5x5_zn"))      cfg->filter_type = TOG_FILTER_DOG5X5_ZN;
+            else if (streq_ci(tok, "wide_dog5x5"))    cfg->filter_type = TOG_FILTER_WIDE_DOG5X5;
+            else if (streq_ci(tok, "corner3x3"))      cfg->filter_type = TOG_FILTER_CORNER3X3;
+            else if (streq_ci(tok, "box2_saddle3"))   cfg->filter_type = TOG_FILTER_BOX2_SADDLE3;
+            else if (streq_ci(tok, "optnavi_ctrl"))   cfg->filter_type = TOG_FILTER_OPTNAVI_CTRL;
         } else if (strcmp(key, "FeatureBits") == 0) {
             cfg->feature_bits = atoi(tok);
         } else if (strcmp(key, "FeatureShift") == 0) {

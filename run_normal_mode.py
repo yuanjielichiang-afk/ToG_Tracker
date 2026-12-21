@@ -174,6 +174,10 @@ def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpas
     filter_short_map = {
         'bandpass3x7': 'bp3x7',
         'bandpass3x7_r0': 'bp3x7r0',
+        'box2_lap4': 'b2lap4',
+        'box2_lap8': 'b2lap8',
+        'dog5x5_zn': 'dog5zn',
+        'wide_dog5x5': 'wdog5',
         'bandpass5x7': 'bp5x7',
         'bandpass7': 'bp7',
         'bandpass5': 'bp5',
@@ -361,8 +365,8 @@ def main():
                         help="[SearchRadius] 搜尋半徑 (預設: 36x36/40x40 ROI 為 1)")
     parser.add_argument("--plot", action="store_true", default=True, help="是否生成 2D 軌跡折線圖 (預設開啟)")
     parser.add_argument("--filter-type", "--filter", dest="filter_type", default="bandpass3x7",
-                        choices=["bandpass3x7", "bandpass3x7_r0", "bandpass5x7", "bandpass7", "bandpass5", "bandpass5_sep", "optnavi_ctrl", "box2_saddle3", "corner3x3", "none"],
-                        help="[FilterType] 單級前處理濾波器 (預設: bandpass3x7；optnavi_ctrl；box2_saddle3；corner3x3)")
+                        choices=["bandpass3x7", "bandpass3x7_r0", "box2_lap4", "box2_lap8", "dog5x5_zn", "wide_dog5x5", "bandpass5x7", "bandpass7", "bandpass5", "bandpass5_sep", "optnavi_ctrl", "box2_saddle3", "corner3x3", "none"],
+                        help="[FilterType] 單級前處理濾波器 (預設: bandpass3x7；等向新核: box2_lap4 / box2_lap8 / dog5x5_zn / wide_dog5x5 / bandpass3x7_r0)")
     parser.add_argument("--bandpass", action="store_true", default=True, help="啟用帶通濾波器前處理 (相容舊參數)")
     parser.add_argument("--no-bandpass", dest="bandpass", action="store_false", help="關閉帶通濾波器")
     parser.add_argument("--gain-norm", default="none", choices=["none", "median", "mean"],
@@ -632,7 +636,11 @@ def main():
     # 硬體開銷與算力評估 (嚴格以 RTL Raster-Scan 所需 H_k - 1 條 Line Buffer 計算，對標原廠 7x7 的 6 條 Line Buffer)
     hw_specs = {
         'bandpass3x7':    {'win_rows': 3, 'line_buffers': 2, 'macs_per_pix': 21, 'sram_savings_pct': 66.7, 'mac_savings_pct': 57.1, 'desc': '3x7 扁長方形零均值核 (僅2條LineBuf, 對稱僅6乘法, valid內縮)'},
-        'bandpass3x7_r0': {'win_rows': 3, 'line_buffers': 2, 'macs_per_pix': 21, 'sram_savings_pct': 66.7, 'mac_savings_pct': 57.1, 'desc': '3x7 逐列零和雙消失矩核 (僅2條LineBuf, 100%消滅Row-FPN與二次光暈)'},
+        'bandpass3x7_r0': {'win_rows': 3, 'line_buffers': 2, 'macs_per_pix': 21, 'sram_savings_pct': 66.7, 'mac_savings_pct': 57.1, 'desc': '3x7 逐列零和雙消失矩核 (僅2條LineBuf, 0乘法CSD, 100%消滅Row-FPN與二次光暈)'},
+        'box2_lap4':      {'win_rows': 4, 'line_buffers': 3, 'macs_per_pix': 12, 'sram_savings_pct': 50.0, 'mac_savings_pct': 75.5, 'desc': 'Box2x2 + 4-Laplacian 等向強化核 (3條LineBuf, 0乘法, S16)'},
+        'box2_lap8':      {'win_rows': 4, 'line_buffers': 3, 'macs_per_pix': 16, 'sram_savings_pct': 50.0, 'mac_savings_pct': 67.3, 'desc': 'Box2x2 + 8-Laplacian 雙通道等向強化核 (3條LineBuf, 0乘法, S18)'},
+        'dog5x5_zn':      {'win_rows': 5, 'line_buffers': 4, 'macs_per_pix': 21, 'sram_savings_pct': 33.3, 'mac_savings_pct': 57.1, 'desc': '5x5 零均值等向 DoG 核 (4條LineBuf, {±1,±2,+8} 0乘法, S18)'},
+        'wide_dog5x5':    {'win_rows': 5, 'line_buffers': 4, 'macs_per_pix': 25, 'sram_savings_pct': 33.3, 'mac_savings_pct': 49.0, 'desc': '5x5 寬頻等向 DoG 核 (4條LineBuf, {-1,-2,-3,+2,+4,+8} 0乘法, S18)'},
         'bandpass5x7':    {'win_rows': 5, 'line_buffers': 4, 'macs_per_pix': 35, 'sram_savings_pct': 33.3, 'mac_savings_pct': 28.6, 'desc': '5x7 扁長方形零均值核 (4條LineBuf, 總和=0.0)'},
         'bandpass7':      {'win_rows': 7, 'line_buffers': 6, 'macs_per_pix': 49, 'sram_savings_pct': 0.0,  'mac_savings_pct': 0.0,  'desc': '7x7 同心零均值帶通核 (原廠基準 6條LineBuf, 總和=0.0)'},
         'bandpass5':      {'win_rows': 5, 'line_buffers': 4, 'macs_per_pix': 25, 'sram_savings_pct': 33.3, 'mac_savings_pct': 49.0, 'desc': '5x5 同心零均值帶通核 (4條LineBuf, 總和=0.0)'},
@@ -672,8 +680,15 @@ def main():
 
     max_phys_v = float(args.max_phys_v)
     search_candidates = (2 * search_radius + 1) ** 2
-    eff_w = (roi_w - 6) if '3x7' in filter_type else (roi_w - 2 * (search_radius + 2))
-    eff_h = (roi_h - 2) if '3x7' in filter_type else (roi_h - 2 * (search_radius + 2))
+    if '3x7' in filter_type:
+        eff_w, eff_h = (roi_w - 6), (roi_h - 2)
+    elif filter_type in ('box2_saddle3', 'box2_lap4', 'box2_lap8'):
+        eff_w, eff_h = (roi_w - 3), (roi_h - 3)
+    elif filter_type in ('dog5x5_zn', 'wide_dog5x5'):
+        eff_w, eff_h = (roi_w - 4), (roi_h - 4)
+    else:
+        eff_w = roi_w - 2 * (search_radius + 2)
+        eff_h = roi_h - 2 * (search_radius + 2)
     corr_macs_per_frame = search_candidates * max(64, eff_w * eff_h)
     use_bandpass = (filter_type not in ('none', 'corner3x3'))
     fpn_model = None

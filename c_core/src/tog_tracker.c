@@ -149,6 +149,26 @@ static void preprocess_frame(
         meta = tog_filter_box2_saddle3(
             raw, w, h, stride, t->feat_shift, t->feat_bits, t->scratch_i32, out_feat);
         break;
+    case TOG_FILTER_BANDPASS3X7_R0:
+        meta = tog_filter_bandpass3x7_r0(
+            raw, w, h, stride, t->feat_shift, t->feat_bits, out_feat);
+        break;
+    case TOG_FILTER_BOX2_LAP4:
+        meta = tog_filter_box2_lap4(
+            raw, w, h, stride, t->feat_shift, t->feat_bits, t->scratch_i32, out_feat);
+        break;
+    case TOG_FILTER_BOX2_LAP8:
+        meta = tog_filter_box2_lap8(
+            raw, w, h, stride, t->feat_shift, t->feat_bits, t->scratch_i32, out_feat);
+        break;
+    case TOG_FILTER_DOG5X5_ZN:
+        meta = tog_filter_dog5x5_zn(
+            raw, w, h, stride, t->feat_shift, t->feat_bits, out_feat);
+        break;
+    case TOG_FILTER_WIDE_DOG5X5:
+        meta = tog_filter_wide_dog5x5(
+            raw, w, h, stride, t->feat_shift, t->feat_bits, out_feat);
+        break;
     case TOG_FILTER_BANDPASS3X7:
     default:
         meta = tog_filter_bandpass3x7(
@@ -793,7 +813,19 @@ static bool update_auto_surface_fsm(
             var_th  = t->cfg.desk_enter_var_q8;
             quad_th = t->cfg.desk_enter_min_quad_act;
         } else {
-            int32_t delta_sh = i32_max(0, t->feat_shift - 5);
+            int32_t base_sh8 = 5;
+            switch (t->active_filter) {
+            case TOG_FILTER_BANDPASS3X7_R0: base_sh8 = 4; break;
+            case TOG_FILTER_BOX2_LAP4:      base_sh8 = 1; break;
+            case TOG_FILTER_BOX2_LAP8:      base_sh8 = 2; break;
+            case TOG_FILTER_DOG5X5_ZN:      base_sh8 = 2; break;
+            case TOG_FILTER_WIDE_DOG5X5:    base_sh8 = 3; break;
+            case TOG_FILTER_BOX2_SADDLE3:   base_sh8 = 1; break;
+            case TOG_FILTER_OPTNAVI_CTRL:   base_sh8 = 2; break;
+            case TOG_FILTER_BANDPASS3X7:
+            default:                        base_sh8 = 5; break;
+            }
+            int32_t delta_sh = i32_max(0, t->feat_shift - base_sh8);
             act_th  = i32_max(1, 16 >> delta_sh);
             var_th  = i32_max(256, t->cfg.desk_enter_var_q8 >> (2 * delta_sh + 1));
             quad_th = t->cfg.desk_enter_min_quad_act;

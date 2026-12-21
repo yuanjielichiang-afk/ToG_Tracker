@@ -335,3 +335,213 @@ TogFilterMeta tog_filter_optnavi_ctrl(
 
     return corner3x3_core_i32(scratch_i32, sw, sh, sw, shift_bits, feat_bits, flat_bias, 20, out_feat);
 }
+
+TogFilterMeta tog_filter_bandpass3x7_r0(
+    const int16_t *raw, int w, int h, int stride,
+    int shift_bits, int feat_bits, int16_t *out_feat)
+{
+    TogFilterMeta meta = { 0, 0, 0, 0, 0, 0 };
+    if (w <= 6 || h <= 2) return meta;
+    const int fw = w - 6;
+    const int fh = h - 2;
+    const int32_t lim = (1 << (feat_bits - 1)) - 1;
+    meta.feat_w = fw;
+    meta.feat_h = fh;
+    meta.total_pix = fw * fh;
+
+    for (int y = 0; y < fh; ++y) {
+        const int16_t *r0 = raw + (y + 0) * stride;
+        const int16_t *r1 = raw + (y + 1) * stride;
+        const int16_t *r2 = raw + (y + 2) * stride;
+        int16_t *dst = out_feat + y * fw;
+        for (int x = 0; x < fw; ++x) {
+            int32_t s0_p4  = (int32_t)r0[x + 0] + r0[x + 6] + r2[x + 0] + r2[x + 6];
+            int32_t s0_m4  = (int32_t)r0[x + 1] + r0[x + 5] + r2[x + 1] + r2[x + 5];
+            int32_t s0_m8  = (int32_t)r0[x + 2] + r0[x + 4] + r2[x + 2] + r2[x + 4];
+            int32_t s0_p16 = (int32_t)r0[x + 3] + r2[x + 3];
+
+            int32_t s1_p6  = (int32_t)r1[x + 0] + r1[x + 6];
+            int32_t s1_m20 = (int32_t)r1[x + 1] + r1[x + 5];
+            int32_t s1_p28 = (int32_t)r1[x + 3];
+
+            int32_t acc = (s0_p16 << 4) + (s0_p4 << 2) - (s0_m4 << 2) - (s0_m8 << 3)
+                        + (s1_p28 << 5) - (s1_p28 << 2)
+                        + (s1_p6 << 2) + (s1_p6 << 1)
+                        - (s1_m20 << 4) - (s1_m20 << 2);
+
+            int32_t aabs = i32_abs(acc);
+            if (aabs > meta.max_acc) meta.max_acc = aabs;
+            if (acc > ((1 << 19) - 1) || acc < -(1 << 19)) meta.ovf_cnt++;
+            int32_t q = (int32_t)tog_sym_round_rshift(acc, shift_bits);
+            if (q > lim || q < -lim) meta.sat_cnt++;
+            dst[x] = (int16_t)i32_clamp(q, -lim, lim);
+        }
+    }
+    return meta;
+}
+
+static void fill_box2_i32(const int16_t *raw, int w, int h, int stride, int32_t *scratch_i32)
+{
+    const int bw = w - 1;
+    const int bh = h - 1;
+    for (int y = 0; y < bh; ++y) {
+        const int16_t *r0 = raw + (y + 0) * stride;
+        const int16_t *r1 = raw + (y + 1) * stride;
+        int32_t *bd = scratch_i32 + y * bw;
+        for (int x = 0; x < bw; ++x) {
+            bd[x] = (int32_t)r0[x] + r0[x + 1] + r1[x] + r1[x + 1];
+        }
+    }
+}
+
+TogFilterMeta tog_filter_box2_lap4(
+    const int16_t *raw, int w, int h, int stride,
+    int shift_bits, int feat_bits, int32_t *scratch_i32, int16_t *out_feat)
+{
+    TogFilterMeta meta = { 0, 0, 0, 0, 0, 0 };
+    if (w <= 3 || h <= 3) return meta;
+    fill_box2_i32(raw, w, h, stride, scratch_i32);
+
+    const int bw = w - 1;
+    const int fw = w - 3;
+    const int fh = h - 3;
+    const int32_t lim = (1 << (feat_bits - 1)) - 1;
+    meta.feat_w = fw;
+    meta.feat_h = fh;
+    meta.total_pix = fw * fh;
+
+    for (int y = 0; y < fh; ++y) {
+        const int32_t *b0 = scratch_i32 + (y + 0) * bw;
+        const int32_t *b1 = scratch_i32 + (y + 1) * bw;
+        const int32_t *b2 = scratch_i32 + (y + 2) * bw;
+        int16_t *dst = out_feat + y * fw;
+        for (int x = 0; x < fw; ++x) {
+            int32_t acc = (b1[x + 1] << 2) - b0[x + 1] - b2[x + 1] - b1[x + 0] - b1[x + 2];
+            int32_t aabs = i32_abs(acc);
+            if (aabs > meta.max_acc) meta.max_acc = aabs;
+            if (acc > 32767 || acc < -32768) meta.ovf_cnt++;
+            int32_t q = (int32_t)tog_sym_round_rshift(acc, shift_bits);
+            if (q > lim || q < -lim) meta.sat_cnt++;
+            dst[x] = (int16_t)i32_clamp(q, -lim, lim);
+        }
+    }
+    return meta;
+}
+
+TogFilterMeta tog_filter_box2_lap8(
+    const int16_t *raw, int w, int h, int stride,
+    int shift_bits, int feat_bits, int32_t *scratch_i32, int16_t *out_feat)
+{
+    TogFilterMeta meta = { 0, 0, 0, 0, 0, 0 };
+    if (w <= 3 || h <= 3) return meta;
+    fill_box2_i32(raw, w, h, stride, scratch_i32);
+
+    const int bw = w - 1;
+    const int fw = w - 3;
+    const int fh = h - 3;
+    const int32_t lim = (1 << (feat_bits - 1)) - 1;
+    meta.feat_w = fw;
+    meta.feat_h = fh;
+    meta.total_pix = fw * fh;
+
+    for (int y = 0; y < fh; ++y) {
+        const int32_t *b0 = scratch_i32 + (y + 0) * bw;
+        const int32_t *b1 = scratch_i32 + (y + 1) * bw;
+        const int32_t *b2 = scratch_i32 + (y + 2) * bw;
+        int16_t *dst = out_feat + y * fw;
+        for (int x = 0; x < fw; ++x) {
+            int32_t ring8 = b0[x + 0] + b0[x + 1] + b0[x + 2]
+                          + b1[x + 0]             + b1[x + 2]
+                          + b2[x + 0] + b2[x + 1] + b2[x + 2];
+            int32_t acc = (b1[x + 1] << 3) - ring8;
+            int32_t aabs = i32_abs(acc);
+            if (aabs > meta.max_acc) meta.max_acc = aabs;
+            if (acc > ((1 << 17) - 1) || acc < -(1 << 17)) meta.ovf_cnt++;
+            int32_t q = (int32_t)tog_sym_round_rshift(acc, shift_bits);
+            if (q > lim || q < -lim) meta.sat_cnt++;
+            dst[x] = (int16_t)i32_clamp(q, -lim, lim);
+        }
+    }
+    return meta;
+}
+
+TogFilterMeta tog_filter_dog5x5_zn(
+    const int16_t *raw, int w, int h, int stride,
+    int shift_bits, int feat_bits, int16_t *out_feat)
+{
+    TogFilterMeta meta = { 0, 0, 0, 0, 0, 0 };
+    if (w <= 4 || h <= 4) return meta;
+    const int fw = w - 4;
+    const int fh = h - 4;
+    const int32_t lim = (1 << (feat_bits - 1)) - 1;
+    meta.feat_w = fw;
+    meta.feat_h = fh;
+    meta.total_pix = fw * fh;
+
+    for (int y = 0; y < fh; ++y) {
+        const int16_t *r0 = raw + (y + 0) * stride;
+        const int16_t *r1 = raw + (y + 1) * stride;
+        const int16_t *r2 = raw + (y + 2) * stride;
+        const int16_t *r3 = raw + (y + 3) * stride;
+        const int16_t *r4 = raw + (y + 4) * stride;
+        int16_t *dst = out_feat + y * fw;
+        for (int x = 0; x < fw; ++x) {
+            int32_t s_p8 = (int32_t)r2[x + 2];
+            int32_t s_p2 = (int32_t)r1[x + 2] + r3[x + 2] + r2[x + 1] + r2[x + 3];
+            int32_t s_m1 = (int32_t)r0[x + 1] + r0[x + 3] + r1[x + 0] + r1[x + 4]
+                         + r3[x + 0] + r3[x + 4] + r4[x + 1] + r4[x + 3];
+            int32_t s_m2 = (int32_t)r0[x + 2] + r4[x + 2] + r2[x + 0] + r2[x + 4];
+            int32_t acc = (s_p8 << 3) + (s_p2 << 1) - (s_m2 << 1) - s_m1;
+
+            int32_t aabs = i32_abs(acc);
+            if (aabs > meta.max_acc) meta.max_acc = aabs;
+            if (acc > ((1 << 17) - 1) || acc < -(1 << 17)) meta.ovf_cnt++;
+            int32_t q = (int32_t)tog_sym_round_rshift(acc, shift_bits);
+            if (q > lim || q < -lim) meta.sat_cnt++;
+            dst[x] = (int16_t)i32_clamp(q, -lim, lim);
+        }
+    }
+    return meta;
+}
+
+TogFilterMeta tog_filter_wide_dog5x5(
+    const int16_t *raw, int w, int h, int stride,
+    int shift_bits, int feat_bits, int16_t *out_feat)
+{
+    TogFilterMeta meta = { 0, 0, 0, 0, 0, 0 };
+    if (w <= 4 || h <= 4) return meta;
+    const int fw = w - 4;
+    const int fh = h - 4;
+    const int32_t lim = (1 << (feat_bits - 1)) - 1;
+    meta.feat_w = fw;
+    meta.feat_h = fh;
+    meta.total_pix = fw * fh;
+
+    for (int y = 0; y < fh; ++y) {
+        const int16_t *r0 = raw + (y + 0) * stride;
+        const int16_t *r1 = raw + (y + 1) * stride;
+        const int16_t *r2 = raw + (y + 2) * stride;
+        const int16_t *r3 = raw + (y + 3) * stride;
+        const int16_t *r4 = raw + (y + 4) * stride;
+        int16_t *dst = out_feat + y * fw;
+        for (int x = 0; x < fw; ++x) {
+            int32_t s_p8 = (int32_t)r2[x + 2];
+            int32_t s_p4 = (int32_t)r1[x + 2] + r3[x + 2] + r2[x + 1] + r2[x + 3];
+            int32_t s_p2 = (int32_t)r1[x + 1] + r1[x + 3] + r3[x + 1] + r3[x + 3];
+            int32_t s_m1 = (int32_t)r0[x + 0] + r0[x + 4] + r4[x + 0] + r4[x + 4];
+            int32_t s_m2 = (int32_t)r0[x + 1] + r0[x + 3] + r1[x + 0] + r1[x + 4]
+                         + r3[x + 0] + r3[x + 4] + r4[x + 1] + r4[x + 3];
+            int32_t s_m3 = (int32_t)r0[x + 2] + r4[x + 2] + r2[x + 0] + r2[x + 4];
+            int32_t acc = (s_p8 << 3) + (s_p4 << 2) + (s_p2 << 1)
+                        - s_m1 - (s_m2 << 1) - ((s_m3 << 1) + s_m3);
+
+            int32_t aabs = i32_abs(acc);
+            if (aabs > meta.max_acc) meta.max_acc = aabs;
+            if (acc > ((1 << 17) - 1) || acc < -(1 << 17)) meta.ovf_cnt++;
+            int32_t q = (int32_t)tog_sym_round_rshift(acc, shift_bits);
+            if (q > lim || q < -lim) meta.sat_cnt++;
+            dst[x] = (int16_t)i32_clamp(q, -lim, lim);
+        }
+    }
+    return meta;
+}
