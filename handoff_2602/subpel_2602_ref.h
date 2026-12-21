@@ -113,7 +113,27 @@ SubpelResult subpel_parabolic_2d_approx_fixed(const int64_t z[9], int subpel_bit
 SubpelResult subpel_parabolic_2d_approx_s7_fixed(const int64_t z[9], int subpel_bit);
 
 /*
- * Full 2D Golden Reference: CLZ Dynamic Shift to S13 + 13x13 Cramer's Rule.
+ * Tier 3b (Anisotropic-Safe): Exact Divide-Then-Multiply 2D Decomposition with M = max(d_x, d_y).
+ *   - Eliminates false 1D fallbacks at strong anisotropic angles where min(d_x,d_y) <= |a5| < sqrt(d_x*d_y).
+ *   - Supports q_bits in {6, 7, 8}:
+ *       Q.6: r_q U7, k/u0/v0 S8 (8x8 mul),   nu/nv S15, den U13 (S14)
+ *       Q.7: r_q U8, k/u0/v0 S9 (9x9 mul),   nu/nv S17, den U15 (S16)
+ *       Q.8: r_q U9, k/u0/v0 S10 (10x10 mul), nu/nv S19, den U17 (S18)
+ */
+SubpelResult subpel_parabolic_2d_decomp_max_fixed(const int64_t z[9], int q_bits, int subpel_bit);
+
+/*
+ * Full 2D Parameterized CLZ: Dynamic Shift to S(mag_bits+1) + Cramer's Rule.
+ *   - Supports mag_bits in {8, 9, 10, 12}:
+ *       mag_bits=8  -> CLZ S9  ([-255, +255],   9x9 mul,   det S20, num S19)
+ *       mag_bits=9  -> CLZ S10 ([-511, +511],  10x10 mul,  det S22, num S21)
+ *       mag_bits=10 -> CLZ S11 ([-1023,+1023], 11x11 mul,  det S24, num S23)
+ *       mag_bits=12 -> CLZ S13 ([-4095,+4095], 13x13 mul,  det S28, num S27)
+ */
+SubpelResult subpel_parabolic_2d_clz_nbits_fixed(const int64_t z[9], int mag_bits, int subpel_bit);
+
+/*
+ * Full 2D Golden Reference (ABI-compatible wrapper): CLZ Dynamic Shift to S13 (mag_bits=12).
  *   - Normalized a1..a5: S13 (1s+12i+0f) [-4095, +4095].
  *   - det, num_x, num_y: S28 (1s+27i+0f).
  */

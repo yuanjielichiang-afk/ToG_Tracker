@@ -182,11 +182,17 @@ bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
         } else if (strcmp(key, "SearchRadius") == 0) {
             cfg->search_radius = atoi(tok);
         } else if (strcmp(key, "SubpixelMode") == 0) {
-            if (streq_ci(tok, "parabolic_2d"))             cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D;
-            else if (streq_ci(tok, "parabolic_2d_decomp")) cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_DECOMP;
-            else if (streq_ci(tok, "parabolic_2d_approx")) cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_APPROX;
-            else if (streq_ci(tok, "parabolic_1d_proj"))   cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_1D_PROJ;
-            else if (streq_ci(tok, "optnavi_3x3"))         cfg->subpixel_mode = TOG_SUBPEL_OPTNAVI_3X3;
+            if (streq_ci(tok, "parabolic_2d"))                       cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D;
+            else if (streq_ci(tok, "parabolic_2d_decomp"))           cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_DECOMP;
+            else if (streq_ci(tok, "parabolic_2d_decomp_max_q6"))    cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q6;
+            else if (streq_ci(tok, "parabolic_2d_decomp_max_q7"))    cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q7;
+            else if (streq_ci(tok, "parabolic_2d_decomp_max_q8"))    cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q8;
+            else if (streq_ci(tok, "parabolic_2d_clz_s9"))           cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_CLZ_S9;
+            else if (streq_ci(tok, "parabolic_2d_clz_s10"))          cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_CLZ_S10;
+            else if (streq_ci(tok, "parabolic_2d_clz_s11"))          cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_CLZ_S11;
+            else if (streq_ci(tok, "parabolic_2d_approx"))           cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_APPROX;
+            else if (streq_ci(tok, "parabolic_1d_proj"))             cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_1D_PROJ;
+            else if (streq_ci(tok, "optnavi_3x3"))                   cfg->subpixel_mode = TOG_SUBPEL_OPTNAVI_3X3;
         } else if (strcmp(key, "ZeroMeanCov") == 0) {
             cfg->zero_mean_cov = (atoi(tok) != 0 || streq_ci(tok, "true"));
         } else if (strcmp(key, "MaxPhysV") == 0) {

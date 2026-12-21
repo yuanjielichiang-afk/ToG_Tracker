@@ -232,13 +232,67 @@ static int32_t parabolic_1d_fallback(int64_t s1, int64_t s2, int64_t s3, int sub
     return i32_clamp(v, -lim, lim);
 }
 
-SubpelResult subpel_parabolic_2d_clz_fixed(const int64_t z[9], int subpel_bit) {
+SubpelResult subpel_parabolic_2d_decomp_max_fixed(const int64_t z[9], int q_bits, int subpel_bit) {
+    ParabolicLinearSys sys;
+    extract_parabolic_linear_sys(z, &sys);
+
+    int32_t lim = ((int32_t)1) << (subpel_bit - 1);
+    bool swapped = false;
+    int64_t M, m_small, b_big, b_small;
+    if (sys.d_y > sys.d_x) {
+        swapped = true;
+        M = sys.d_y;
+        m_small = sys.d_x;
+        b_big = sys.a2;
+        b_small = sys.a1;
+    } else {
+        M = sys.d_x;
+        m_small = sys.d_y;
+        b_big = sys.a1;
+        b_small = sys.a2;
+    }
+
+    SubpelResult res;
+    if (sys.d_x <= 0 || sys.d_y <= 0 || i64_abs(sys.a5) >= M) {
+        res.dx_q = (sys.d_x > 0) ? i32_clamp(frac_div_sat1_round(sys.a1, sys.d_x, subpel_bit), -lim, lim) : 0;
+        res.dy_q = (sys.d_y > 0) ? i32_clamp(frac_div_sat1_round(sys.a2, sys.d_y, subpel_bit), -lim, lim) : 0;
+        res.used_fallback_1d = true;
+        return res;
+    }
+
+    /* 4 fractional ratios in Q.q_bits: r_q U(q+1), k_q/u0_q/v0_q S(q+2) */
+    int32_t r_q  = frac_div_sat1_round(m_small, M, q_bits);
+    int32_t k_q  = frac_div_sat1_round(sys.a5,  M, q_bits);
+    int32_t u0_q = frac_div_sat1_round(b_big,   M, q_bits);
+    int32_t v0_q = frac_div_sat1_round(b_small, M, q_bits);
+
+    /* Q.6: den U13(S14), nu/nv S15 | Q.7: den U15(S16), nu/nv S17 | Q.8: den U17(S18), nu/nv S19 */
+    int64_t den_q2 = ((int64_t)r_q << q_bits) - (int64_t)k_q * (int64_t)k_q;
+    if (den_q2 <= 0) {
+        res.dx_q = i32_clamp(frac_div_sat1_round(sys.a1, sys.d_x, subpel_bit), -lim, lim);
+        res.dy_q = i32_clamp(frac_div_sat1_round(sys.a2, sys.d_y, subpel_bit), -lim, lim);
+        res.used_fallback_1d = true;
+        return res;
+    }
+
+    int64_t nu_q2 = (int64_t)r_q * (int64_t)u0_q + (int64_t)k_q * (int64_t)v0_q;
+    int64_t nv_q2 = ((int64_t)v0_q << q_bits)    + (int64_t)k_q * (int64_t)u0_q;
+
+    int32_t u_q = i32_clamp(frac_div_sat1_round(nu_q2, den_q2, subpel_bit), -lim, lim);  /* S6 (1s+0i+5f) */
+    int32_t v_q = i32_clamp(frac_div_sat1_round(nv_q2, den_q2, subpel_bit), -lim, lim);  /* S6 (1s+0i+5f) */
+    res.dx_q = swapped ? v_q : u_q;
+    res.dy_q = swapped ? u_q : v_q;
+    res.used_fallback_1d = false;
+    return res;
+}
+
+SubpelResult subpel_parabolic_2d_clz_nbits_fixed(const int64_t z[9], int mag_bits, int subpel_bit) {
     int64_t a1 = 2 * ((z[2] - z[0]) + (z[5] - z[3]) + (z[8] - z[6]));  /* S(P+4) */
     int64_t a2 = 2 * ((z[6] - z[0]) + (z[7] - z[1]) + (z[8] - z[2]));  /* S(P+4) */
     int64_t a3 = 2 * (
         (z[2] + z[0] - 2 * z[1]) +
         (z[5] + z[3] - 2 * z[4]) +
-        (z[8] + z[6] - 2 * z[7])
+        (z[8] + z[6] - z[7] * 2)
     );  /* S(P+5) */
     int64_t a4 = 2 * (
         (z[6] + z[0] - 2 * z[3]) +
@@ -253,17 +307,18 @@ SubpelResult subpel_parabolic_2d_clz_fixed(const int64_t z[9], int subpel_bit) {
     if (i64_abs(a4) > m) m = i64_abs(a4);
     if (i64_abs(a5) > m) m = i64_abs(a5);
 
+    int64_t max_mag = (((int64_t)1) << mag_bits) - 1;
     int bl = u64_bit_length((uint64_t)m);
-    int sh = (bl > 12) ? (bl - 12) : 0;
+    int sh = (bl > mag_bits) ? (bl - mag_bits) : 0;
     if (sh > 0) {
-        a1 = i64_clamp(sym_round_rshift(a1, sh), -4095, 4095);  /* S13 (1s+12i+0f) */
-        a2 = i64_clamp(sym_round_rshift(a2, sh), -4095, 4095);  /* S13 (1s+12i+0f) */
-        a3 = i64_clamp(sym_round_rshift(a3, sh), -4095, 4095);  /* S13 (1s+12i+0f) */
-        a4 = i64_clamp(sym_round_rshift(a4, sh), -4095, 4095);  /* S13 (1s+12i+0f) */
-        a5 = i64_clamp(sym_round_rshift(a5, sh), -4095, 4095);  /* S13 (1s+12i+0f) */
+        a1 = i64_clamp(sym_round_rshift(a1, sh), -max_mag, max_mag);  /* S(mag_bits+1) */
+        a2 = i64_clamp(sym_round_rshift(a2, sh), -max_mag, max_mag);  /* S(mag_bits+1) */
+        a3 = i64_clamp(sym_round_rshift(a3, sh), -max_mag, max_mag);  /* S(mag_bits+1) */
+        a4 = i64_clamp(sym_round_rshift(a4, sh), -max_mag, max_mag);  /* S(mag_bits+1) */
+        a5 = i64_clamp(sym_round_rshift(a5, sh), -max_mag, max_mag);  /* S(mag_bits+1) */
     }
 
-    int64_t det = 4 * a3 * a4 - a5 * a5;  /* S28 (1s+27i+0f) | 13x13 mul */
+    int64_t det = 4 * a3 * a4 - a5 * a5;  /* S(2*mag_bits+4) | (mag_bits+1)x(mag_bits+1) mul */
     int32_t lim = ((int32_t)1) << (subpel_bit - 1);
 
     SubpelResult res;
@@ -274,10 +329,14 @@ SubpelResult subpel_parabolic_2d_clz_fixed(const int64_t z[9], int subpel_bit) {
         return res;
     }
 
-    int64_t num_x = -2 * a4 * a1 + a5 * a2;  /* S28 (1s+27i+0f) */
-    int64_t num_y = -2 * a3 * a2 + a5 * a1;  /* S28 (1s+27i+0f) */
+    int64_t num_x = -2 * a4 * a1 + a5 * a2;  /* S(2*mag_bits+3) */
+    int64_t num_y = -2 * a3 * a2 + a5 * a1;  /* S(2*mag_bits+3) */
     res.dx_q = i32_clamp(frac_div_sat1_round(num_x, det, subpel_bit), -lim, lim);  /* S6 (1s+0i+5f) */
     res.dy_q = i32_clamp(frac_div_sat1_round(num_y, det, subpel_bit), -lim, lim);  /* S6 (1s+0i+5f) */
     res.used_fallback_1d = false;
     return res;
+}
+
+SubpelResult subpel_parabolic_2d_clz_fixed(const int64_t z[9], int subpel_bit) {
+    return subpel_parabolic_2d_clz_nbits_fixed(z, 12, subpel_bit);
 }

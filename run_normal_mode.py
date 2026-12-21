@@ -386,8 +386,15 @@ def main():
     parser.add_argument("--feature-shift", type=int, default=None,
                         help="定點數前處理對稱右移位元數 (預設: bandpass3x7 為 >>5, corner3x3 為 >>2)")
     parser.add_argument("--fixed-subpixel", default="parabolic_2d",
-                        choices=["parabolic_2d", "parabolic_2d_decomp", "parabolic_2d_approx", "parabolic_2d_approx_s7", "parabolic_1d_proj", "optnavi_3x3"],
-                        help="定點數無除法次像素演算法 (parabolic_2d=CLZ S13 13x13, parabolic_2d_decomp=先除後乘精確2D S8 8x8/可選±63縮S7 7x7, parabolic_2d_approx=2步Gauss-Seidel近似2D, parabolic_2d_approx_s7=每步S7夾限7x7乘, parabolic_1d_proj=3x3投影1D 0乘法, optnavi_3x3)")
+                        choices=[
+                            "parabolic_2d",
+                            "parabolic_2d_clz_s9", "parabolic_2d_clz_s10", "parabolic_2d_clz_s11",
+                            "parabolic_2d_decomp",
+                            "parabolic_2d_decomp_max_q6", "parabolic_2d_decomp_max_q7", "parabolic_2d_decomp_max_q8",
+                            "parabolic_2d_approx", "parabolic_2d_approx_s7",
+                            "parabolic_1d_proj", "optnavi_3x3",
+                        ],
+                        help="定點數無除法次像素演算法 (parabolic_2d=CLZ S13 13x13, parabolic_2d_clz_s9/s10/s11=降位寬CLZ, parabolic_2d_decomp=舊先除後乘S8/S7, parabolic_2d_decomp_max_q6/q7/q8=統一max分母先除後乘, parabolic_2d_approx/approx_s7, parabolic_1d_proj, optnavi_3x3)")
     parser.add_argument("--subpel-clamp63", action="store_true", default=False,
                         help="於 parabolic_2d_decomp 啟用 x0/y0/kx/ky ±63 飽和夾限 (縮減乘法器為 S7 7x7)")
     parser.add_argument("--subpel-den-damp", type=int, default=0,

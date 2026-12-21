@@ -5,8 +5,8 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 C99 交接包 + 全管線 RTL 向量匯出器 + Step 2 ToG 4-bit 玻璃壓測 + 純 C99 `c_core` 引擎 (`0` 差異 Bit-True) + 獨立可優化 `tog_cpi.c` (`auto_iir`) + 方案 A/B 雙版 `libnavi.dll`（含自研 AE/AG、3-Tier LoD、Run/Sleep1~3、熱切換 API、防失控 Coasting 護欄、CPI 評測台及飛燕高速落地捕獲 3 方案 `proj1d / pyramid / sparse_probe`）全數完成（全程 `Overflow = 0`）**。
-- **基準 Commit**：基於 `21c1182`（本次將自動提交 `tog_landing.c` 原始 ROI 1D 投影修復與防週期副峰硬化、`tog_tracker.h/.c` 追蹤期失鎖熔斷器、`tog_lift.c` Leo 40×40 遠近區自適配、`bench_leo_skating.py` 真實 21 檔評測腳本、更新後 `tog_config.c / tog_opm_exports.c / cfg/tog_tracker.cfg` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 C99 交接包（含 `decomp_max Q6/Q7/Q8` 與 `CLZ S9/S10/S11/S13` 多位寬擴充與 2,500 筆向量 0 差異驗證）+ 全管線 RTL 向量匯出器 + Step 2 ToG 4-bit 玻璃壓測 + 純 C99 `c_core` 引擎 (`0` 差異 Bit-True) + 獨立可優化 `tog_cpi.c` (`auto_iir`) + 方案 A/B 雙版 `libnavi.dll`（含飛燕高速落地捕獲 3 方案）全數完成（全程 `Overflow = 0`）**。
+- **基準 Commit**：基於 `origin/main` 最新提交（本次將自動提交 `fixed_point_core.py`、`run_normal_mode.py`、`handoff_2602/`、`c_core/` 2D 次像素 `decomp_max Q6~Q8` 與 `CLZ S9~S13` 擴充、`run_subpel_angle_ablation.py/.bat` 與本 `HANDOFF.md` 至 `origin/main`）。
 - **核心交付檔案**：
   - [`c_core/`](c_core/) 與 [`c_core/standalone_dll/`](c_core/standalone_dll/)：**100% 獨立零依賴標準 C99 定點核心與方案 B 獨立 `libnavi.dll`**（`tog_ae.c` 自研硬體 AE/AG 回呼、`tog_lift.c` 抬鼠與超暗 CSBC 防汙染保護、`tog_opm_exports.c` 完整 37 個純 C ABI 匯出 + 選配 `TogDiagLog` 實機診斷探針；產出僅 **69 KB**、0 OpenCV、0 `C:\git` 相依）。
   - [`build_tog_dll.bat`](build_tog_dll.bat)：一鍵建置與雙驗證腳本（編譯 `tog_core` + 69 KB 獨立 `libnavi.dll` → 跑 11,000 幀 Bit-True 0 差異驗證 + `verify_standalone_dll.py` 模擬 Mouse App 測試 → 打包 `dist_dll\plan_b_standalone\` 與選配 `dist_dll\plan_a_legacy_hook\`）。
@@ -16,7 +16,8 @@
   - [`fixed_point_core.py`](fixed_point_core.py)：RTL Bit-True 黃金模型與唯一位寬規格來源（`SurfaceMode=auto` 已同步依最大可能位寬 `glass 8b` 配置避免切換假溢位；次像素 docstring 統一採 `P-bit` 標示）。
   - [`tracker_core.py`](tracker_core.py)：Float32 Golden Reference（核心函式定名：`k_box2_saddle3`、`apply_feature_filter`、`eval_corr_cov`、`parabolic_1d`；`remove_fpn` 與 `normalize_frame_gain` 已解耦）。
   - [`run_normal_mode.py`](run_normal_mode.py)：`bitwidth_report` 固定寫入 `run_meta.json`，終端機預設靜音（僅超限警示，加 `--bw-report` 才印出完整體檢表）；CLI help 字串已同步更新。
-  - [`handoff_2602/`](handoff_2602/)：2602 C-model 零外部相依標準 C99 交接大禮包（`subpel_2602_ref.h`、`subpel_2602_ref.c`、`test_subpel_2602.c`、`subpel_golden_vectors.csv` 共 2,000 筆向量，含 `subpel_parabolic_2d_approx_s7_fixed`、`CLAMP_Q6_63=0/1` 與 `DEN_DAMP_Q12=0/128` 3 組模式 MSVC `/W4` 編譯實測 `0` 差異）。
+  - [`handoff_2602/`](handoff_2602/)：2602 C-model 零外部相依標準 C99 交接大禮包（`subpel_2602_ref.h`、`subpel_2602_ref.c`、`test_subpel_2602.c`、`subpel_golden_vectors.csv` 共 **2,500 筆向量**，含 **500 筆高各向異性 `@Certain Angle` 實測/合成向量**；支援 `decomp_max Q6/Q7/Q8`、`CLZ S9/S10/S11/S13`、`approx_s7`、`CLAMP_Q6_63=0/1` 與 `DEN_DAMP_Q12=0/128`，MSVC `/W4 /WX` 編譯實測全數 `0` warning、`0` 差異）。
+  - [`run_subpel_angle_ablation.py`](run_subpel_angle_ablation.py) / [`run_subpel_angle_ablation.bat`](run_subpel_angle_ablation.bat)：`decomp_max (Q.6/Q.7/Q.8)` vs `CLZ (S9/S10/S11/S13)` 10 變體 × 4 資料集並排消融與團隊報告產生腳本（輸出至 `ablation_output\subpel_decomp_max_vs_clz\`）。
   - [`export_rtl_vectors.py`](export_rtl_vectors.py)：全管線 RTL Testbench 向量匯出工具（支援 `--profile 2602 / tog`、`--start-frame`、`--num-frames`，匯出 `config_and_tables.json`、`frame_summary.csv`、`raw_frames.hex`、`feat_frames.hex`、`init_ref_frame.hex` 與 `README_VECTOR_FORMAT.md`，內建與原生 `FixedPointTracker.step()` 100% 位元一致自檢）。
   - [`verify_filter_csbc_hypotheses.py`](verify_filter_csbc_hypotheses.py)：Part B 獨立物理假說驗證腳本（Exp 0~3，結果輸出至 `ablation_output/filter_csbc_study/`）。
   - [`run_ablation.bat`](run_ablation.bat)：一鍵執行 `fpn / filter / numeric / stagec / coast / postproc / surface / all` 七大軸線消融實驗（固定輸出至 `ablation_output\`）。
@@ -40,6 +41,14 @@
 ---
 
 ## 3. 最新基準測試關鍵數據（全程 `Overflow = 0`）
+- **2D 次像素強各向異性 `@Certain Angle` 修復消融（`decomp_max Q6/Q7/Q8` vs `CLZ S9/S10/S11/S13`，4 資料集 × 10 變體 = 40 組，全程 `Overflow = 0`）**：
+  - **C99 Bit-Exact 驗證**：`handoff_2602/test_subpel_2602.c` 經 MSVC `/W4 /WX`（0 warning）於 3 組編譯開關全數通過 **2,500 / 2,500 筆（含 500 筆高各向異性向量）0 差異 PASS**；`c_core` 同步新增 6 種模式後 11,000 幀 Bit-True 維持 **0 差異、Overflow = 0**。
+  - **主戰場 `15_NG (@Certain Angle, 80,000 幀, box2_saddle3 4b>>5)`**：
+    - 舊版 `02_orig_decomp_s8` 因 `|a5| >= min(d_x, d_y)` 過嚴誤殺，導致 `FB1D = 17,612 (22.0%)`、`perp_RMSE = 0.2044 px`、`perp_ptp = 0.8860 px`、`rev_glitch = 16,213`。
+    - **`decomp_max (Q.6 / Q.7 / Q.8)`**：全數達成 **`FB1D = 0`**、方波徹底消失（`perp_RMSE = 0.0447 / 0.0381 / 0.0383 px`、`perp_ptp = 0.2443 / 0.2252 / 0.2032 px`），但 **`Q.6` 因小分母下 `1/64` 量化雜訊仍殘留高微抖動 (`rev_glitch = 16,275`, `std_dd = 0.0427`)**，需升至 **`Q.8` (`10×10` 乘)** 方能將 `rev_glitch` 壓至 `7,220` (`std_dd = 0.0348`)。
+    - **降位寬 `CLZ (S9 / S10 / S11 / S13)`**：全數 **`FB1D = 0`** 且僅需 **2 次 `frac_div`**（比 `decomp_max` 省 **66.7%** 除法次數）；**`CLZ S9` (`9×9` 乘, `det S20`)** 即達 `perp_RMSE = 0.0400 px, rev_glitch = 6,865`（已全面優於 `decomp_max Q.8`）；**`CLZ S10` (`10×10` 乘, `det S22`)** 與 **`CLZ S11` (`11×11` 乘, `det S24`)** 更達 `perp_RMSE = 0.0382 / 0.0372 px`、`rev_glitch = 5,834 / 5,492`，與 `CLZ S13` (`0.0420 px, 5,546`) 與 `float_2d` (`0.0388 px`) 幾乎無異。
+  - **回歸驗證（`13_NG` / `14_NG` / `Clean_Glass`, 全組 `Overflow = 0`）**：`13_NG` 與 `14_NG` 均零回歸（`CLZ S9~S13` `rev_glitch` 明顯優於 `decomp_max Q6/Q7`）；`Clean_Glass (bp3x7 8b>>5 + CSBC)` 全數定點 2D 變體高度一致（`Global_RMSE = 18.73~18.84 px`、`RadRMSE = 4.76~5.00 px`、`E_close = 8.16~10.01 px`）。
+  - **架構建議**：2602 / ToG 下一代量產 RTL 建議優先採用 **`CLZ S9` (`9×9` 乘, `S20`) 或 `CLZ S10` (`10×10` 乘, `S22`)**（僅 2 次 `frac_div`、無中間飽和、全角度免疫假退避）；若硬體介面鎖死「先除後乘」架構，則應選 **`decomp_max Q.8`**（避免 `Q.6` 高頻微抖動）。
 - **純 C99 `c_core` 引擎 Bit-True 對拍與 x64 `libnavi.dll` 端對端驗證（全數 `Overflow = 0`）**：
   - **Python vs C99 逐幀對拍（6 大真實場景共 `11,000` 幀）**：
     - `ToG_4b8_ColdK2_Decomp_Glass` (`2,000` 幀, 含 `SupJtr=1 + Hyster=2`)：**`0` 差異**、`avg = 11.25 µs/幀`、`MaxEvals = 14`。
@@ -139,6 +148,8 @@
    - **`box2_saddle3` 不可直接做 1D 投影（Telescoping Collapse）**：初版 `proj1d` 對濾波後 `box2_saddle3`（`∂²I/∂x∂y` 鞍點算子）做欄/列加總，數學上內部紋理正負相消僅剩上下邊界暗角雜訊，加上未做 NMS 與 50% 重疊下限，導致 `skating_a` (`+9,841 px`) 與 `AEOFF-1` (`-19,675 px`) 鎖死在 `±20 px/f` 暴衝。改為對**原始 ROI (`prev_raw` vs `raw_ptr`)** 做 1D 投影 + 5-tap 零直流零斜率高通（`2p[i]-p[i-2]-p[i+2]`）+ NMS Top-2 + `>=50%` 重疊保護後，暴衝徹底歸零（`Hit@+25 = 199/202`）。
    - **Non-CSBC 路徑缺乏失鎖熔斷導致單次誤鎖一路暴衝**：加入 3×3 局部尖峰度（`cnt9*best - sum9 >= best`）、非原點須勝過 `(0,0)` 及追蹤期 2 幀相關度崩潰（`best_score * 8 < auto_var`）熔斷重捕（僅 `LandingPredMode != off` 啟用，不影響離線 0 差異 Bit-True），全 21 檔 202 次飛燕皆達 `Runaway = 0, DirOK = 100%`。
    - **真實 Leo 抬鼠亮度特性**：Leo 懸空時 `yMean8 ≈ 30~42`（非 `< 8` 的全黑），故實機抬鼠判定必須啟用 `LiftMode : 3`（依賴 `yMax - yMean` 對比跳變與遠近區梯度，不可只靠 `SuperLow`）；`tog_lift.c` 亦已補齊預設 `AeZoneFar` 對 `40×40` ROI 的自動貼齊。
+9. **舊版 `parabolic_2d_decomp` 的 `|a5| >= min(d_x, d_y)` 假退避地雷與 `decomp_max Q.6` 微抖動**：
+   - 在強各向異性特定角度（`15_NG`, $\lambda_1/\lambda_2 > 5.83$）下，舊版 `decomp` 會將合法 2D 橢圓峰大規模誤殺退回 1D（`FB1D = 22.0%`）產生方波；改採 `decomp_max` 可將 `FB1D` 歸零，但 `Q.6` 位寬在小分母下仍殘留 `rev_glitch = 16,275` 高頻微抖動，故 `decomp_max` 至少需 `Q.8`，或直接改採 `CLZ S9 / S10`（僅 2 次 `frac_div` 且微抖動最低）。
 
 ---
 

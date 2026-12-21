@@ -61,7 +61,7 @@ static int32_t parabolic_1d_fb(int64_t s1, int64_t s2, int64_t s3, int subpel_bi
     return i32_clamp(v, -lim, lim);
 }
 
-static TogSubpelOut eval_parabolic_2d_clz(const int64_t z[9], int subpel_bit) {
+static TogSubpelOut eval_parabolic_2d_clz_nbits(const int64_t z[9], int mag_bits, int subpel_bit) {
     TogSubpelOut out = { 0, 0, false, 0, 0 };
     int64_t a1 = 2 * ((z[2] - z[0]) + (z[5] - z[3]) + (z[8] - z[6]));
     int64_t a2 = 2 * ((z[6] - z[0]) + (z[7] - z[1]) + (z[8] - z[2]));
@@ -83,22 +83,27 @@ static TogSubpelOut eval_parabolic_2d_clz(const int64_t z[9], int subpel_bit) {
     if (i64_abs(a4) > m) m = i64_abs(a4);
     if (i64_abs(a5) > m) m = i64_abs(a5);
 
+    const int64_t max_mag = (((int64_t)1) << mag_bits) - 1;
     int bl = u64_bit_length((uint64_t)m);
-    int sh = (bl > 12) ? (bl - 12) : 0;
+    int sh = (bl > mag_bits) ? (bl - mag_bits) : 0;
     if (sh > 0) {
-        a1 = i64_clamp(tog_sym_round_rshift(a1, sh), -4095, 4095);
-        a2 = i64_clamp(tog_sym_round_rshift(a2, sh), -4095, 4095);
-        a3 = i64_clamp(tog_sym_round_rshift(a3, sh), -4095, 4095);
-        a4 = i64_clamp(tog_sym_round_rshift(a4, sh), -4095, 4095);
-        a5 = i64_clamp(tog_sym_round_rshift(a5, sh), -4095, 4095);
+        a1 = i64_clamp(tog_sym_round_rshift(a1, sh), -max_mag, max_mag);
+        a2 = i64_clamp(tog_sym_round_rshift(a2, sh), -max_mag, max_mag);
+        a3 = i64_clamp(tog_sym_round_rshift(a3, sh), -max_mag, max_mag);
+        a4 = i64_clamp(tog_sym_round_rshift(a4, sh), -max_mag, max_mag);
+        a5 = i64_clamp(tog_sym_round_rshift(a5, sh), -max_mag, max_mag);
     }
 
     int64_t det = 4 * a3 * a4 - a5 * a5;
     const int32_t lim = ((int32_t)1) << (subpel_bit - 1);
-    const int64_t s28_hi = (((int64_t)1) << 27) - 1;
-    const int64_t s28_lo = -(((int64_t)1) << 27);
+    const int det_bits = 2 * mag_bits + 4;
+    const int num_bits = 2 * mag_bits + 3;
+    const int64_t det_hi = (((int64_t)1) << (det_bits - 1)) - 1;
+    const int64_t det_lo = -(((int64_t)1) << (det_bits - 1));
+    const int64_t num_hi = (((int64_t)1) << (num_bits - 1)) - 1;
+    const int64_t num_lo = -(((int64_t)1) << (num_bits - 1));
     out.abs_det_or_den = i64_abs(det);
-    if (det > s28_hi || det < s28_lo) out.ovf_cnt++;
+    if (det > det_hi || det < det_lo) out.ovf_cnt++;
 
     if (det <= 0 || a3 >= 0 || a4 >= 0) {
         out.dx_q = parabolic_1d_fb(z[3], z[4], z[5], subpel_bit, lim);
@@ -109,11 +114,74 @@ static TogSubpelOut eval_parabolic_2d_clz(const int64_t z[9], int subpel_bit) {
 
     int64_t num_x = -2 * a4 * a1 + a5 * a2;
     int64_t num_y = -2 * a3 * a2 + a5 * a1;
-    if (num_x > s28_hi || num_x < s28_lo) out.ovf_cnt++;
-    if (num_y > s28_hi || num_y < s28_lo) out.ovf_cnt++;
+    if (num_x > num_hi || num_x < num_lo) out.ovf_cnt++;
+    if (num_y > num_hi || num_y < num_lo) out.ovf_cnt++;
 
     out.dx_q = i32_clamp(tog_frac_div_sat1_round(num_x, det, subpel_bit), -lim, lim);
     out.dy_q = i32_clamp(tog_frac_div_sat1_round(num_y, det, subpel_bit), -lim, lim);
+    out.used_fallback_1d = false;
+    return out;
+}
+
+static TogSubpelOut eval_parabolic_2d_clz(const int64_t z[9], int subpel_bit) {
+    return eval_parabolic_2d_clz_nbits(z, 12, subpel_bit);
+}
+
+static TogSubpelOut eval_parabolic_2d_decomp_max(const int64_t z[9], int q_bits, int subpel_bit) {
+    TogSubpelOut out = { 0, 0, false, 0, 0 };
+    LinearSys2D sys;
+    extract_linear_sys(z, &sys);
+
+    const int32_t lim = ((int32_t)1) << (subpel_bit - 1);
+    bool swapped = false;
+    int64_t M, m_small, b_big, b_small;
+    if (sys.d_y > sys.d_x) {
+        swapped = true;
+        M = sys.d_y;
+        m_small = sys.d_x;
+        b_big = sys.a2;
+        b_small = sys.a1;
+    } else {
+        M = sys.d_x;
+        m_small = sys.d_y;
+        b_big = sys.a1;
+        b_small = sys.a2;
+    }
+
+    if (sys.d_x <= 0 || sys.d_y <= 0 || i64_abs(sys.a5) >= M) {
+        out.dx_q = (sys.d_x > 0) ? i32_clamp(tog_frac_div_sat1_round(sys.a1, sys.d_x, subpel_bit), -lim, lim) : 0;
+        out.dy_q = (sys.d_y > 0) ? i32_clamp(tog_frac_div_sat1_round(sys.a2, sys.d_y, subpel_bit), -lim, lim) : 0;
+        out.used_fallback_1d = true;
+        return out;
+    }
+
+    int32_t r_q  = tog_frac_div_sat1_round(m_small, M, q_bits);
+    int32_t k_q  = tog_frac_div_sat1_round(sys.a5,  M, q_bits);
+    int32_t u0_q = tog_frac_div_sat1_round(b_big,   M, q_bits);
+    int32_t v0_q = tog_frac_div_sat1_round(b_small, M, q_bits);
+
+    int64_t den_q2 = ((int64_t)r_q << q_bits) - (int64_t)k_q * (int64_t)k_q;
+    const int64_t den_hi = (((int64_t)1) << (2 * q_bits + 1)) - 1;
+    const int64_t den_lo = -(((int64_t)1) << (2 * q_bits + 1));
+    const int64_t num_hi = (((int64_t)1) << (2 * q_bits + 2)) - 1;
+    out.abs_det_or_den = i64_abs(den_q2);
+    if (den_q2 > den_hi || den_q2 < den_lo) out.ovf_cnt++;
+
+    if (den_q2 <= 0) {
+        out.dx_q = i32_clamp(tog_frac_div_sat1_round(sys.a1, sys.d_x, subpel_bit), -lim, lim);
+        out.dy_q = i32_clamp(tog_frac_div_sat1_round(sys.a2, sys.d_y, subpel_bit), -lim, lim);
+        out.used_fallback_1d = true;
+        return out;
+    }
+
+    int64_t nu_q2 = (int64_t)r_q * (int64_t)u0_q + (int64_t)k_q * (int64_t)v0_q;
+    int64_t nv_q2 = ((int64_t)v0_q << q_bits)    + (int64_t)k_q * (int64_t)u0_q;
+    if (i64_abs(nu_q2) > num_hi || i64_abs(nv_q2) > num_hi) out.ovf_cnt++;
+
+    int32_t u_q = i32_clamp(tog_frac_div_sat1_round(nu_q2, den_q2, subpel_bit), -lim, lim);
+    int32_t v_q = i32_clamp(tog_frac_div_sat1_round(nv_q2, den_q2, subpel_bit), -lim, lim);
+    out.dx_q = swapped ? v_q : u_q;
+    out.dy_q = swapped ? u_q : v_q;
     out.used_fallback_1d = false;
     return out;
 }
@@ -230,11 +298,17 @@ static TogSubpelOut eval_optnavi_3x3(const int64_t z[9], int subpel_bit) {
 
 TogSubpelOut tog_subpel_eval(const int64_t z[9], TogSubpixelMode mode, int subpel_bit) {
     switch (mode) {
-    case TOG_SUBPEL_OPTNAVI_3X3:         return eval_optnavi_3x3(z, subpel_bit);
-    case TOG_SUBPEL_PARABOLIC_1D_PROJ:   return eval_parabolic_1d_proj(z, subpel_bit);
-    case TOG_SUBPEL_PARABOLIC_2D_APPROX: return eval_parabolic_2d_approx(z, subpel_bit);
-    case TOG_SUBPEL_PARABOLIC_2D_DECOMP: return eval_parabolic_2d_decomp(z, subpel_bit);
+    case TOG_SUBPEL_OPTNAVI_3X3:               return eval_optnavi_3x3(z, subpel_bit);
+    case TOG_SUBPEL_PARABOLIC_1D_PROJ:         return eval_parabolic_1d_proj(z, subpel_bit);
+    case TOG_SUBPEL_PARABOLIC_2D_APPROX:       return eval_parabolic_2d_approx(z, subpel_bit);
+    case TOG_SUBPEL_PARABOLIC_2D_DECOMP:       return eval_parabolic_2d_decomp(z, subpel_bit);
+    case TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q6: return eval_parabolic_2d_decomp_max(z, 6, subpel_bit);
+    case TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q7: return eval_parabolic_2d_decomp_max(z, 7, subpel_bit);
+    case TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q8: return eval_parabolic_2d_decomp_max(z, 8, subpel_bit);
+    case TOG_SUBPEL_PARABOLIC_2D_CLZ_S9:       return eval_parabolic_2d_clz_nbits(z, 8, subpel_bit);
+    case TOG_SUBPEL_PARABOLIC_2D_CLZ_S10:      return eval_parabolic_2d_clz_nbits(z, 9, subpel_bit);
+    case TOG_SUBPEL_PARABOLIC_2D_CLZ_S11:      return eval_parabolic_2d_clz_nbits(z, 10, subpel_bit);
     case TOG_SUBPEL_PARABOLIC_2D:
-    default:                             return eval_parabolic_2d_clz(z, subpel_bit);
+    default:                                   return eval_parabolic_2d_clz(z, subpel_bit);
     }
 }

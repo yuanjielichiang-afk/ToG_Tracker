@@ -37,11 +37,17 @@ typedef enum {
 } TogFilterType;
 
 typedef enum {
-    TOG_SUBPEL_PARABOLIC_2D        = 0, /* CLZ S13 full 2D parabolic */
-    TOG_SUBPEL_PARABOLIC_2D_DECOMP = 1, /* 2602 tier-3 decomp */
-    TOG_SUBPEL_PARABOLIC_2D_APPROX = 2, /* 2602 tier-2 Gauss-Seidel */
-    TOG_SUBPEL_PARABOLIC_1D_PROJ   = 3, /* 2602 tier-1 1D proj */
-    TOG_SUBPEL_OPTNAVI_3X3         = 4  /* legacy 3x3 1D control */
+    TOG_SUBPEL_PARABOLIC_2D              = 0,  /* CLZ S13 full 2D parabolic */
+    TOG_SUBPEL_PARABOLIC_2D_DECOMP       = 1,  /* 2602 tier-3 decomp (legacy min guard) */
+    TOG_SUBPEL_PARABOLIC_2D_APPROX       = 2,  /* 2602 tier-2 Gauss-Seidel */
+    TOG_SUBPEL_PARABOLIC_1D_PROJ         = 3,  /* 2602 tier-1 1D proj */
+    TOG_SUBPEL_OPTNAVI_3X3               = 4,  /* legacy 3x3 1D control */
+    TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q6 = 5, /* decomp_max Q.6 (M=max(d_x,d_y)) */
+    TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q7 = 6, /* decomp_max Q.7 (M=max(d_x,d_y)) */
+    TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q8 = 7, /* decomp_max Q.8 (M=max(d_x,d_y)) */
+    TOG_SUBPEL_PARABOLIC_2D_CLZ_S9        = 8, /* CLZ S9  (9x9 mul, det S20) */
+    TOG_SUBPEL_PARABOLIC_2D_CLZ_S10       = 9, /* CLZ S10 (10x10 mul, det S22) */
+    TOG_SUBPEL_PARABOLIC_2D_CLZ_S11       = 10 /* CLZ S11 (11x11 mul, det S24) */
 } TogSubpixelMode;
 
 typedef enum {
