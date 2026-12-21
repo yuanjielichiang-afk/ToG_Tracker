@@ -116,6 +116,11 @@ def run_case(exe_path, name, frames, cfg_dict, use_offline_csbc=False, lift_fram
             surface_debounce=int(cfg_dict.get("SurfaceDebounce", 24)),
             sup_jtr_mode=int(cfg_dict.get("SupJtrMode", 0)),
             hyster_mode=int(cfg_dict.get("HysterMode", 0)),
+            landing_pred_mode=cfg_dict.get("LandingPredMode", "off"),
+            landing_max_range=int(cfg_dict.get("LandingMaxRange", 16)),
+            landing_confirm_frames=int(cfg_dict.get("LandingConfirmFrames", 2)),
+            landing_sim_thd_q6=int(cfg_dict.get("LandingSimThdQ6", 22)),
+            landing_max_frames=int(cfg_dict.get("LandingMaxFrames", 24)),
         )
 
         with open(gold_csv, "w", encoding="utf-8") as gf:
@@ -300,6 +305,65 @@ def main():
             "AeScalarMode": "raw_sum", "OnlineCsbcMode": "lifecycle_0a", "CsbcScanLagsPerFrame": 2,
             "SurfaceMode": "manual",
         })
+
+    # Case 6: v5 Full-Scene Skating Bit-True Parity (Proj1D, Pyramid, SparseProbe + CSBC Glass loss_reacq)
+    rng_v5 = np.random.default_rng(2026)
+    tex_big = rng_v5.normal(0.0, 1.0, size=(256, 256))
+    fft_t = np.fft.fft2(tex_big)
+    ky_t = np.fft.fftfreq(256)[:, None]
+    kx_t = np.fft.fftfreq(256)[None, :]
+    kr_t = np.hypot(kx_t, ky_t)
+    band_t = np.exp(-((kr_t - 0.14) / 0.10) ** 2) + 0.5 * np.exp(-((kr_t - 0.05) / 0.04) ** 2)
+    desk_surf = np.clip(512.0 + 140.0 * (lambda z: (z - z.mean()) / (z.std() + 1e-6))(np.real(np.fft.ifft2(fft_t * band_t))), 40, 980)
+    f_skate_desk = np.zeros((70, 40, 40), dtype=np.int16)
+    px_d, py_d = 20.0, 20.0
+    for fi in range(70):
+        if 20 <= fi < 50:
+            px_d += 8.0
+            py_d -= 5.0
+        elif fi >= 50:
+            px_d -= 7.0
+            py_d += 4.0
+        else:
+            px_d += 1.0
+        x0, y0 = int(round(px_d)) % 256, int(round(py_d)) % 256
+        xs_d = (np.arange(40) + x0) % 256
+        ys_d = (np.arange(40) + y0) % 256
+        f_skate_desk[fi] = desk_surf[np.ix_(ys_d, xs_d)].astype(np.int16)
+
+    for lmode in ("proj1d", "pyramid", "sparse_probe"):
+        all_ok &= run_case(exe_path, f"v5_Desk_Skating_{lmode}", f_skate_desk, {
+            "FpnMode": "none", "FilterType": "box2_saddle3", "FeatureBits": 4, "FeatureShift": 5,
+            "SubpixelMode": "parabolic_2d_clz_s9", "CoastSharpThdQ8": 0, "OnlineCsbcMode": "off",
+            "SurfaceMode": "manual", "LandingPredMode": lmode, "LandingMaxRange": 16,
+            "LandingConfirmFrames": 2, "LandingSimThdQ6": 22, "LandingMaxFrames": 24,
+        }, lift_frame=20)
+
+    if os.path.exists(glass_1ips):
+        fpn_base = f_glass[0].astype(np.float64)
+        f_skate_glass = np.zeros((80, 36, 36), dtype=np.int16)
+        yy_g, xx_g = np.mgrid[0:36, 0:36]
+        gx_p, gy_p = 18.0, 18.0
+        for fi in range(80):
+            if 20 <= fi < 50:
+                gx_p += 3.0
+                gy_p -= 2.0
+            elif fi >= 50:
+                gx_p -= 3.0
+                gy_p += 2.0
+            else:
+                gx_p += 0.5
+            dx_g = ((xx_g - (gx_p % 36) + 18) % 36) - 18
+            dy_g = ((yy_g - (gy_p % 36) + 18) % 36) - 18
+            dust = 45.0 * np.exp(-(dx_g * dx_g + dy_g * dy_g) / 6.0)
+            f_skate_glass[fi] = np.clip(np.round(fpn_base + dust), 0, 1023).astype(np.int16)
+        all_ok &= run_case(exe_path, "v5_Glass_CSBC_Skating_pyramid", f_skate_glass, {
+            "FpnMode": "csbc", "FilterType": "bandpass3x7", "FeatureBits": 4, "FeatureShift": 8,
+            "SubpixelMode": "parabolic_2d_clz_s9", "CoastSharpThdQ8": 128, "CoastExitCount": 1,
+            "AeScalarMode": "raw_sum", "OnlineCsbcMode": "off", "CsbcScanLagsPerFrame": 0,
+            "SurfaceMode": "manual", "LandingPredMode": "pyramid", "LandingMaxRange": 16,
+            "LandingConfirmFrames": 2, "LandingSimThdQ6": 22, "LandingMaxFrames": 24,
+        }, use_offline_csbc=True, lift_frame=20)
 
     print("\nOVERALL RESULT:", "ALL PASS (0 BIT MISMATCH, OVERFLOW=0)" if all_ok else "FAILED")
     return 0 if all_ok else 1

@@ -91,29 +91,13 @@ void tog_bridge_on_sleep_wake(TogBridge *b, bool deep_sleep) {
     tog_cpi_reset_remainders(&b->cpi);
 }
 
-bool tog_bridge_step(
+static bool prepare_roi(
     TogBridge *b,
     const int16_t *frame_ptr, int32_t full_w, int32_t full_h, int32_t stride,
-    bool is_lifted,
-    TogBridgeOutput *out)
+    const int16_t **out_roi_ptr, int32_t *out_rw, int32_t *out_rh, int32_t *out_roi_stride)
 {
     if (!b || !b->initialized || !frame_ptr || full_w <= 0 || full_h <= 0 || stride < full_w) {
         return false;
-    }
-
-    if (out) memset(out, 0, sizeof(*out));
-
-    if (is_lifted) {
-        tog_tracker_on_lift_land(&b->tracker);
-        tog_cpi_reset_remainders(&b->cpi);
-        if (out) {
-            out->active_surface = b->tracker.active_surface;
-            out->csbc_state     = b->tracker.csbc_state;
-            out->csbc_updates   = b->tracker.csbc_updates;
-            out->ae_scale_q8    = b->tracker.frame_ae_scale_q8;
-            out->overflow_count = b->tracker.overflow_count;
-        }
-        return true;
     }
 
     /* Resolve ROI: 64x64 with unspecified ROI automatically uses Leo (12, 12, 40, 40) */
@@ -153,6 +137,66 @@ bool tog_bridge_step(
         }
         roi_ptr = b->roi_buf;
         roi_stride = rw;
+    }
+
+    *out_roi_ptr    = roi_ptr;
+    *out_rw         = rw;
+    *out_rh         = rh;
+    *out_roi_stride = roi_stride;
+    return true;
+}
+
+bool tog_bridge_eval_sleep_1pt(
+    TogBridge *b,
+    const int16_t *frame_ptr, int32_t full_w, int32_t full_h, int32_t stride,
+    bool sync_ref,
+    const int16_t **out_roi_ptr, int32_t *out_rw, int32_t *out_rh, int32_t *out_roi_stride,
+    int32_t *out_raw_var_q8, int32_t *out_cov00_q8,
+    int32_t *out_bs00_q8, int32_t *out_th_coast_var_q8)
+{
+    const int16_t *roi_ptr = NULL;
+    int32_t rw = 0, rh = 0, roi_stride = 0;
+    if (!prepare_roi(b, frame_ptr, full_w, full_h, stride, &roi_ptr, &rw, &rh, &roi_stride)) {
+        return false;
+    }
+    if (out_roi_ptr)    *out_roi_ptr    = roi_ptr;
+    if (out_rw)         *out_rw         = rw;
+    if (out_rh)         *out_rh         = rh;
+    if (out_roi_stride) *out_roi_stride = roi_stride;
+    return tog_tracker_eval_sleep_1pt(
+        &b->tracker, roi_ptr, rw, rh, roi_stride, sync_ref,
+        out_raw_var_q8, out_cov00_q8, out_bs00_q8, out_th_coast_var_q8);
+}
+
+bool tog_bridge_step(
+    TogBridge *b,
+    const int16_t *frame_ptr, int32_t full_w, int32_t full_h, int32_t stride,
+    bool is_lifted,
+    TogBridgeOutput *out)
+{
+    if (!b || !b->initialized || !frame_ptr || full_w <= 0 || full_h <= 0 || stride < full_w) {
+        return false;
+    }
+
+    if (out) memset(out, 0, sizeof(*out));
+
+    if (is_lifted) {
+        tog_tracker_on_lift_land(&b->tracker);
+        tog_cpi_reset_remainders(&b->cpi);
+        if (out) {
+            out->active_surface = b->tracker.active_surface;
+            out->csbc_state     = b->tracker.csbc_state;
+            out->csbc_updates   = b->tracker.csbc_updates;
+            out->ae_scale_q8    = b->tracker.frame_ae_scale_q8;
+            out->overflow_count = b->tracker.overflow_count;
+        }
+        return true;
+    }
+
+    const int16_t *roi_ptr = NULL;
+    int32_t rw = 0, rh = 0, roi_stride = 0;
+    if (!prepare_roi(b, frame_ptr, full_w, full_h, stride, &roi_ptr, &rw, &rh, &roi_stride)) {
+        return false;
     }
 
     TogStepResult step_res;

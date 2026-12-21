@@ -1,0 +1,5 @@
+﻿mode,total_frames,active_steps,sleep_polls,skipped_frames,est_evals,corr_saving_pct,false_wakes,woke_on_clean_glass,glass_wake_lat_f,deep_wake_lat_f,post_glass_disp_px,post_deep_disp_px,wake_sad,wake_decorr,wake_dust,overflow
+Naive Similarity Wakeup (cov00/var<0.75),1720,1720,300,0,19780.0,0.0,0,False,-1,LOCKED,0.0,0.0,0,0,0,0
+Always-Run (SleepEnable=0),1720,1720,0,0,19780.0,0.0,0,True,0,0,0.0,225.0,0,0,0,0
+ToG Dynamic Run0..3+1pt (Retention),1720,559,23,1135,6451.5,67.4,0,True,54,156,2.0,223.0,0,3,0,0
+ToG Dynamic Run0..3+1pt (DeepClearBs=1),1720,560,23,1134,6463.0,67.3,0,True,54,156,2.0,224.0,0,3,0,0

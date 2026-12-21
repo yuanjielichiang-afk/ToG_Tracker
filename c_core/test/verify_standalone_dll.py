@@ -242,11 +242,97 @@ def main():
         assert istat.dbgMsg[5] == 0
         assert lib.optmouse_close(h2) == 0
 
+        # 6) v5 Dynamic Run0..3 + HoldOn + CSBC-aware 1-pt Glass Sleep1..3 wakeup test
+        cfg_dyn = os.path.join(td, "dyn_pwr_glass.cfg")
+        with open(cfg_dyn, "w", encoding="utf-8") as f:
+            f.write(
+                "CountPerInch : 1600\n"
+                "SleepEnable : 1\n"
+                "DynamicFpsEnable : 1\n"
+                "HoldOnMs : 12\n"
+                "Sleep1Ms : 80\n"
+                "Sleep2Ms : 160\n"
+                "Sleep3Ms : 5000\n"
+                "SleepWakeSadQ4 : 2000\n"
+                "SleepWakeDecorrQ8 : 48\n"
+                "LiftMode : 0\n"
+                "FpnMode : csbc\n"
+                "FilterType : bandpass3x7\n"
+                "FeatureBits : 8\n"
+                "FeatureShift : 5\n"
+                "OnlineCsbcMode : cold\n"
+                "CsbcScanLagsPerFrame : 2\n"
+                "SurfaceMode : manual\n"
+            )
+        h3 = lib.optmouse_create()
+        argv3_list = [b"mouse_app.exe", b"-c", cfg_dyn.encode("utf-8")]
+        argv3 = (ctypes.c_char_p * len(argv3_list))(*argv3_list)
+        assert lib.optmouse_parse_config(h3, len(argv3_list), argv3, None, None) == 0
+        assert lib.optmouse_open(h3, 1000) == 0
+
+        # Build strong static FPN (~82% energy) + moving realistic optical glass micro-speckle (~18% energy)
+        rng3 = np.random.default_rng(99)
+        fpn_static = rng3.normal(0.0, 48.0, size=(36, 36))
+        w3 = rng3.normal(0.0, 1.0, size=(256, 256))
+        kr3 = np.hypot(np.fft.fftfreq(256)[:, None], np.fft.fftfreq(256)[None, :])
+        tex_raw = np.real(np.fft.ifft2(np.fft.fft2(w3) * np.exp(-((kr3 - 0.16) / 0.08) ** 2)))
+        tex_norm = (tex_raw - tex_raw.mean()) / (tex_raw.std() + 1e-6)
+        tex_dust = 65.0 * tex_norm
+        tex_clean = 22.0 * tex_norm
+
+        run_nodes_seen = set()
+        entered_sleep = False
+        gpos = 20.0
+        for fi in range(280):
+            if fi < 100:
+                vx = 2.0
+            elif fi < 135:
+                vx = 0.5
+            elif fi < 175:
+                vx = 0.12
+            else:
+                vx = 0.0
+            gpos += vx
+            xs_g = (np.arange(36) + int(round(gpos))) % 256
+            ys_g = (np.arange(36) + 20) % 256
+            tx_cur = tex_dust if fi < 70 else tex_clean
+            frm = np.clip(np.round(512.0 + fpn_static + tx_cur[np.ix_(ys_g, xs_g)]), 20, 1000).astype(np.int16)
+            pl = Plane(frm.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), 36, 36, 36, 10, fi, 0, 1.0)
+            assert lib.optmouse_perform(h3, ctypes.byref(pl), ctypes.byref(delta)) == 0
+            assert lib.opm_get_stats(h3, ctypes.byref(istat), ctypes.byref(ustat))
+            if fi >= 80:
+                if ustat.op_state == 0:
+                    run_nodes_seen.add(istat.dbgMsg[12])
+                else:
+                    entered_sleep = True
+        assert {0, 1, 2, 3}.issubset(run_nodes_seen), f"Expected Run0..3 transitions, saw {run_nodes_seen}"
+        assert entered_sleep and ustat.op_state >= 1, f"Expected entry into Sleep1, state={ustat.op_state}"
+        skipped_before_wake = istat.dbgMsg[15]
+        assert skipped_before_wake > 50, f"Expected dynamic clock-div skips, got {skipped_before_wake}"
+
+        # Subtle clean-glass motion (+2 px/f, raw SAD kept below high SleepWakeSadQ4=2000 so CSBC decorr fires!)
+        woke_ok = False
+        ys_s = (np.arange(36) + 20) % 256
+        for fi in range(280, 350):
+            gpos += 2.0
+            xs_w = (np.arange(36) + int(round(gpos))) % 256
+            mv_frm = np.clip(np.round(512.0 + fpn_static + tex_clean[np.ix_(ys_s, xs_w)]), 20, 1000).astype(np.int16)
+            pl = Plane(mv_frm.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)), 36, 36, 36, 10, fi, 0, 1.0)
+            assert lib.optmouse_perform(h3, ctypes.byref(pl), ctypes.byref(delta)) == 0
+            assert lib.opm_get_stats(h3, ctypes.byref(istat), ctypes.byref(ustat))
+            if ustat.op_state == 0 and istat.dbgMsg[17] >= 1:
+                woke_ok = True
+                break
+        assert woke_ok, f"CSBC 1-pt glass wakeup did not fire! op_state={ustat.op_state}, decorr_cnt={istat.dbgMsg[17]}"
+        assert istat.dbgMsg[5] == 0
+        assert lib.optmouse_close(h3) == 0
+
     print(
         f"[STANDALONE_HOST_SIM] PASS | version='{ver}' | "
         f"ae_expo_writes={len(expo_log)} (peak={max(expo_log)}, final={expo_log[-1]}) | "
         f"ae_gain_writes={len(gain_log)} (peak={max(gain_log)}, final={gain_log[-1]}) | "
-        f"super_low_lift=PASS | hot_cpi_flt_subpel=PASS | sleep0..3_wake=PASS | overflow=0"
+        f"super_low_lift=PASS | hot_cpi_flt_subpel=PASS | sleep0..3_wake=PASS | "
+        f"dyn_run0..3+csbc_glass_wake=PASS (skips={skipped_before_wake}) | overflow=0"
     )
     return 0
 

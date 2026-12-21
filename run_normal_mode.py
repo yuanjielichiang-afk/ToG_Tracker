@@ -461,6 +461,17 @@ def main():
                         help="[HysterStepThdQ8] 輸出換向遲滯階躍門檻 (Q.8, 預設 32)")
     parser.add_argument("--hyster-diag-min-len-q8", type=int, default=64,
                         help="[HysterDiagMinLenQ8] 對角線運動判別長度門檻 (Q.8, 預設 64)")
+    parser.add_argument("--landing-pred-mode", default="off",
+                        choices=["off", "proj1d", "pyramid", "sparse_probe", "0", "1", "2", "3"],
+                        help="[LandingPredMode] 飛燕落地高速捕獲器: off / proj1d / pyramid / sparse_probe")
+    parser.add_argument("--landing-max-range", type=int, default=16,
+                        help="[LandingMaxRange] 落地單幀搜尋半徑 (px, 預設 16)")
+    parser.add_argument("--landing-confirm-frames", type=int, default=2,
+                        help="[LandingConfirmFrames] 落地連續一致性確認幀數 (預設 2)")
+    parser.add_argument("--landing-sim-thd-q6", type=int, default=22,
+                        help="[LandingSimThdQ6] 落地相似度確認門檻 (Q.6, 預設 22)")
+    parser.add_argument("--landing-max-frames", type=int, default=24,
+                        help="[LandingMaxFrames] 落地捕獲逾時退場幀數 (預設 24)")
     parser.add_argument("--dump-effective-cfg", action="store_true", default=False,
                         help="印出最終合併後生效之標準 Key : Value 組態表")
     parser.add_argument("--no-timestamp", action="store_true", default=False,
@@ -518,6 +529,11 @@ def main():
             "HysterMode": "hyster_mode",
             "HysterStepThdQ8": "hyster_step_thd_q8",
             "HysterDiagMinLenQ8": "hyster_diag_min_len_q8",
+            "LandingPredMode": "landing_pred_mode",
+            "LandingMaxRange": "landing_max_range",
+            "LandingConfirmFrames": "landing_confirm_frames",
+            "LandingSimThdQ6": "landing_sim_thd_q6",
+            "LandingMaxFrames": "landing_max_frames",
         }
         for ck, ak in cfg_map.items():
             if ck in cfg_dict:
@@ -627,6 +643,9 @@ def main():
             ("SupJtrOutThdQ8", args.sup_jtr_out_thd_q8), ("SupJtrInCount", args.sup_jtr_in_count),
             ("HysterMode", args.hyster_mode), ("HysterStepThdQ8", args.hyster_step_thd_q8),
             ("HysterDiagMinLenQ8", args.hyster_diag_min_len_q8),
+            ("LandingPredMode", args.landing_pred_mode), ("LandingMaxRange", args.landing_max_range),
+            ("LandingConfirmFrames", args.landing_confirm_frames), ("LandingSimThdQ6", args.landing_sim_thd_q6),
+            ("LandingMaxFrames", args.landing_max_frames),
         ]:
             print(f"  {ck:<26s} : {val}")
     file_size_bytes = os.path.getsize(raw_path)
@@ -844,6 +863,11 @@ def main():
             subpel_den_damp_q12=args.subpel_den_damp_q12,
             recenter_hill_climb=args.recenter_hill_climb,
             raw_shrink_bit=args.raw_shrink_bit,
+            landing_pred_mode=args.landing_pred_mode,
+            landing_max_range=args.landing_max_range,
+            landing_confirm_frames=args.landing_confirm_frames,
+            landing_sim_thd_q6=args.landing_sim_thd_q6,
+            landing_max_frames=args.landing_max_frames,
             raw_bits=max(1, bit_depth - args.raw_shrink_bit),
             roi_shape=(roi_h, roi_w),
         )
@@ -1048,6 +1072,11 @@ def main():
             "subpel_den_damp_q12": int(args.subpel_den_damp_q12),
             "recenter_hill_climb": bool(args.recenter_hill_climb),
             "raw_shrink_bit": int(args.raw_shrink_bit),
+            "landing_pred_mode": str(args.landing_pred_mode),
+            "landing_max_range": int(args.landing_max_range),
+            "landing_confirm_frames": int(args.landing_confirm_frames),
+            "landing_sim_thd_q6": int(args.landing_sim_thd_q6),
+            "landing_max_frames": int(args.landing_max_frames),
             "subpixel_scale": 32,
             "keyframe_dist": float(args.keyframe_dist),
             "squal_threshold": float(squal_th_val),

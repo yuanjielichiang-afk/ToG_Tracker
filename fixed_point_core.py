@@ -88,13 +88,13 @@ CANONICAL_CFG_KEYS = {
     "GlassEnterCoreE", "SurfaceDebounce",
     "SupJtrMode", "SupJtrInThdQ8", "SupJtrOutThdQ8", "SupJtrInCount",
     "HysterMode", "HysterStepThdQ8", "HysterDiagMinLenQ8",
+    "LandingPredMode", "LandingMaxRange", "LandingConfirmFrames", "LandingSimThdQ6", "LandingMaxFrames",
 }
 
 # 僅供 C99 DLL / 即時韌體使用的合法設定鍵 (於 Python 端安全忽略，不發警告)
 DLL_ONLY_CFG_KEYS = {
     "ZeroMeanCov", "CpiScalingMode", "CpiOutIirShift", "CpiAutoIirThd0", "CpiAutoIirThd1",
     "SensorPitchUm", "InvertAxisX", "InvertAxisY", "SwapAxisXY",
-    "LandingPredMode", "LandingMaxRange", "LandingConfirmFrames", "LandingSimThdQ6", "LandingMaxFrames",
 }
 
 _INT_CFG_KEYS = {
@@ -105,6 +105,7 @@ _INT_CFG_KEYS = {
     "DeskEnterVarQ8", "DeskEnterMinQuadAct", "GlassEnterCoreE", "SurfaceDebounce",
     "SupJtrMode", "SupJtrInThdQ8", "SupJtrOutThdQ8", "SupJtrInCount",
     "HysterMode", "HysterStepThdQ8", "HysterDiagMinLenQ8",
+    "LandingMaxRange", "LandingConfirmFrames", "LandingSimThdQ6", "LandingMaxFrames",
 }
 _BOOL_CFG_KEYS = {"SubpelClamp63", "RecenterHillClimb"}
 _FLOAT_CFG_KEYS = {"MaxPhysV", "MaxAccel", "KeyframeDist", "CsbcDecorrPx"}
@@ -277,6 +278,400 @@ class OutputPostProcessor:
 # Rounded Q.16 1D 面積倒數查表 LUT (供雙移位乘法取代 /(w*h) 除法器)
 # 對 36x36 影像，只需 i=1..36 共 36 個項目 (i>=8 最大值為 8192，14-bit unsigned 可存於 72B ROM)
 INV_Q16 = [0] + [((1 << 16) + (i >> 1)) // i for i in range(1, 65)]
+
+
+def parse_landing_mode(mode_val):
+    s = str(mode_val or 'off').strip().lower()
+    if s in ('1', 'proj1d', '1d', 'proj'):
+        return 'proj1d'
+    if s in ('2', 'pyramid', 'pyr2x2'):
+        return 'pyramid'
+    if s in ('3', 'sparse_probe', 'probe'):
+        return 'sparse_probe'
+    return 'off'
+
+
+class FixedPointLandingAcq:
+    """
+    高機動飛燕落地速度捕獲器 Bit-True 純整數移植版 (1:1 對齊 c_core/src/tog_landing.c):
+      - 方案 1 (proj1d)      : 雙軸 1D 投影 + 5-tap 零斜率高通 + Top-2x2 2D 驗證
+      - 方案 2 (pyramid)     : 2x2 原始降採樣金字塔粗搜 + 全解析度 3x3 精修
+      - 方案 3 (sparse_probe): 跨幀記憶預抬速度 + 確定性螺旋試探 (<=9 次相關/幀)
+    """
+    MAX_PROBES = 64
+
+    def __init__(self, mode='off', max_range=16, confirm_frames=2, sim_thd_q6=22, max_acq_frames=24):
+        self.mode = parse_landing_mode(mode)
+        mr = int(max_range)
+        self.max_range = max(2, min(20, mr)) if mr > 0 else 14
+        cf = int(confirm_frames)
+        self.confirm_frames = cf if cf > 0 else 2
+        st = int(sim_thd_q6)
+        self.sim_thd_q6 = st if st > 0 else 20
+        mf = int(max_acq_frames)
+        self.max_acq_frames = mf if mf > 0 else 24
+
+        self.state = 'IDLE'  # 'IDLE', 'ARMED', 'ACQUIRING'
+        self.pre_lift_vx = 0
+        self.pre_lift_vy = 0
+        self.acq_frames = 0
+        self.confirm_cnt = 0
+        self.cand_vx = 0
+        self.cand_vy = 0
+
+        self.has_prev_raw = False
+        self.prev_raw = None
+        self.prev_roi_w = 0
+        self.prev_roi_h = 0
+
+        self.probes = []
+        self.probe_idx = 0
+
+        self.total_triggers = 0
+        self.total_locks = 0
+        self.total_timeouts = 0
+        self.last_lock_frames = 0
+        self.last_lock_vx = 0
+        self.last_lock_vy = 0
+
+    def _add_probe(self, dx, dy, max_r):
+        if len(self.probes) >= self.MAX_PROBES:
+            return
+        if abs(dx) > max_r or abs(dy) > max_r:
+            return
+        pt = (int(dx), int(dy))
+        if pt not in self.probes:
+            self.probes.append(pt)
+
+    def _build_sparse_probe_schedule(self, max_r):
+        self.probes = []
+        self.probe_idx = 0
+        self._add_probe(0, 0, max_r)
+        if self.pre_lift_vx != 0 or self.pre_lift_vy != 0:
+            self._add_probe(self.pre_lift_vx, self.pre_lift_vy, max_r)
+            self._add_probe(-self.pre_lift_vx, -self.pre_lift_vy, max_r)
+        step = 3
+        for d in range(step, max_r + 1, step):
+            self._add_probe(d, 0, max_r)
+            self._add_probe(-d, 0, max_r)
+            self._add_probe(0, d, max_r)
+            self._add_probe(0, -d, max_r)
+        for ring in range(step, max_r + 1, step):
+            for o in range(step, ring + 1, step):
+                self._add_probe(ring, o, max_r)
+                self._add_probe(ring, -o, max_r)
+                self._add_probe(-ring, o, max_r)
+                self._add_probe(-ring, -o, max_r)
+                if o < ring:
+                    self._add_probe(o, ring, max_r)
+                    self._add_probe(-o, ring, max_r)
+                    self._add_probe(o, -ring, max_r)
+                    self._add_probe(-o, -ring, max_r)
+
+    def on_lift(self, cur_vx_q8, cur_vy_q8):
+        if self.mode == 'off':
+            return
+        if self.state == 'IDLE':
+            self.pre_lift_vx = sym_round_rshift(int(cur_vx_q8), 8)
+            self.pre_lift_vy = sym_round_rshift(int(cur_vy_q8), 8)
+        self.state = 'ARMED'
+        self.acq_frames = 0
+        self.confirm_cnt = 0
+        self.cand_vx = 0
+        self.cand_vy = 0
+        self.has_prev_raw = False
+
+    def save_raw(self, raw_frame):
+        if raw_frame is None or raw_frame.size == 0:
+            return
+        rh, rw = raw_frame.shape
+        if rw <= 0 or rh <= 0 or rw > 64 or rh > 64:
+            return
+        self.prev_raw = np.asarray(raw_frame, dtype=np.int32).copy()
+        self.prev_roi_w = int(rw)
+        self.prev_roi_h = int(rh)
+        self.has_prev_raw = True
+
+    @staticmethod
+    def _find_top2_1d_lags(a, b, max_r):
+        length = len(a)
+        min_ovl = max(8, (length + 1) // 2)
+        lags = []
+        scores = []
+        for d in range(-max_r, max_r + 1):
+            i1 = max(0, -d)
+            i2 = min(length, length - d)
+            n = i2 - i1
+            if n < min_ovl:
+                continue
+            sa = a[i1:i2].astype(np.int64)
+            sb = b[i1 + d:i2 + d].astype(np.int64)
+            sum_ab = int(np.sum(sa * sb))
+            sum_a = int(np.sum(sa))
+            sum_b = int(np.sum(sb))
+            inv = INV_Q16[n]
+            avg_ab = sym_round_rshift(sum_ab * inv, 12)
+            avg_a = sym_round_rshift(sum_a * inv, 16)
+            avg_b = sym_round_rshift(sum_b * inv, 16)
+            sc = avg_ab - (avg_a * avg_b) * 16
+            lags.append(d)
+            scores.append(sc)
+        best1_idx = -1
+        best1 = -(1 << 60)
+        for k, sc in enumerate(scores):
+            if sc > best1:
+                best1 = sc
+                best1_idx = k
+        lag1 = lags[best1_idx] if best1_idx >= 0 else 0
+        lag2 = 0
+        best2 = -(1 << 60)
+        for k, d in enumerate(lags):
+            if abs(d - lag1) < 2:
+                continue
+            if scores[k] > best2:
+                best2 = scores[k]
+                lag2 = d
+        return lag1, lag2
+
+    def _estimate_plan1_proj1d(self, raw_frame, ref_feat, cur_feat, eff_r, has_csbc, eval_cov_fn):
+        rh, rw = raw_frame.shape
+        fh, fw = cur_feat.shape
+        if self.has_prev_raw and self.prev_roi_w == rw and self.prev_roi_h == rh and rw >= 12 and rh >= 12:
+            pr = self.prev_raw.astype(np.int64)
+            pc = np.asarray(raw_frame, dtype=np.int64)
+            px_r = np.sum(pr, axis=0)
+            px_c = np.sum(pc, axis=0)
+            py_r = np.sum(pr, axis=1)
+            py_c = np.sum(pc, axis=1)
+            hp_xr = sym_round_rshift_arr(2 * px_r[2:-2] - px_r[:-4] - px_r[4:], 4)
+            hp_xc = sym_round_rshift_arr(2 * px_c[2:-2] - px_c[:-4] - px_c[4:], 4)
+            hp_yr = sym_round_rshift_arr(2 * py_r[2:-2] - py_r[:-4] - py_r[4:], 4)
+            hp_yc = sym_round_rshift_arr(2 * py_c[2:-2] - py_c[:-4] - py_c[4:], 4)
+            len_x, len_y = rw - 4, rh - 4
+        else:
+            ar = np.abs(ref_feat.astype(np.int64))
+            ac = np.abs(cur_feat.astype(np.int64))
+            hp_xr = np.sum(ar, axis=0)
+            hp_xc = np.sum(ac, axis=0)
+            hp_yr = np.sum(ar, axis=1)
+            hp_yc = np.sum(ac, axis=1)
+            len_x, len_y = fw, fh
+
+        rx = max(1, min(eff_r, len_x // 2))
+        ry = max(1, min(eff_r, len_y // 2))
+        top_x = self._find_top2_1d_lags(hp_xr, hp_xc, rx)
+        top_y = self._find_top2_1d_lags(hp_yr, hp_yc, ry)
+
+        score_00 = int(eval_cov_fn(ref_feat, cur_feat, 0, 0, apply_csbc=has_csbc))
+        best_sc = score_00
+        best_x, best_y = 0, 0
+
+        cands = [(top_x[0], 0), (0, top_y[0])]
+        for iy in range(2):
+            for ix in range(2):
+                cands.append((top_x[ix], top_y[iy]))
+        seen = set()
+        for cx, cy in cands:
+            if (cx == 0 and cy == 0) or (cx, cy) in seen:
+                continue
+            seen.add((cx, cy))
+            sc = int(eval_cov_fn(ref_feat, cur_feat, cx, cy, apply_csbc=has_csbc))
+            if sc > best_sc:
+                best_sc = sc
+                best_x, best_y = cx, cy
+
+        px, py = best_x, best_y
+        sum9 = best_sc
+        cnt9 = 1
+        for dy in range(-1, 2):
+            for dx in range(-1, 2):
+                if dx == 0 and dy == 0:
+                    continue
+                ux, uy = px + dx, py + dy
+                if abs(ux) > eff_r or abs(uy) > eff_r:
+                    continue
+                sc = int(eval_cov_fn(ref_feat, cur_feat, ux, uy, apply_csbc=has_csbc))
+                sum9 += sc
+                cnt9 += 1
+                if sc > best_sc:
+                    best_sc = sc
+                    best_x, best_y = ux, uy
+        sharp_ok = (best_sc > 0) and (cnt9 * best_sc - sum9 >= best_sc)
+        return best_x, best_y, best_sc, score_00, sharp_ok
+
+    @staticmethod
+    def _build_pyramid_2x2_feat(raw):
+        raw_i = np.asarray(raw, dtype=np.int64)
+        h, w = raw_i.shape
+        dw, dh = w // 2, h // 2
+        box = (
+            raw_i[0:2 * dh:2, 0:2 * dw:2]
+            + raw_i[0:2 * dh:2, 1:2 * dw:2]
+            + raw_i[1:2 * dh:2, 0:2 * dw:2]
+            + raw_i[1:2 * dh:2, 1:2 * dw:2]
+        )
+        lap = (box[1:-1, 1:-1] << 2) - box[:-2, 1:-1] - box[2:, 1:-1] - box[1:-1, :-2] - box[1:-1, 2:]
+        return np.clip(sym_round_rshift_arr(lap, 4), -127, 127).astype(np.int64)
+
+    def _estimate_plan2_pyramid(self, raw_frame, ref_feat, cur_feat, eff_r, has_csbc, eval_cov_fn):
+        fh, fw = cur_feat.shape
+        pr = self._build_pyramid_2x2_feat(self.prev_raw)
+        pc = self._build_pyramid_2x2_feat(raw_frame)
+        ph, pw = pr.shape
+        coarse_r = max(1, min((eff_r + 1) // 2, min(pw, ph) // 2))
+
+        c_best = -(1 << 60)
+        c_x, c_y = 0, 0
+        for dy in range(-coarse_r, coarse_r + 1):
+            y1, y2 = max(0, -dy), min(ph, ph - dy)
+            rh_ov = y2 - y1
+            if rh_ov < 4:
+                continue
+            ih = INV_Q16[rh_ov]
+            for dx in range(-coarse_r, coarse_r + 1):
+                x1, x2 = max(0, -dx), min(pw, pw - dx)
+                rw_ov = x2 - x1
+                if rw_ov < 4:
+                    continue
+                sum_rc = int(np.sum(pr[y1:y2, x1:x2] * pc[y1 + dy:y2 + dy, x1 + dx:x2 + dx]))
+                iw = INV_Q16[rw_ov]
+                sc = sym_round_rshift(sym_round_rshift(sum_rc * iw, 12) * ih, 12)
+                if sc > c_best:
+                    c_best = sc
+                    c_x, c_y = dx, dy
+
+        rx = min(eff_r, fw // 2)
+        ry = min(eff_r, fh // 2)
+        base_x = max(-rx, min(rx, c_x * 2))
+        base_y = max(-ry, min(ry, c_y * 2))
+
+        score_00 = int(eval_cov_fn(ref_feat, cur_feat, 0, 0, apply_csbc=has_csbc))
+        best_sc = score_00
+        best_x, best_y = 0, 0
+        sum9 = 0
+        cnt9 = 0
+        for dy in range(-1, 2):
+            for dx in range(-1, 2):
+                ux, uy = base_x + dx, base_y + dy
+                if abs(ux) > rx or abs(uy) > ry:
+                    continue
+                sc = int(eval_cov_fn(ref_feat, cur_feat, ux, uy, apply_csbc=has_csbc))
+                sum9 += sc
+                cnt9 += 1
+                if sc > best_sc:
+                    best_sc = sc
+                    best_x, best_y = ux, uy
+        sharp_ok = (best_sc > 0) and ((cnt9 <= 1) or (cnt9 * best_sc - sum9 >= best_sc))
+        return best_x, best_y, best_sc, score_00, sharp_ok
+
+    def step(self, raw_frame, ref_feat, cur_feat, has_csbc, csbc_max_lag, eval_cov_fn):
+        if self.state != 'ACQUIRING':
+            return False, 0, 0, False
+
+        fh, fw = cur_feat.shape
+        eff_r = self.max_range
+        if has_csbc and csbc_max_lag > 0 and eff_r > csbc_max_lag:
+            eff_r = csbc_max_lag
+        eff_r = max(1, min(eff_r, min(fw, fh) // 2))
+
+        if self.acq_frames == 0 and self.mode == 'sparse_probe':
+            self._build_sparse_probe_schedule(eff_r)
+        self.acq_frames += 1
+
+        auto_ref = int(eval_cov_fn(ref_feat, ref_feat, 0, 0, apply_csbc=has_csbc))
+        auto_cur = int(eval_cov_fn(cur_feat, cur_feat, 0, 0, apply_csbc=has_csbc))
+
+        meas_vx, meas_vy = 0, 0
+        meas_sc = -(1 << 60)
+        score_00 = 0
+        has_score00 = False
+        sharp_ok = True
+
+        rh, rw = raw_frame.shape
+        if self.confirm_cnt > 0:
+            sum9, cnt9 = 0, 0
+            for dy in range(-1, 2):
+                for dx in range(-1, 2):
+                    ux, uy = self.cand_vx + dx, self.cand_vy + dy
+                    if abs(ux) > eff_r or abs(uy) > eff_r:
+                        continue
+                    sc = int(eval_cov_fn(ref_feat, cur_feat, ux, uy, apply_csbc=has_csbc))
+                    sum9 += sc
+                    cnt9 += 1
+                    if ux == 0 and uy == 0:
+                        score_00 = sc
+                        has_score00 = True
+                    if sc > meas_sc:
+                        meas_sc, meas_vx, meas_vy = sc, ux, uy
+            sharp_ok = (meas_sc > 0) and ((cnt9 <= 1) or (cnt9 * meas_sc - sum9 >= meas_sc))
+        elif self.mode == 'proj1d':
+            meas_vx, meas_vy, meas_sc, score_00, sharp_ok = self._estimate_plan1_proj1d(
+                raw_frame, ref_feat, cur_feat, eff_r, has_csbc, eval_cov_fn
+            )
+            has_score00 = True
+        elif self.mode == 'pyramid' and self.has_prev_raw and self.prev_roi_w == rw and self.prev_roi_h == rh:
+            meas_vx, meas_vy, meas_sc, score_00, sharp_ok = self._estimate_plan2_pyramid(
+                raw_frame, ref_feat, cur_feat, eff_r, has_csbc, eval_cov_fn
+            )
+            has_score00 = True
+        else:
+            if not self.probes:
+                self._build_sparse_probe_schedule(eff_r)
+            px_p, py_p = self.probes[self.probe_idx % len(self.probes)]
+            self.probe_idx += 1
+            sum9, cnt9 = 0, 0
+            for dy in range(-1, 2):
+                for dx in range(-1, 2):
+                    ux, uy = px_p + dx, py_p + dy
+                    if abs(ux) > eff_r or abs(uy) > eff_r:
+                        continue
+                    sc = int(eval_cov_fn(ref_feat, cur_feat, ux, uy, apply_csbc=has_csbc))
+                    sum9 += sc
+                    cnt9 += 1
+                    if ux == 0 and uy == 0:
+                        score_00 = sc
+                        has_score00 = True
+                    if sc > meas_sc:
+                        meas_sc, meas_vx, meas_vy = sc, ux, uy
+            sharp_ok = (meas_sc > 0) and ((cnt9 <= 1) or (cnt9 * meas_sc - sum9 >= meas_sc))
+
+        beat_origin = True
+        if abs(meas_vx) > 2 or abs(meas_vy) > 2:
+            if not has_score00:
+                score_00 = int(eval_cov_fn(ref_feat, cur_feat, 0, 0, apply_csbc=has_csbc))
+            beat_origin = (meas_sc > score_00)
+
+        min_auto = min(auto_ref, auto_cur)
+        sim_ok = (meas_sc > 0) and (min_auto > 0) and ((meas_sc * 64) >= (min_auto * self.sim_thd_q6))
+        if sim_ok and sharp_ok and beat_origin:
+            if self.confirm_cnt == 0:
+                self.cand_vx, self.cand_vy, self.confirm_cnt = meas_vx, meas_vy, 1
+            elif abs(meas_vx - self.cand_vx) <= 2 and abs(meas_vy - self.cand_vy) <= 2:
+                self.cand_vx, self.cand_vy = meas_vx, meas_vy
+                self.confirm_cnt += 1
+            else:
+                self.cand_vx, self.cand_vy, self.confirm_cnt = meas_vx, meas_vy, 1
+
+            if self.confirm_cnt >= self.confirm_frames:
+                self.state = 'IDLE'
+                self.total_locks += 1
+                self.last_lock_frames = self.acq_frames
+                self.last_lock_vx = self.cand_vx
+                self.last_lock_vy = self.cand_vy
+                return True, (self.cand_vx << 8), (self.cand_vy << 8), False
+        elif self.confirm_cnt > 0:
+            self.confirm_cnt = 0
+
+        eff_timeout = self.max_acq_frames
+        if self.mode == 'sparse_probe' and self.probes:
+            min_full = len(self.probes) + self.confirm_frames
+            if eff_timeout < min_full:
+                eff_timeout = min_full
+        if self.acq_frames >= eff_timeout:
+            self.state = 'IDLE'
+            self.total_timeouts += 1
+            return False, 0, 0, True
+        return False, 0, 0, False
 
 
 def compute_bg_sum_shr4(raw_frame):
@@ -1150,6 +1545,8 @@ class FixedPointTracker:
                  hyster_diag_min_len_q8=64,
                  subpel_clamp63=False, subpel_den_damp_q12=0, recenter_hill_climb=False,
                  raw_shrink_bit=0, fpn_extra_mode='off',
+                 landing_pred_mode='off', landing_max_range=16, landing_confirm_frames=2,
+                 landing_sim_thd_q6=22, landing_max_frames=24,
                  raw_bits=None, roi_shape=None):
         self.r = int(search_radius)
         # subpixel_scale=32 -> subpel_bit=5
@@ -1332,6 +1729,21 @@ class FixedPointTracker:
             hyster_step_thd_q8=hyster_step_thd_q8,
             hyster_diag_min_len_q8=hyster_diag_min_len_q8,
         )
+        self.landing = FixedPointLandingAcq(
+            mode=landing_pred_mode,
+            max_range=landing_max_range,
+            confirm_frames=landing_confirm_frames,
+            sim_thd_q6=landing_sim_thd_q6,
+            max_acq_frames=landing_max_frames,
+        )
+        if self.landing.mode != 'off':
+            min_phys_q8 = (self.landing.max_range + 2) << 8
+            if self.max_phys_v_q8 < min_phys_q8:
+                self.max_phys_v_q8 = min_phys_q8
+            if self.max_accel_q8 < min_phys_q8:
+                self.max_accel_q8 = min_phys_q8
+        self.consec_loss_cnt = 0
+        self.loss_reacq_count = 0
 
         self.stats = {
             'frames': 0,
@@ -2196,8 +2608,9 @@ class FixedPointTracker:
     def on_lift_land(self):
         """
         真實產品生命週期介面 — 抬起滑鼠再放下 (Lift-off -> Land):
-        重置 ref_frame 與追蹤瞬態並中斷未完成的 TL 分時掃描，但完整保留 B_S 與 bs_valid，實現落地 0 延遲。
+        先記憶離地前速度供 Landing Acq 試探使用，再重置 ref_frame 與追蹤瞬態，完整保留 B_S 與 bs_valid。
         """
+        self.landing.on_lift(self.vx_q8, self.vy_q8)
         self.ref_frame = None
         self.ref_idx = -1
         self.ref_bg_level = 0
@@ -2208,6 +2621,7 @@ class FixedPointTracker:
         self.consec_coast = 0
         self.in_coasting = False
         self.coast_recover_cnt = 0
+        self.consec_loss_cnt = 0
         self.bs_overest_cnt = 0
         if self.online_csbc_mode == 'lifecycle_0a' and self.bs_valid:
             self.bs_fast_adapt_rem = 2
@@ -2718,6 +3132,43 @@ class FixedPointTracker:
         self.stats['hill_climb_frames'] += 1
         return new_patch, new_dx, new_dy
 
+    def _zero_step_dict(self, frame_idx, kf_updated=False):
+        inv256 = 1.0 / 256.0
+        return {
+            'frame': frame_idx,
+            'est_x': self.out_global_x_q8 * inv256,
+            'est_y': self.out_global_y_q8 * inv256,
+            'est_dx': 0.0,
+            'est_dy': 0.0,
+            'pred_x': self.global_x_q8 * inv256,
+            'pred_y': self.global_y_q8 * inv256,
+            'score': 0,
+            'squal': 0.0,
+            'ref_idx': self.ref_idx,
+            'int_peak': None,
+            'kf_updated': bool(kf_updated),
+        }
+
+    def _trigger_loss_reacq(self, raw_frame, cur_frame, frame_idx):
+        self.consec_loss_cnt = 0
+        self.loss_reacq_count += 1
+        self.landing.on_lift(self.vx_q8, self.vy_q8)
+        self.ref_frame = cur_frame
+        self.ref_idx = frame_idx
+        self.ref_bg_level = self.cur_bg_level
+        self.last_dx_q8 = 0
+        self.last_dy_q8 = 0
+        self.vx_q8 = 0
+        self.vy_q8 = 0
+        self.in_coasting = False
+        self.consec_coast = 0
+        self.coast_recover_cnt = 0
+        self.landing.state = 'ACQUIRING'
+        self.landing.total_triggers += 1
+        if self.landing.mode in ('pyramid', 'proj1d'):
+            self.landing.save_raw(raw_frame)
+        return self._zero_step_dict(frame_idx, kf_updated=True)
+
     def step(self, raw_frame, frame_idx):
         """單幀 Bit-True 純定點數追蹤主迴圈 (內部無任何浮點運算)"""
         self.stats['frames'] += 1
@@ -2759,6 +3210,11 @@ class FixedPointTracker:
             self.ref_frame = cur_frame
             self.ref_idx = frame_idx
             self.ref_bg_level = self.cur_bg_level
+            if self.landing.mode != 'off' and self.landing.state == 'ARMED':
+                self.landing.state = 'ACQUIRING'
+                self.landing.total_triggers += 1
+                if self.landing.mode in ('pyramid', 'proj1d'):
+                    self.landing.save_raw(raw_frame)
             if (
                 self.static_bias_table_q8 is not None
                 and self.online_csbc_mode not in ('cold', 'mini_anchor_cold', 'zero_anchor_cold', 'lifecycle_0a')
@@ -2771,20 +3227,29 @@ class FixedPointTracker:
                     self._init_calib_ref_var_q8 = self.eval_cov_fixed_q8(cur_frame, cur_frame, 0, 0, apply_csbc=False)
             elif self.online_csbc_mode != 'off':
                 self._refresh_csbc_anchor(cur_frame, frame_idx)
-            return {
-                'frame': frame_idx,
-                'est_x': self.out_global_x_q8 / 256.0,
-                'est_y': self.out_global_y_q8 / 256.0,
-                'est_dx': 0.0,
-                'est_dy': 0.0,
-                'pred_x': self.global_x_q8 / 256.0,
-                'pred_y': self.global_y_q8 / 256.0,
-                'score': 0,
-                'squal': 0.0,
-                'ref_idx': self.ref_idx,
-                'int_peak': None,
-                'kf_updated': False,
-            }
+            return self._zero_step_dict(frame_idx, kf_updated=False)
+
+        # 高速落地速度捕獲 (Skating Guard: Plan 1/2/3，與 c_core/src/tog_tracker.c 100% Bit-True)
+        if self.landing.mode != 'off' and self.landing.state == 'ACQUIRING':
+            has_bs = self.static_bias_table_q8 is not None
+            locked, locked_vx_q8, locked_vy_q8, timed_out = self.landing.step(
+                raw_frame, self.ref_frame, cur_frame,
+                has_bs, self.csbc_max_lag, self.eval_cov_fixed_q8
+            )
+            self.ref_frame = cur_frame
+            self.ref_idx = frame_idx
+            self.ref_bg_level = self.cur_bg_level
+            self.last_dx_q8 = 0
+            self.last_dy_q8 = 0
+            if self.landing.mode in ('pyramid', 'proj1d') and (not locked) and (not timed_out):
+                self.landing.save_raw(raw_frame)
+            if locked:
+                self.vx_q8 = locked_vx_q8
+                self.vy_q8 = locked_vy_q8
+            elif timed_out:
+                self.vx_q8 = 0
+                self.vy_q8 = 0
+            return self._zero_step_dict(frame_idx, kf_updated=True)
 
         # 方案 B (zero_anchor_cold / lifecycle_0a) 階段一：在玻璃模式且 bs_valid == False 時借用 ref_frame 建初始表
         if (
@@ -2915,6 +3380,18 @@ class FixedPointTracker:
             squal_int = max(0, (cur_var_q8 * 25) >> 8)
 
             raw_energy_ok = (best_score >= self.th_coast_sc_q8) and (cur_var_q8 >= self.th_coast_var_q8)
+            if self.landing.mode != 'off':
+                glass_fast_lost = (
+                    (not raw_energy_ok)
+                    and (cur_var_q8 >= (self.th_kf_var_q8 << 1))
+                    and ((abs(self.vx_q8) > 512) or (abs(self.vy_q8) > 512))
+                )
+                if glass_fast_lost:
+                    self.consec_loss_cnt += 1
+                    if self.consec_loss_cnt >= 2:
+                        return self._trigger_loss_reacq(raw_frame, cur_frame, frame_idx)
+                elif raw_energy_ok:
+                    self.consec_loss_cnt = 0
             if self.coast_sharp_thd_q8 > 0:
                 b_sc = int(best_score)
                 if b_sc <= 0:
@@ -3057,6 +3534,15 @@ class FixedPointTracker:
                 kf_updated = True
         else:
             # 非 CSBC 路徑 (如 4-bit Corner3x3 滑鼠墊): 0 乘法/0 除法協方差匹配
+            if self.landing.mode != 'off':
+                corr_lost = (best_score <= 0) or (cur_raw_var_q8 > 0 and (int(best_score) * 8 < int(cur_raw_var_q8)))
+                fast_vel = (abs(self.vx_q8) > 512) or (abs(self.vy_q8) > 512)
+                if corr_lost and fast_vel:
+                    self.consec_loss_cnt += 1
+                    if self.consec_loss_cnt >= 2:
+                        return self._trigger_loss_reacq(raw_frame, cur_frame, frame_idx)
+                elif not corr_lost:
+                    self.consec_loss_cnt = 0
             squal_q8, sq_ovf = compute_squal_lap_var_q8(cur_frame, return_ovf=True)
             if sq_ovf > 0:
                 self.fp_stats['overflow_count'] += sq_ovf
@@ -3220,4 +3706,9 @@ class FixedPointTracker:
             'coast_sharp_rejects': self.stats['coast_sharp_rejects'],
             'coast_exit_holds': self.stats['coast_exit_holds'],
             'hill_climb_frames': self.stats['hill_climb_frames'],
+            'landing_pred_mode': self.landing.mode,
+            'landing_triggers': self.landing.total_triggers,
+            'landing_locks': self.landing.total_locks,
+            'landing_timeouts': self.landing.total_timeouts,
+            'loss_reacq_count': self.loss_reacq_count,
         }

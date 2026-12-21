@@ -328,6 +328,19 @@ static void apply_kv_option(OpmHandler *h, const char *key, const char *val) {
         h->power_cfg.sleep1_to_sleep2_ms = atoi(tok);
     } else if (streq_ci(key, "Sleep3Ms")) {
         h->power_cfg.sleep2_to_sleep3_ms = atoi(tok);
+    } else if (streq_ci(key, "DynamicFpsEnable")) {
+        h->power_cfg.dynamic_fps_enable = atoi(tok);
+    } else if (streq_ci(key, "HoldOnMs")) {
+        h->power_cfg.hold_on_ms = atoi(tok);
+    } else if (streq_ci(key, "SleepWakeSadQ4")) {
+        h->power_cfg.sleep_wake_sad_q4 = atoi(tok);
+    } else if (streq_ci(key, "SleepWakeDecorrQ8")) {
+        h->power_cfg.sleep_wake_decorr_q8 = atoi(tok);
+    } else if (streq_ci(key, "RunVelThdQ8")) {
+        int n = parse_int_list(val, arr, 3);
+        if (n >= 1 && arr[0] > 0) h->power_cfg.run_vel_thd0_q8 = arr[0];
+        if (n >= 2 && arr[1] > 0) h->power_cfg.run_vel_thd1_q8 = arr[1];
+        if (n >= 3 && arr[2] > 0) h->power_cfg.run_vel_thd2_q8 = arr[2];
     }
 }
 
@@ -538,16 +551,80 @@ TOG_OPM_API ErrorCodes optmouse_perform(OpmHandler *h, Plane *curBuf, OpmDelta *
     if (is_lifted) h->latch_lift_cnt = (h->latch_period > 0) ? h->latch_period : 1;
     else if (h->latch_lift_cnt > 0) h->latch_lift_cnt--;
 
-    /* 3. ToG Bit-True Tracker + Independent CPI Scaler */
-    tog_bridge_step(&h->bridge, curBuf->ptr, fw, fh, st, is_lifted, &h->last_out);
-
-    /* 4. Power / Sleep state machine (Light Sleep preserves 82B B_S; Deep Sleep optional clear) */
-    tog_power_step(&h->power, h->last_out.raw_dx_q8, h->last_out.raw_dy_q8,
-                   h->last_out.delta_x, h->last_out.delta_y, is_lifted);
-    if (h->power.just_woke_deep) {
-        tog_bridge_on_sleep_wake(&h->bridge, h->power_cfg.deep_sleep_clear_bs != 0);
-    } else if (h->power.just_woke_light) {
-        tog_bridge_on_sleep_wake(&h->bridge, false);
+    /* 3 & 4. Dynamic Rate Control (Run0..3 + HoldOn + Sleep1..3 1-pt wake) & Tracker */
+    if (h->power_cfg.enable && h->power_cfg.dynamic_fps_enable && !is_lifted) {
+        TogPowerState prev_state = h->power.state;
+        if (!tog_power_should_sample(&h->power)) {
+            tog_power_tick_idle(&h->power);
+            h->last_out.delta_x = 0;
+            h->last_out.delta_y = 0;
+            delta->x = 0;
+            delta->y = 0;
+            h->n_frames++;
+            return OPM_OK;
+        }
+        if (prev_state >= TOG_PWR_SLEEP1) {
+            const int16_t *s_roi = NULL;
+            int32_t s_rw = 0, s_rh = 0, s_st = 0;
+            int32_t cur_var_q8 = 0, cov00_q8 = 0, bs00_q8 = 0, th_coast_q8 = 16;
+            tog_bridge_eval_sleep_1pt(
+                &h->bridge, curBuf->ptr, fw, fh, st, false,
+                &s_roi, &s_rw, &s_rh, &s_st,
+                &cur_var_q8, &cov00_q8, &bs00_q8, &th_coast_q8);
+            if (tog_power_check_sleep_wake(
+                    &h->power, s_roi, s_rw, s_rh, s_st,
+                    cur_var_q8, cov00_q8, bs00_q8, th_coast_q8)) {
+                tog_power_force_wake(&h->power);
+                tog_bridge_on_sleep_wake(
+                    &h->bridge,
+                    h->power.just_woke_deep && (h->power_cfg.deep_sleep_clear_bs != 0));
+                tog_bridge_step(&h->bridge, curBuf->ptr, fw, fh, st, is_lifted, &h->last_out);
+            } else {
+                tog_power_tick_sleep_stay(&h->power);
+                h->last_out.delta_x = 0;
+                h->last_out.delta_y = 0;
+                delta->x = 0;
+                delta->y = 0;
+                h->n_frames++;
+                return OPM_OK;
+            }
+        } else {
+            tog_bridge_step(&h->bridge, curBuf->ptr, fw, fh, st, is_lifted, &h->last_out);
+            /* Never downshift or sleep while online CSBC has not built its first valid B_S table */
+            bool bs_calibrating = h->bridge.tracker.has_bs_table &&
+                                  !h->bridge.tracker.bs_valid &&
+                                  (h->bridge.tracker.csbc_updates == 0);
+            if (bs_calibrating) {
+                h->power.sampled_frames++;
+                h->power.state        = TOG_PWR_RUN;
+                h->power.run_node     = TOG_RUN_0;
+                h->power.still_frames = 0;
+                h->power.hold_on_cnt  = 0;
+            } else {
+                tog_power_step(&h->power, h->last_out.raw_dx_q8, h->last_out.raw_dy_q8,
+                               h->last_out.delta_x, h->last_out.delta_y, is_lifted);
+            }
+            if (h->power.state == TOG_PWR_SLEEP1 && prev_state == TOG_PWR_RUN) {
+                const int16_t *s_roi = NULL;
+                int32_t s_rw = 0, s_rh = 0, s_st = 0;
+                int32_t cur_var_q8 = 0, cov00_q8 = 0, bs00_q8 = 0, th_coast_q8 = 16;
+                if (tog_bridge_eval_sleep_1pt(
+                        &h->bridge, curBuf->ptr, fw, fh, st, true,
+                        &s_roi, &s_rw, &s_rh, &s_st,
+                        &cur_var_q8, &cov00_q8, &bs00_q8, &th_coast_q8)) {
+                    tog_power_capture_sleep_ref(&h->power, s_roi, s_rw, s_rh, s_st, cur_var_q8);
+                }
+            }
+        }
+    } else {
+        tog_bridge_step(&h->bridge, curBuf->ptr, fw, fh, st, is_lifted, &h->last_out);
+        tog_power_step(&h->power, h->last_out.raw_dx_q8, h->last_out.raw_dy_q8,
+                       h->last_out.delta_x, h->last_out.delta_y, is_lifted);
+        if (h->power.just_woke_deep) {
+            tog_bridge_on_sleep_wake(&h->bridge, h->power_cfg.deep_sleep_clear_bs != 0);
+        } else if (h->power.just_woke_light) {
+            tog_bridge_on_sleep_wake(&h->bridge, false);
+        }
     }
 
     delta->x = h->last_out.delta_x;
@@ -652,6 +729,13 @@ TOG_OPM_API bool opm_get_stats(OpmHandler *h, OpmIntStat *intStat, OpmUsrStat *u
         intStat->dbgMsg[9]      = h->bridge.tracker.landing.last_lock_vx;
         intStat->dbgMsg[10]     = h->bridge.tracker.landing.last_lock_vy;
         intStat->dbgMsg[11]     = (int)h->bridge.tracker.loss_reacq_count;
+        intStat->dbgMsg[12]     = (int)h->power.run_node;
+        intStat->dbgMsg[13]     = tog_power_get_clock_div(&h->power);
+        intStat->dbgMsg[14]     = (int)h->power.sampled_frames;
+        intStat->dbgMsg[15]     = (int)h->power.skipped_frames;
+        intStat->dbgMsg[16]     = (int)h->power.wake_by_sad_cnt;
+        intStat->dbgMsg[17]     = (int)h->power.wake_by_decorr_cnt;
+        intStat->dbgMsg[18]     = (int)h->power.wake_by_dust_cnt;
     }
     if (usrStat) {
         memset(usrStat, 0, sizeof(*usrStat));

@@ -1474,6 +1474,43 @@ bool tog_tracker_step(
         squal_int = (cur_var_q8 > 0) ? (int32_t)(((int64_t)cur_var_q8 * 25) >> 8) : 0;
 
         bool raw_energy_ok = (best_score >= t->th_coast_sc_q8) && (cur_var_q8 >= t->th_coast_var_q8);
+        if (t->landing.mode != TOG_LANDING_OFF) {
+            /*
+             * CSBC Glass mid-flight loss-of-lock fuse (only when LandingPredMode != off):
+             * Distinguishes clean textureless glass coasting (low cur_var_q8) from true
+             * high-speed dust-present window miss so clean glass gaps still coast cleanly.
+             */
+            bool glass_fast_lost = (!raw_energy_ok) &&
+                                   (cur_var_q8 >= (t->th_kf_var_q8 << 1)) &&
+                                   ((i32_abs(t->vx_q8) > 512) || (i32_abs(t->vy_q8) > 512));
+            if (glass_fast_lost) {
+                t->consec_loss_cnt++;
+                if (t->consec_loss_cnt >= 2) {
+                    t->consec_loss_cnt = 0;
+                    t->loss_reacq_count++;
+                    tog_landing_on_lift(&t->landing, t->vx_q8, t->vy_q8);
+                    memcpy(t->ref_feat, t->cur_feat, feat_bytes);
+                    t->ref_idx              = frame_idx;
+                    t->ref_bg_level         = t->cur_bg_level;
+                    t->last_dx_q8           = 0;
+                    t->last_dy_q8           = 0;
+                    t->vx_q8                = 0;
+                    t->vy_q8                = 0;
+                    t->in_coasting          = false;
+                    t->consec_coast         = 0;
+                    t->coast_recover_cnt    = 0;
+                    t->landing.state        = TOG_LAND_ACQUIRING;
+                    t->landing.total_triggers++;
+                    if (t->landing.mode == TOG_LANDING_PYRAMID || t->landing.mode == TOG_LANDING_PROJ1D) {
+                        tog_landing_save_raw(&t->landing, raw_ptr, roi_w, roi_h, raw_stride);
+                    }
+                    fill_zero_step_result(t, frame_idx, true, out_res);
+                    return true;
+                }
+            } else if (raw_energy_ok) {
+                t->consec_loss_cnt = 0;
+            }
+        }
         bool sharp_ok = true;
         if (t->cfg.coast_sharp_thd_q8 > 0) {
             if (best_score <= 0) {
@@ -1661,19 +1698,15 @@ bool tog_tracker_step(
                 if (t->consec_loss_cnt >= 2) {
                     t->consec_loss_cnt = 0;
                     t->loss_reacq_count++;
+                    tog_landing_on_lift(&t->landing, t->vx_q8, t->vy_q8);
                     memcpy(t->ref_feat, t->cur_feat, feat_bytes);
-                    t->ref_idx      = frame_idx;
-                    t->ref_bg_level = t->cur_bg_level;
-                    t->last_dx_q8   = 0;
-                    t->last_dy_q8   = 0;
-                    t->vx_q8        = 0;
-                    t->vy_q8        = 0;
+                    t->ref_idx              = frame_idx;
+                    t->ref_bg_level         = t->cur_bg_level;
+                    t->last_dx_q8           = 0;
+                    t->last_dy_q8           = 0;
+                    t->vx_q8                = 0;
+                    t->vy_q8                = 0;
                     t->landing.state        = TOG_LAND_ACQUIRING;
-                    t->landing.acq_frames   = 0;
-                    t->landing.confirm_cnt  = 0;
-                    t->landing.cand_vx      = 0;
-                    t->landing.cand_vy      = 0;
-                    t->landing.has_prev_raw = false;
                     t->landing.total_triggers++;
                     if (t->landing.mode == TOG_LANDING_PYRAMID || t->landing.mode == TOG_LANDING_PROJ1D) {
                         tog_landing_save_raw(&t->landing, raw_ptr, roi_w, roi_h, raw_stride);
@@ -1782,6 +1815,41 @@ bool tog_tracker_step(
         out_res->active_surface  = t->active_surface;
         out_res->csbc_state      = t->csbc_state;
     }
+    return true;
+}
+
+bool tog_tracker_eval_sleep_1pt(
+    TogTracker *t, const int16_t *raw_ptr, int roi_w, int roi_h, int raw_stride,
+    bool sync_ref,
+    int32_t *out_raw_var_q8, int32_t *out_cov00_q8,
+    int32_t *out_bs00_q8, int32_t *out_th_coast_var_q8)
+{
+    if (!t || !raw_ptr || roi_w <= 6 || roi_h <= 6 || roi_w > TOG_MAX_ROI_W || roi_h > TOG_MAX_ROI_H) {
+        return false;
+    }
+    int32_t fw = 0, fh = 0, sat_cnt = 0;
+    preprocess_frame(t, raw_ptr, roi_w, roi_h, raw_stride, t->cur_feat, &fw, &fh, &sat_cnt);
+    if (fw <= 0 || fh <= 0) return false;
+
+    if (sync_ref) {
+        const size_t feat_bytes = (size_t)(fw * fh) * sizeof(int16_t);
+        t->feat_w = fw;
+        t->feat_h = fh;
+        memcpy(t->ref_feat, t->cur_feat, feat_bytes);
+        t->has_ref    = true;
+        t->last_dx_q8 = 0;
+        t->last_dy_q8 = 0;
+    }
+
+    int32_t raw_var = (int32_t)eval_cov_fixed_q8(t, t->cur_feat, t->cur_feat, 0, 0, false);
+    int32_t cov00   = (t->has_ref && t->feat_w == fw && t->feat_h == fh)
+                        ? (int32_t)eval_cov_fixed_q8(t, t->ref_feat, t->cur_feat, 0, 0, false)
+                        : raw_var;
+
+    if (out_raw_var_q8)      *out_raw_var_q8      = raw_var;
+    if (out_cov00_q8)        *out_cov00_q8        = cov00;
+    if (out_bs00_q8)         *out_bs00_q8         = t->has_bs_table ? t->csbc_bs00_q8 : 0;
+    if (out_th_coast_var_q8) *out_th_coast_var_q8 = t->has_bs_table ? t->th_coast_var_q8 : 16;
     return true;
 }
 

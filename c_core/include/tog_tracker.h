@@ -291,6 +291,17 @@ void tog_tracker_on_lift_land(TogTracker *t);
 void tog_tracker_on_sleep_wake(TogTracker *t, bool deep_sleep);
 
 /*
+ * Lightweight 1-point (0,0) sleep-poll evaluation: runs feature filter and evaluates
+ * (0,0) raw auto-variance and ref<->cur covariance without advancing tracking/CSBC FSM.
+ * When sync_ref is true (on sleep entry), locks ref_feat to current frame for 1-pt wake reference.
+ */
+bool tog_tracker_eval_sleep_1pt(
+    TogTracker *t, const int16_t *raw_ptr, int roi_w, int roi_h, int raw_stride,
+    bool sync_ref,
+    int32_t *out_raw_var_q8, int32_t *out_cov00_q8,
+    int32_t *out_bs00_q8, int32_t *out_th_coast_var_q8);
+
+/*
  * Process one cropped ROI frame (raw_ptr with row stride in int16 samples).
  * Returns true on success.
  */

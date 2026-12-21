@@ -72,6 +72,15 @@ void tog_bridge_set_subpixel(TogBridge *b, TogSubpixelMode mode);
 void tog_bridge_on_lift(TogBridge *b);
 void tog_bridge_on_sleep_wake(TogBridge *b, bool deep_sleep);
 
+/* Lightweight 1-point (0,0) sleep wakeup probe sharing exact ROI & raw_shrink_bit handling */
+bool tog_bridge_eval_sleep_1pt(
+    TogBridge *b,
+    const int16_t *frame_ptr, int32_t full_w, int32_t full_h, int32_t stride,
+    bool sync_ref,
+    const int16_t **out_roi_ptr, int32_t *out_rw, int32_t *out_rh, int32_t *out_roi_stride,
+    int32_t *out_raw_var_q8, int32_t *out_cov00_q8,
+    int32_t *out_bs00_q8, int32_t *out_th_coast_var_q8);
+
 /*
  * Process one full sensor frame (supports stride != width).
  * If is_lifted == true, outputs (0, 0) and protects CSBC B_S table from air pollution.
