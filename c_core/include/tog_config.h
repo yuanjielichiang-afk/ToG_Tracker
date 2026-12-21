@@ -66,7 +66,9 @@ typedef enum {
     TOG_ONLINE_CSBC_OFF              = 0,
     TOG_ONLINE_CSBC_ADAPT            = 1,
     TOG_ONLINE_CSBC_COLD             = 2,
-    TOG_ONLINE_CSBC_ZERO_ANCHOR_COLD = 3
+    TOG_ONLINE_CSBC_ZERO_ANCHOR_COLD = 3,
+    TOG_ONLINE_CSBC_MINI_ANCHOR_COLD = 4,
+    TOG_ONLINE_CSBC_LIFECYCLE_0A     = 5
 } TogOnlineCsbcMode;
 
 typedef enum {

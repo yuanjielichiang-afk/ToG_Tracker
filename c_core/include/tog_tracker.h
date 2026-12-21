@@ -139,6 +139,12 @@ typedef struct {
     int32_t       tl_csbc_updates;
     int32_t       tl_csbc_rejected;
     int32_t       csbc_warmup_done_frame;
+    int32_t       anchor_mini_w;
+    int32_t       anchor_mini_h;
+    int32_t       anchor_mini_x0;
+    int32_t       anchor_mini_y0;
+    int32_t       bs_fast_adapt_rem;
+    int32_t       bs_overest_cnt;
 
     bool          csbc_scan_active;
     int32_t       csbc_scan_idx;

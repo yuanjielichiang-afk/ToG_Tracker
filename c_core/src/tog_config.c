@@ -234,6 +234,8 @@ bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
             else if (streq_ci(tok, "adapt"))            cfg->online_csbc_mode = TOG_ONLINE_CSBC_ADAPT;
             else if (streq_ci(tok, "cold"))             cfg->online_csbc_mode = TOG_ONLINE_CSBC_COLD;
             else if (streq_ci(tok, "zero_anchor_cold")) cfg->online_csbc_mode = TOG_ONLINE_CSBC_ZERO_ANCHOR_COLD;
+            else if (streq_ci(tok, "mini_anchor_cold")) cfg->online_csbc_mode = TOG_ONLINE_CSBC_MINI_ANCHOR_COLD;
+            else if (streq_ci(tok, "lifecycle_0a"))     cfg->online_csbc_mode = TOG_ONLINE_CSBC_LIFECYCLE_0A;
         } else if (strcmp(key, "CsbcDecorrPx") == 0) {
             cfg->csbc_decorr_px_q8 = parse_q8_float(tok, cfg->csbc_decorr_px_q8);
         } else if (strcmp(key, "CsbcAdaptShift") == 0) {

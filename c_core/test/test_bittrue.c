@@ -40,6 +40,7 @@ int main(int argc, char **argv) {
     const char *golden_csv  = NULL;
     int width = 0, height = 0, num_frames = 0;
     int32_t bg_cal = 0;
+    int lift_frame = -1;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--cfg") == 0 && i + 1 < argc)             cfg_path = argv[++i];
@@ -50,6 +51,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc)     height = atoi(argv[++i]);
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc)     num_frames = atoi(argv[++i]);
         else if (strcmp(argv[i], "--bg-cal") == 0 && i + 1 < argc)     bg_cal = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--lift-frame") == 0 && i + 1 < argc) lift_frame = atoi(argv[++i]);
     }
 
     if (!raw_bin || !golden_csv || width <= 0 || height <= 0 || num_frames <= 0) {
@@ -134,6 +136,9 @@ int main(int argc, char **argv) {
             break;
         }
 
+        if (lift_frame >= 0 && f == lift_frame) {
+            tog_tracker_on_lift_land(&tracker);
+        }
         TogStepResult res;
         double t0 = now_us();
         bool ok = tog_tracker_step(&tracker, frames + (size_t)f * frame_elems, width, height, width, f, &res);

@@ -44,7 +44,7 @@ def load_roi_frames(raw_path, max_frames, roi=None):
     return np.ascontiguousarray(np.stack(out, axis=0), dtype=np.int16)
 
 
-def run_case(exe_path, name, frames, cfg_dict, use_offline_csbc=False):
+def run_case(exe_path, name, frames, cfg_dict, use_offline_csbc=False, lift_frame=None):
     n, h, w = frames.shape
     with tempfile.TemporaryDirectory() as td:
         raw_bin = os.path.join(td, "frames.bin")
@@ -122,6 +122,8 @@ def run_case(exe_path, name, frames, cfg_dict, use_offline_csbc=False):
             gf.write("frame,dx_q8,dy_q8,gx_q8,gy_q8,score,kf,surf,csbc\n")
             prev_gx, prev_gy = 0, 0
             for idx in range(n):
+                if lift_frame is not None and idx == int(lift_frame):
+                    tr.on_lift_land()
                 r = tr.step(frames[idx], idx)
                 gx = int(tr.out_global_x_q8)
                 gy = int(tr.out_global_y_q8)
@@ -145,6 +147,8 @@ def run_case(exe_path, name, frames, cfg_dict, use_offline_csbc=False):
         ]
         if bs_table is not None:
             cmd += ["--bs-csv", bs_csv, "--bg-cal", str(bg_cal)]
+        if lift_frame is not None:
+            cmd += ["--lift-frame", str(int(lift_frame))]
 
         proc = subprocess.run(cmd, capture_output=True, text=True)
         print(f"=== CASE: {name} ({n} frames, {w}x{h}) ===")
@@ -216,6 +220,19 @@ def main():
                 "AeScalarMode": "raw_sum", "OnlineCsbcMode": "cold", "CsbcScanLagsPerFrame": 2,
                 "SurfaceMode": "manual",
             })
+        # Case 3c: v4 mini_anchor_cold K=2 & lifecycle_0a K=2 (with mid-run Lift->Land at f=600)
+        all_ok &= run_case(exe_path, "v4_MiniAnchorCold_K2_Glass", f_glass, {
+            "FpnMode": "csbc", "FilterType": "bandpass3x7", "FeatureBits": 4, "FeatureShift": 8,
+            "SubpixelMode": "parabolic_2d_clz_s9", "CoastSharpThdQ8": 128, "CoastExitCount": 1,
+            "AeScalarMode": "raw_sum", "OnlineCsbcMode": "mini_anchor_cold", "CsbcScanLagsPerFrame": 2,
+            "SurfaceMode": "manual",
+        })
+        all_ok &= run_case(exe_path, "v4_Lifecycle0A_K2_Lift600_Glass", f_glass, {
+            "FpnMode": "csbc", "FilterType": "bandpass3x7", "FeatureBits": 4, "FeatureShift": 8,
+            "SubpixelMode": "parabolic_2d_clz_s9", "CoastSharpThdQ8": 128, "CoastExitCount": 1,
+            "AeScalarMode": "raw_sum", "OnlineCsbcMode": "lifecycle_0a", "CsbcScanLagsPerFrame": 2,
+            "SurfaceMode": "manual",
+        }, lift_frame=600)
     else:
         print(f"[WARN] Glass dataset not found: {glass_1ips}")
 
@@ -269,6 +286,18 @@ def main():
             "FpnMode": "csbc", "FilterType": "bandpass3x7", "FeatureBits": 4, "FeatureShift": 8,
             "SubpixelMode": "parabolic_2d_decomp", "CoastSharpThdQ8": 128, "CoastExitCount": 1,
             "AeScalarMode": "raw_sum", "OnlineCsbcMode": "cold", "CsbcScanLagsPerFrame": 2,
+            "SurfaceMode": "manual",
+        })
+        all_ok &= run_case(exe_path, "v4_MiniAnchorCold_K2_Leo64x64_4ips", f_leo, {
+            "FpnMode": "csbc", "FilterType": "bandpass3x7", "FeatureBits": 4, "FeatureShift": 8,
+            "SubpixelMode": "parabolic_2d_clz_s9", "CoastSharpThdQ8": 128, "CoastExitCount": 1,
+            "AeScalarMode": "raw_sum", "OnlineCsbcMode": "mini_anchor_cold", "CsbcScanLagsPerFrame": 2,
+            "SurfaceMode": "manual",
+        })
+        all_ok &= run_case(exe_path, "v4_Lifecycle0A_K2_Leo64x64_4ips", f_leo, {
+            "FpnMode": "csbc", "FilterType": "bandpass3x7", "FeatureBits": 4, "FeatureShift": 8,
+            "SubpixelMode": "parabolic_2d_clz_s9", "CoastSharpThdQ8": 128, "CoastExitCount": 1,
+            "AeScalarMode": "raw_sum", "OnlineCsbcMode": "lifecycle_0a", "CsbcScanLagsPerFrame": 2,
             "SurfaceMode": "manual",
         })
 

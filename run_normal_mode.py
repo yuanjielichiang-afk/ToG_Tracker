@@ -421,7 +421,7 @@ def main():
                         choices=["none", "raw_sum"],
                         help="[AeScalarMode] Stage C 零像素增益 AE 純量 B_S 連動模式: none / raw_sum")
     parser.add_argument("--online-csbc-mode", "--csbc-online", dest="online_csbc_mode", default="off",
-                        choices=["off", "adapt", "cold", "zero_anchor_cold"],
+                        choices=["off", "adapt", "cold", "zero_anchor_cold", "mini_anchor_cold", "lifecycle_0a"],
                         help="[OnlineCsbcMode] Stage C 線上因果 CSBC 自校準狀態機")
     parser.add_argument("--csbc-decorr-px", type=float, default=24.0,
                         help="[CsbcDecorrPx] ADAPT 更新所需空間去相關行程 (px, 預設 24.0)")
@@ -739,7 +739,7 @@ def main():
                 subpixel_mode=args.subpixel_mode,
             )
             max_lag_csbc = max(4, search_radius + 3)
-            if args.online_csbc_mode in ('cold', 'zero_anchor_cold'):
+            if args.online_csbc_mode in ('cold', 'mini_anchor_cold', 'zero_anchor_cold', 'lifecycle_0a'):
                 print(f"[1/3] 啟動 Stage C 零種子線上盲冷啟動 CSBC 狀態機 (mode={args.online_csbc_mode}, 初始 B_S=0, AE 純量連動={args.ae_scalar_mode.upper()})...")
                 static_bias_table = None
                 bg_cal_level = None

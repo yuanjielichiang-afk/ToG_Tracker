@@ -5,10 +5,11 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Release v3 完成（新增 5 組 0 乘法器濾波器：`bandpass3x7_r0`、`box2_lap4`、`box2_lap8`、`dog5x5_zn`、`wide_dog5x5` 於 Python + C99 完整實作並通過 `verify_bittrue.py` 0 差異、126 組雙戰場消融全程 `Overflow = 0`）**；正依序推進五階段演進計畫（`v1: 7803f35` → `v2: 33bffe1` → `v3` 本版 → 下一版 `v4`）。
-- **基準 Commit**：本版提交將建立 `v3` 里程碑於 `origin/main`（詳見 [v3_filter_report.md](reports/v3_filter_latest/v3_filter_report.md)、[v2_subpel_report.md](reports/v2_subpel_latest/v2_subpel_report.md) 與 [v1_cli_cfg_report.md](reports/v1_cli_cfg_latest/v1_cli_cfg_report.md)）。
+- **當前進度**：**Release v4 完成（實作 CSBC Center-1/4 `mini_anchor_cold` `-75%` Anchor SRAM + 共用 `ref_feat` 之 `lifecycle_0a` `0 B` Anchor / Boot / Lift-Land / 16 幀高估自癒 + 非 CSBC 無 Flash 對照 `spatial_dz1/2` / `online_feat_iir`，通過 21 組 Python vs C99 Bit-True `0` 差異與 55 組消融全程 `Overflow = 0`）**；正依序推進五階段演進計畫（`v1: 7803f35` → `v2: 33bffe1` → `v3: 5c2e2bf` → `v4` 本版 → 下一版 `v5`）。
+- **基準 Commit**：本版提交將建立 `v4` 里程碑於 `origin/main`（詳見 [v4_csbc_fpn_report.md](reports/v4_csbc_fpn_latest/v4_csbc_fpn_report.md)、[v3_filter_report.md](reports/v3_filter_latest/v3_filter_report.md)、[v2_subpel_report.md](reports/v2_subpel_latest/v2_subpel_report.md) 與 [v1_cli_cfg_report.md](reports/v1_cli_cfg_latest/v1_cli_cfg_report.md)）。
 - **核心交付檔案**：
-  - [`run_v3_filter_ablation.py`](run_v3_filter_ablation.py) 與 [`reports/v3_filter_latest/v3_filter_report.md`](reports/v3_filter_latest/v3_filter_report.md)：`v3` 5 組 0 乘法器新濾波器於方波／玻璃雙戰場共 126 組 L1 對齊消融腳本、圖表與報告。
+  - [`run_v4_csbc_and_fpn_alternatives.py`](run_v4_csbc_and_fpn_alternatives.py) 與 [`reports/v4_csbc_fpn_latest/v4_csbc_fpn_report.md`](reports/v4_csbc_fpn_latest/v4_csbc_fpn_report.md)：`v4` 8 種無 Flash FPN 方案 48 組真實玻璃實測 + 7 組動態擾動自癒消融腳本、圖表與報告。
+  - [`run_v3_filter_ablation.py`](run_v3_filter_ablation.py) 與 [`reports/v3_filter_latest/v3_filter_report.md`](reports/v3_filter_latest/v3_filter_report.md)：`v3` 5 組 0 乘法器新濾波器於方波／玻璃雙戰場共 126 組消融腳本、圖表與報告（Commit `5c2e2bf`）。
   - [`run_v2_subpel_simplification.py`](run_v2_subpel_simplification.py) 與 [`reports/v2_subpel_latest/v2_subpel_report.md`](reports/v2_subpel_latest/v2_subpel_report.md)：`v2` `CLZ S7 0-mul / S8 / S9` 63 組消融腳本、圖表與報告（Commit `33bffe1`）。
   - [`test_cli_cfg_alignment.py`](test_cli_cfg_alignment.py) 與 [`reports/v1_cli_cfg_latest/v1_cli_cfg_report.md`](reports/v1_cli_cfg_latest/v1_cli_cfg_report.md)：`v1` CLI/cfg/C99 1:1 對齊驗證測試與報告（Commit `7803f35`）。
   - [`c_core/`](c_core/) 與 [`c_core/standalone_dll/`](c_core/standalone_dll/)：**100% 獨立零依賴標準 C99 定點核心與方案 B 獨立 `libnavi.dll`**（`tog_ae.c` 自研硬體 AE/AG 回呼、`tog_lift.c` 抬鼠與超暗 CSBC 防汙染保護、`tog_opm_exports.c` 完整 37 個純 C ABI 匯出 + 選配 `TogDiagLog` 實機診斷探針；產出僅 **69 KB**、0 OpenCV、0 `C:\git` 相依）。
@@ -44,6 +45,11 @@
 ---
 
 ## 3. 最新基準測試關鍵數據（全程 `Overflow = 0`）
+- **v4 CSBC Anchor 縮減 / 生命週期建表 vs 非 CSBC 無 Flash FPN 消融（6 玻璃 × 8 方案 = 48 組 + 動態擾動自癒 7 組，全組 `Overflow = 0`；Python vs C99 `v4_MiniAnchorCold_K2_Glass` 與 `v4_Lifecycle0A_K2_Lift600_Glass` 全數 `0` 差異）**：
+  - **`Full Anchor Cold K=2` (`633~769 B`)**：全 6 組玻璃最穩健全能（`Clean_1ips GRMSE 36.86 / Rad 17.52`、`Clean_0.1ips 95.44 / 24.37`、`Glass_0.005ips 102.10 / 17.16`、`Leo_4ips 861.80 / 73.92`）。
+  - **`Center-1/4 Mini-Anchor Cold K=2` (`251~285 B`, `-75%` Anchor SRAM)**：解決 Stride-2 奇偶平移不對稱並配合 `2×` CLT 鬆綁後，於 `Leo_4ips` 達 `Rad 72.76 / E_close 249.04` 與 `Dirty_0.1ips` `Rad 5.14` 皆優於 Full Anchor，但在 P3950 光暈不均勻玻璃（`Clean_1ips Coast 19.9% / Clean_0.1ips Rad 297.27`）受限 FOV 中心邊緣差而退化。
+  - **`Lifecycle 0A` (`123 B`, `0 B` Anchor)**：無抬鼠 0.6× 對比驟降測試（`Case B`）透過 16 幀高估 `0.75×` 自動衰減與 `sh=1` 重適應將第 2 圈 `RadRMSE` 從 `223.77 px` 大降至 **`20.53 px (-90.8%)`**、`E_close` 降至 **`78.17 px (-93.9%)`**；靜態玻璃極稀疏紋理（`0.005ips`）仍遜於多樣本 `Full Cold`。
+  - **非 CSBC 對照**：`spatial_dz1/2` (`0 B`) 於乾淨玻璃原地鎖死（`GRMSE 467~512 px`）；`online_feat_iir` (`1,020~1,292 B`) 雖於高速表現佳（`Leo_4ips Rad 48.07`），但慢速 `Clean_0.1ips` 發生「微塵鬼影燒錄」導致 `GRMSE=1,156.20, Rad=241.75` 且 SRAM 成本為 CSBC 8~10 倍。
 - **v3 0-mul 等向微塵強化濾波器雙戰場消融（7 濾波器 × 11 資料集共 `126` 組，L1 對齊 `L1/2^base_sh8 ∈ [8,11]`，全組 `Overflow = 0`；Python vs C99 10 組新增 Bit-True 全數 `0` 差異）**：
   - **`box2_lap8` (`3 LB, 0-mul, S18`)**：P3950 ToG `Online Cold K=2` 全面擊敗 `bandpass3x7`（`Clean_1ips` `RadRMSE 8.82 vs 17.52`、`-49.6%`；`Clean_0.1ips` `21.05 vs 24.37`；`Glass_0.005ips` `3.38 vs 17.16`、`-80.3%`；`Dirty_0.1ips` `GRMSE 15.01 vs 15.75`），且於一般鼠墊 (`13_NG / 14_NG`) 顯著壓低 `45°` 交叉偶合 `-36%`（`0.256/0.212` vs `0.400/0.338`）及 `rev_glitch -35%`（`3,919` vs `6,063`）。
   - **`bandpass3x7_r0` (`2 LB, 0-mul CSD, S20`)**：Leo 10-bit `Offline CSBC` (`Leo_2ips` `RadRMSE 41.09 vs 63.03`、`Leo_4ips` `72.05 vs 89.72`) 與 `@Certain Angle 15/16_NG` (`perp_RMSE 0.0395/0.0243`) 表現最尖銳，但受限水平消失矩導致 `|d_x/d_y| = 1.79~3.16` 及 `0.005ips` Cold Start 發散 (`RadRMSE 971.03`)。
@@ -157,12 +163,11 @@
    - **真實 Leo 抬鼠亮度特性**：Leo 懸空時 `yMean8 ≈ 30~42`（非 `< 8` 的全黑），故實機抬鼠判定必須啟用 `LiftMode : 3`（依賴 `yMax - yMean` 對比跳變與遠近區梯度，不可只靠 `SuperLow`）；`tog_lift.c` 亦已補齊預設 `AeZoneFar` 對 `40×40` ROI 的自動貼齊。
 9. **舊版 `parabolic_2d_decomp` 的 `|a5| >= min(d_x, d_y)` 假退避地雷與 `decomp_max Q.6` 微抖動**：
    - 在強各向異性特定角度（`15_NG`, $\lambda_1/\lambda_2 > 5.83$）下，舊版 `decomp` 會將合法 2D 橢圓峰大規模誤殺退回 1D（`FB1D = 22.0%`）產生方波；改採 `decomp_max` 可將 `FB1D` 歸零，但 `Q.6` 位寬在小分母下仍殘留 `rev_glitch = 16,275` 高頻微抖動，故 `decomp_max` 至少需 `Q.8`，或直接改採 `CLZ S9 / S10`（僅 2 次 `frac_div` 且微抖動最低）。
-10. **10-bit Leo 高速 `Cold K=2` `obs00 < 0.75 * min_var` 暖機鎖死（v3 發現、v4 修復）**：
-    - `Leo_2ips / 4ips` 靜態 FPN 佔比極高，當高速微塵模糊後 `obs00` 常高於 `0.75 * min_var` (`192/256`)，造成較低高頻增益核在 `cold` 模式下永久卡死於第 1 筆掃描 (`E_close=0`)。v4 將提高移動去相關閘門至 `244/256` (~0.953)。
+10. **10-bit Leo 高速 `Cold K=2` `obs00 < 0.75 * min_var` 暖機鎖死與 Mini-Anchor Stride-2 奇偶對稱地雷（v3/v4 釐清）**：
+    - `Mini-Anchor` 若採 Stride-2 `[0::2, 0::2]` 下採樣，奇數平移 `(+dx, +dy)` 與 `(-dx, -dy)` 會配對到互不重疊的偶→奇與奇→偶像素集合，破壞中心反對稱相消；改為 Center-1/4 連續區塊並放大 2 倍 CLT 門檻可解鎖 `Leo_4ips`，但需注意 Center-1/4 在強邊緣暗角鏡頭（P3950）下的空間光暈落差。
 
 ---
 
 ## 5. 下一步行動清單（Next Steps）
-1. **推進 Release v4（CSBC 迷你 Anchor `mini_anchor_cold` + 共用 `ref_feat` 生命週期建表 `lifecycle_0a` + 非 CSBC 線上 FPN 替代方案）**：
-   - 於 [`fixed_point_core.py`](fixed_point_core.py) 與 [`c_core/`](c_core/) 實作 Stride-2 `mini_anchor_cold` (`128~162 B`) 與 `lifecycle_0a` (`0 B` Anchor, Boot/Lift-Land/異常衰減重建時機)，同步實作 `spatial_dz`、`online_feat_iir` 對照並跑 C99 Bit-True + 動態注塵恢復消融。
-2. **推進 Release v5（Power Saving `Run0..3 + Sleep1..3` CSBC 喚醒 + 全場景 Skating + 總回歸套件 + IC 交接架構總結）**。
+1. **推進 Release v5（Power Saving `Run0..3 + HoldOn + Sleep1..3` CSBC 1-Point 喚醒 + 全場景 Skating 碰撞自癒 + 一鍵總回歸套件 + IC 交接架構總結）**：
+   - 補強 `tog_power.h/.c` 動態降頻與單點 CSBC 喚醒（徹底消滅玻璃 Sleep-Lock）、升級 `tog_tracker.c` CSBC/非 CSBC 全場景高速碰撞自癒並移植 `landing_pred_mode` 至 Python 通過 C99 Bit-True、建立 `run_regression_suite.py`、撰寫 `reports/v5_power_skating_ic_latest/v5_power_skating_ic_report.md` 與最終 `HANDOFF.md` Commit/Hash 總索引並推送至 `origin/main`。

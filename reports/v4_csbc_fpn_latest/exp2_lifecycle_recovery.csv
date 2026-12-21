@@ -1,0 +1,8 @@
+case,method,overflow,lap2_e_close,lap2_global_rmse,lap2_rad_rmse,lap2_aspect,csbc_upd,tl_upd,total_coast
+CaseA_Dust_LiftLand,offline_csbc,0,377.05,265.46,87.13,0.874,0,0,373
+CaseA_Dust_LiftLand,zero_anchor_cold,0,346.68,254.57,77.12,0.806,1,0,298
+CaseA_Dust_LiftLand,mini_anchor_cold,0,314.27,230.47,98.67,0.585,26,0,1014
+CaseA_Dust_LiftLand,lifecycle_0a,0,346.68,254.57,77.12,0.806,1,0,298
+CaseB_NoLift_0.6xFPN,offline_csbc,0,1250.45,399.14,226.63,0.41,0,0,2120
+CaseB_NoLift_0.6xFPN,zero_anchor_cold,0,1283.2,420.46,223.77,0.43,14,13,2072
+CaseB_NoLift_0.6xFPN,lifecycle_0a,0,78.17,92.79,20.53,1.073,8,7,552
