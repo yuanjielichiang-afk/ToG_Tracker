@@ -5,9 +5,10 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Stage A ~ Stage E + RTL 硬體硬化 + 2602 C99 交接包（含 `decomp_max Q6/Q7/Q8` 與 `CLZ S9/S10/S11/S13` 多位寬擴充與 2,500 筆向量 0 差異驗證）+ 全管線 RTL 向量匯出器 + Step 2 ToG 4-bit 玻璃壓測 + 純 C99 `c_core` 引擎 (`0` 差異 Bit-True) + 獨立可優化 `tog_cpi.c` (`auto_iir`) + 方案 A/B 雙版 `libnavi.dll`（含飛燕高速落地捕獲 3 方案）全數完成（全程 `Overflow = 0`）**。
-- **基準 Commit**：基於 `origin/main` 最新提交（本次將自動提交 `fixed_point_core.py`、`run_normal_mode.py`、`handoff_2602/`、`c_core/` 2D 次像素 `decomp_max Q6~Q8` 與 `CLZ S9~S13` 擴充、`run_subpel_angle_ablation.py/.bat` 與本 `HANDOFF.md` 至 `origin/main`）。
+- **當前進度**：**Release v1 完成（CLI ↔ `.cfg` ↔ C99 1:1 權威名稱對齊、未知鍵拼字警告、顯式濾波器防 mousepad 覆寫、雙端 `RawShrinkBit` / `MaxCoastFrames` / `SubpelClamp63` / `SubpelDenDampQ12` / `RecenterHillClimb` 補齊，11,000 幀 Bit-True `0` 差異、`Overflow = 0`）**；正依序推進五階段演進計畫（`v1` 已完成 → 下一版 `v2`）。
+- **基準 Commit**：本版提交將建立 `v1` 里程碑於 `origin/main`（詳見 [v1_cli_cfg_report.md](reports/v1_cli_cfg_latest/v1_cli_cfg_report.md)）。
 - **核心交付檔案**：
+  - [`test_cli_cfg_alignment.py`](test_cli_cfg_alignment.py) 與 [`reports/v1_cli_cfg_latest/v1_cli_cfg_report.md`](reports/v1_cli_cfg_latest/v1_cli_cfg_report.md)：`v1` CLI/cfg/C99 1:1 對齊驗證測試與報告。
   - [`c_core/`](c_core/) 與 [`c_core/standalone_dll/`](c_core/standalone_dll/)：**100% 獨立零依賴標準 C99 定點核心與方案 B 獨立 `libnavi.dll`**（`tog_ae.c` 自研硬體 AE/AG 回呼、`tog_lift.c` 抬鼠與超暗 CSBC 防汙染保護、`tog_opm_exports.c` 完整 37 個純 C ABI 匯出 + 選配 `TogDiagLog` 實機診斷探針；產出僅 **69 KB**、0 OpenCV、0 `C:\git` 相依）。
   - [`build_tog_dll.bat`](build_tog_dll.bat)：一鍵建置與雙驗證腳本（編譯 `tog_core` + 69 KB 獨立 `libnavi.dll` → 跑 11,000 幀 Bit-True 0 差異驗證 + `verify_standalone_dll.py` 模擬 Mouse App 測試 → 打包 `dist_dll\plan_b_standalone\` 與選配 `dist_dll\plan_a_legacy_hook\`）。
   - [`cfg/optmouse_tog_sample.cfg`](cfg/optmouse_tog_sample.cfg)：實機 Mouse App / `optmouse-test.exe` 設定範本（`OptmouseMode : tog` + `TogConfigFile : tog_tracker.cfg`，已補齊舊版 `AlignMarginOutUB/LB` 啟動檢核參數）。
@@ -154,10 +155,6 @@
 ---
 
 ## 5. 下一步行動清單（Next Steps）
-1. **Mouse App + Mouse Kit 線上實機滑測**：
-   - 首選交付 **`dist_dll\plan_b_standalone\libnavi.dll`（69 KB 零 OpenCV 全自主版）** + `optmouse_tog.cfg` + `tog_tracker.cfg` 放入 Mouse App（如需現場切換舊法 `OptmouseMode: basic` A/B 盲測，則改放 `dist_dll\plan_a_legacy_hook\libnavi.dll`）。
-   - 若上機需定位參數或曝光／切面狀態，取消註解 `optmouse_tog.cfg` 的 `TogDiagLog : tog_live_diag.log` 即可檢視啟動參數與每 2,000 幀健康摘要。
-2. **依實機手感迭代優化 `cpi_scaling` 與 AE/Lift 調參**：
-   - 直接修改 [`c_core/src/tog_cpi.c`](c_core/src/tog_cpi.c)、[`c_core/standalone_dll/src/tog_ae.c`](c_core/standalone_dll/src/tog_ae.c) 或 [`tog_lift.c`](c_core/standalone_dll/src/tog_lift.c)，執行 [`build_tog_dll.bat`](build_tog_dll.bat) 即可一鍵驗證並產出最新 DLL。
-3. **2602 vs ToG 雙線規格定案與 RTL / ASIC Verilog 對接**：
-   - 依 [`fixed_point_core.py`](fixed_point_core.py) 檔頭位寬規格、[`c_core/`](c_core/) C99 參考模型與 [`export_rtl_vectors.py`](export_rtl_vectors.py) 向量包進行 RTL testbench 逐幀對拍。
+1. **推進 Release v2（次像素 `2d_parabolic` 極致化簡與全特定角度驗證）**：
+   - 於 [`fixed_point_core.py`](fixed_point_core.py)、[`handoff_2602/`](handoff_2602/) 與 [`c_core/`](c_core/) 實作 **`CLZ S7 / S8`（`det S16/S18`、6-cycle 0 硬體乘法器移位加展開）**，並於全部 `@Certain Angle` 資料集（`15_NG / 16_NG / 17_NG`）+ 玻璃回歸集完成 Pareto 實測與 Git 推送。
+2. **後續依序推進 `v3`（新一代各向同性強化微塵通用 Filter）→ `v4`（CSBC 迷你/零 Anchor 生命週期建表 + 非 CSBC 替代方案）→ `v5`（Power Saving + 全場景 Skating + 總回歸套件）**。

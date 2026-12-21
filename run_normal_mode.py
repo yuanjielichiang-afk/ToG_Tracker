@@ -347,45 +347,56 @@ def main():
     parser = argparse.ArgumentParser(description="ToG Tracker 純 Normal Mode 自主追蹤工具 (支援第三階段 IC 極致輕量化無影像 FPN 架構)")
     parser.add_argument("raw", help="RAW 檔案名稱或完整路徑 (例如: POS1-1.raw)")
     parser.add_argument("--cfg", default=pre_args.cfg, help="集中參數設定檔路徑 (例如: cfg/tog_tracker.cfg)，顯式 CLI 參數會覆蓋檔案設定")
-    parser.add_argument("--roi", default=None, help="ValidRegion ROI 裁切 x0,y0,w,h (如 12,12,40,40；FAMS 64x64 預設自動套用 12,12,40,40)")
+    parser.add_argument("--valid-region", "--roi", dest="valid_region", default=None,
+                        help="[ValidRegion] ROI 裁切 x0,y0,w,h (如 12,12,40,40；Leo 64x64 預設自動套用 12,12,40,40)")
+    parser.add_argument("--raw-shrink-bit", type=int, default=0,
+                        help="[RawShrinkBit] 原始影像位元右移縮減 (預設 0)")
     parser.add_argument("--out", "-o", default=None, help="輸出目錄 (預設為智能階層目錄)")
     parser.add_argument("--out-root", default="normal_mode_output", help="輸出根目錄名稱或路徑 (預設 normal_mode_output；消融實驗可設為 ablation_output)")
     parser.add_argument("--tag", default=None, help="輸出目錄自訂標籤後綴 (例如: csbc, nofpn, bp3x7)")
     parser.add_argument("--fpn", default=None, help="指定 FPN 模型路徑 (.raw 檔；若指定則自動切換為 full 模式)")
     parser.add_argument("--fpn-mode", default="csbc", choices=["csbc", "none", "full"],
-                        help="背景雜訊抑制模式: csbc=無影像FPN互相關純量扣除(預設,fixed為41xS24=123B省90.5%%面積), none=極致0-Byte純濾波, full=傳統整張FPN影像(1296B)")
-    parser.add_argument("--radius", "-r", type=int, default=None, help="搜尋半徑 (預設: 36x36/40x40 ROI 為 1)")
+                        help="[FpnMode] 背景雜訊抑制模式: csbc / none / full")
+    parser.add_argument("--search-radius", "--radius", "-r", dest="search_radius", type=int, default=None,
+                        help="[SearchRadius] 搜尋半徑 (預設: 36x36/40x40 ROI 為 1)")
     parser.add_argument("--plot", action="store_true", default=True, help="是否生成 2D 軌跡折線圖 (預設開啟)")
-    parser.add_argument("--filter", default="bandpass3x7", 
+    parser.add_argument("--filter-type", "--filter", dest="filter_type", default="bandpass3x7",
                         choices=["bandpass3x7", "bandpass3x7_r0", "bandpass5x7", "bandpass7", "bandpass5", "bandpass5_sep", "optnavi_ctrl", "box2_saddle3", "corner3x3", "none"],
-                        help="單級前處理濾波器 (預設: bandpass3x7 扁長方形核，IC 僅需 2 條 Line Buffer；optnavi_ctrl=box2+saddle3+corner；box2_saddle3=2602 無 corner 對照組；corner3x3=單級 3x3 4-Corner)")
+                        help="[FilterType] 單級前處理濾波器 (預設: bandpass3x7；optnavi_ctrl；box2_saddle3；corner3x3)")
     parser.add_argument("--bandpass", action="store_true", default=True, help="啟用帶通濾波器前處理 (相容舊參數)")
     parser.add_argument("--no-bandpass", dest="bandpass", action="store_false", help="關閉帶通濾波器")
     parser.add_argument("--gain-norm", default="none", choices=["none", "median", "mean"],
-                        help="全幀曝光亮度增益正規化模式 (0 額外 LineBuf: none=關閉, median=中位數比例, mean=連續浮點均值比例)")
+                        help="全幀曝光亮度增益正規化模式 (0 額外 LineBuf: none / median / mean)")
     parser.add_argument("--zncc-coast-th", type=float, default=None,
-                        help="[已廢棄] 原 ZNCC 無紋理滑行門檻；浮點版已統一為 Pure Cross-Correlation 協方差尺度，此參數不再生效")
-    parser.add_argument("--predictor", default="shift_iir", choices=["shift_iir", "shift_fir4", "legacy_iir"],
-                        help="Stage A 速度預測器 (預設 shift_iir: IC零乘法移位IIR; shift_fir4: OptNavi 4幀平均; legacy_iir: 浮點對照)")
+                        help="[已廢棄] 原 ZNCC 無紋理滑行門檻；此參數不再生效")
+    parser.add_argument("--predictor-mode", "--predictor", dest="predictor_mode", default="shift_iir",
+                        choices=["shift_iir", "shift_fir4", "legacy_iir"],
+                        help="[PredictorMode] Stage A 速度預測器: shift_iir / shift_fir4 / legacy_iir")
     parser.add_argument("--max-phys-v", type=float, default=4.0,
-                        help="速度上限 (與 search_radius 解耦，預設 4.0 px/frame 使 r=1 可追蹤 1+ ips)")
+                        help="[MaxPhysV] 速度上限 (px/frame, 預設 4.0)")
     parser.add_argument("--max-accel", type=float, default=4.0,
-                        help="預測器單幀創新量突波鉗位閾值 (px/frame, 預設 4.0)")
-    parser.add_argument("--coast-decay", type=int, default=0,
-                        help="無紋理連續滑行每 K 幀衰減 1/8 之間隔 (0=關閉, 預設 0)")
-    parser.add_argument("--coast-sharp-thd", type=int, default=0,
-                        help="Coasting 3x3 峰值銳利度門檻 (Q.8, 0=關閉, 128=0.50)")
-    parser.add_argument("--coast-exit-cnt", type=int, default=1,
-                        help="Coasting 退出防抖連續確認幀數 (1=關閉, 建議 2~3)")
+                        help="[MaxAccel] 預測器單幀創新量突波鉗位閾值 (px/frame, 預設 4.0)")
+    parser.add_argument("--coast-decay-interval", "--coast-decay", dest="coast_decay_interval", type=int, default=0,
+                        help="[CoastDecayInterval] 無紋理連續滑行每 K 幀衰減 1/8 之間隔 (0=關閉)")
+    parser.add_argument("--max-coast-frames", type=int, default=0,
+                        help="[MaxCoastFrames] 連續滑行防失控上限幀數 (0=不限)")
+    parser.add_argument("--coast-sharp-thd-q8", "--coast-sharp-thd", dest="coast_sharp_thd_q8", type=int, default=0,
+                        help="[CoastSharpThdQ8] Coasting 3x3 峰值銳利度門檻 (Q.8, 0=關閉, 128=0.50)")
+    parser.add_argument("--coast-exit-count", "--coast-exit-cnt", dest="coast_exit_count", type=int, default=1,
+                        help="[CoastExitCount] Coasting 退出防抖連續確認幀數 (1=關閉)")
+    parser.add_argument("--keyframe-dist", type=float, default=2.5,
+                        help="[KeyframeDist] Keyframe 更新距離門檻 (px, CSBC 下自動限縮 <=2.0)")
     parser.add_argument("--no-auto-surface", action="store_true", default=False,
-                        help="停用滑鼠墊自動切換至 3x3 4-Corner，允許直接測試 bandpass3x7 等濾波器")
+                        help="停用未顯式指定濾波器時之滑鼠墊自動切換至 3x3 4-Corner")
     parser.add_argument("--numeric-mode", default="float", choices=["float", "fixed"],
-                        help="數值模式: float=Float32 Golden Reference (預設), fixed=Stage B Bit-True 純定點數模式")
+                        help="[NumericMode] 數值模式: float / fixed")
     parser.add_argument("--feature-bits", type=int, default=None,
-                        help="定點數 Feature Map 位元深度 (預設: bandpass3x7 為 8-bit, corner3x3 為 4-bit)")
+                        help="[FeatureBits] 定點數 Feature Map 位元深度 (預設: bp3x7=8, corner3x3/b2s3=4)")
     parser.add_argument("--feature-shift", type=int, default=None,
-                        help="定點數前處理對稱右移位元數 (預設: bandpass3x7 為 >>5, corner3x3 為 >>2)")
-    parser.add_argument("--fixed-subpixel", default="parabolic_2d",
+                        help="[FeatureShift] 定點數前處理對稱右移位元數 (預設: bp3x7/b2s3=5, corner3x3=2)")
+    parser.add_argument("--corner-flat-bias", type=int, default=2,
+                        help="[CornerFlatBias] 4-Corner 平面抑制偏移量 (預設 2)")
+    parser.add_argument("--subpixel-mode", "--fixed-subpixel", dest="subpixel_mode", default="parabolic_2d",
                         choices=[
                             "parabolic_2d",
                             "parabolic_2d_clz_s9", "parabolic_2d_clz_s10", "parabolic_2d_clz_s11",
@@ -394,29 +405,59 @@ def main():
                             "parabolic_2d_approx", "parabolic_2d_approx_s7",
                             "parabolic_1d_proj", "optnavi_3x3",
                         ],
-                        help="定點數無除法次像素演算法 (parabolic_2d=CLZ S13 13x13, parabolic_2d_clz_s9/s10/s11=降位寬CLZ, parabolic_2d_decomp=舊先除後乘S8/S7, parabolic_2d_decomp_max_q6/q7/q8=統一max分母先除後乘, parabolic_2d_approx/approx_s7, parabolic_1d_proj, optnavi_3x3)")
+                        help="[SubpixelMode] 定點數無除法次像素演算法")
     parser.add_argument("--subpel-clamp63", action="store_true", default=False,
-                        help="於 parabolic_2d_decomp 啟用 x0/y0/kx/ky ±63 飽和夾限 (縮減乘法器為 S7 7x7)")
-    parser.add_argument("--subpel-den-damp", type=int, default=0,
-                        help="於 parabolic_2d_decomp 分母加入常數阻尼 den_damp_q12 (預設 0=關閉; 建議測試 64/128/256)")
+                        help="[SubpelClamp63] 於 parabolic_2d_decomp 啟用 x0/y0/kx/ky ±63 飽和夾限")
+    parser.add_argument("--subpel-den-damp-q12", "--subpel-den-damp", dest="subpel_den_damp_q12", type=int, default=0,
+                        help="[SubpelDenDampQ12] 於 parabolic_2d_decomp 分母加入常數阻尼 (預設 0=關閉)")
     parser.add_argument("--recenter-hill-climb", action="store_true", default=False,
-                        help="Recenter 補齊 3x3 後若外圍最大嚴格高於中心，再執行 1-step 整數 Hill-Climb (預設關閉)")
-    parser.add_argument("--ae-scalar", default="none", choices=["none", "raw_sum"],
-                        help="Stage C 零像素增益 AE 純量 B_S 連動模式 (none=關閉, raw_sum=複用AE總和純量縮放B_S與門檻)")
-    parser.add_argument("--csbc-online", default="off", choices=["off", "adapt", "cold", "zero_anchor_cold"],
-                        help="Stage C 線上因果 CSBC 自校準狀態機 (off=離線靜態表, adapt=種子+移動自適應, cold=Full Anchor 盲冷開機, zero_anchor_cold=0 Anchor 借用ref_feat冷啟動+TL分時微調)")
+                        help="[RecenterHillClimb] Recenter 補齊 3x3 後執行 1-step 整數 Hill-Climb (預設關閉)")
+    parser.add_argument("--ae-scalar-mode", "--ae-scalar", dest="ae_scalar_mode", default="none",
+                        choices=["none", "raw_sum"],
+                        help="[AeScalarMode] Stage C 零像素增益 AE 純量 B_S 連動模式: none / raw_sum")
+    parser.add_argument("--online-csbc-mode", "--csbc-online", dest="online_csbc_mode", default="off",
+                        choices=["off", "adapt", "cold", "zero_anchor_cold"],
+                        help="[OnlineCsbcMode] Stage C 線上因果 CSBC 自校準狀態機")
+    parser.add_argument("--csbc-decorr-px", type=float, default=24.0,
+                        help="[CsbcDecorrPx] ADAPT 更新所需空間去相關行程 (px, 預設 24.0)")
+    parser.add_argument("--csbc-adapt-shift", type=int, default=6,
+                        help="[CsbcAdaptShift] ADAPT Huber IIR 右移位元 (預設 6 = >>6)")
+    parser.add_argument("--csbc-warmup-min", type=int, default=6,
+                        help="[CsbcWarmupMin] COLD_WARMUP 最少樣本對數 (預設 6)")
     parser.add_argument("--csbc-seed", default=None,
-                        help="Stage C 外部跨表面出廠種子 .raw 路徑 (僅 --numeric-mode fixed 時使用)")
-    parser.add_argument("--csbc-scan-lags", type=int, default=0,
-                        help="線上 CSBC 跨幀分時掃描每幀額外 lag 數 (預設 0=Burst 單幀一次算完 81 lag; 1~2=分時掃描不卡 Pipeline)")
+                        help="Stage C 外部跨表面出廠種子 .raw 路徑 (僅 fixed 模式使用)")
+    parser.add_argument("--csbc-scan-lags-per-frame", "--csbc-scan-lags", dest="csbc_scan_lags_per_frame", type=int, default=0,
+                        help="[CsbcScanLagsPerFrame] 線上 CSBC 跨幀分時掃描每幀額外 lag 數 (0=Burst; 1~2=分時)")
+    parser.add_argument("--zero-anchor-init-samples", type=int, default=1,
+                        help="[ZeroAnchorInitSamples] zero_anchor_cold 開機借用 ref_feat 採樣筆數 (預設 1)")
     parser.add_argument("--surface-mode", default="manual", choices=["manual", "auto"],
-                        help="Stage D 雙路徑多材質切換模式 (manual=手動, auto=純影像四象限密度與能量自動切換)")
-    parser.add_argument("--sup-jtr", type=int, default=0, choices=[0, 1],
-                        help="靜止防抖鎖定開關 (0=off 預設, 1=on)")
+                        help="[SurfaceMode] Stage D 雙路徑多材質切換模式: manual / auto")
+    parser.add_argument("--initial-surface", default="glass", choices=["glass", "desk"],
+                        help="[InitialSurface] auto 模式起始路徑: glass / desk")
+    parser.add_argument("--desk-enter-var-q8", type=int, default=350000,
+                        help="[DeskEnterVarQ8] Glass->Desk 總能量門檻 (Q.8)")
+    parser.add_argument("--desk-enter-min-quad-act", type=int, default=140,
+                        help="[DeskEnterMinQuadAct] Glass->Desk 四象限最小活躍點數")
+    parser.add_argument("--glass-enter-core-e", type=int, default=6000,
+                        help="[GlassEnterCoreE] Desk->Glass 4-bit Corner 總能量退出門檻")
+    parser.add_argument("--surface-debounce", type=int, default=24,
+                        help="[SurfaceDebounce] 雙向防震盪連續確認幀數")
+    parser.add_argument("--sup-jtr-mode", "--sup-jtr", dest="sup_jtr_mode", type=int, default=0, choices=[0, 1],
+                        help="[SupJtrMode] 靜止防抖鎖定開關 (0=off 預設, 1=on)")
+    parser.add_argument("--sup-jtr-in-thd-q8", type=int, default=48,
+                        help="[SupJtrInThdQ8] 進入靜止鎖定距離門檻 (Q.8, 預設 48)")
+    parser.add_argument("--sup-jtr-out-thd-q8", type=int, default=48,
+                        help="[SupJtrOutThdQ8] 解除靜止鎖定距離門檻 (Q.8, 預設 48)")
+    parser.add_argument("--sup-jtr-in-count", type=int, default=10,
+                        help="[SupJtrInCount] 進入靜止鎖定連續確認幀數 (預設 10)")
     parser.add_argument("--hyster-mode", type=int, default=0, choices=[0, 1, 2],
-                        help="輸出換向遲滯模式 (0=off 預設, 1=indep, 2=dep_diag)")
-    parser.add_argument("--hyster-thd", type=int, default=32,
-                        help="輸出換向遲滯門檻 (Q.8 格式, 預設 32 = 2/16 px)")
+                        help="[HysterMode] 輸出換向遲滯模式 (0=off 預設, 1=indep, 2=dep_diag)")
+    parser.add_argument("--hyster-step-thd-q8", "--hyster-thd", dest="hyster_step_thd_q8", type=int, default=32,
+                        help="[HysterStepThdQ8] 輸出換向遲滯階躍門檻 (Q.8, 預設 32)")
+    parser.add_argument("--hyster-diag-min-len-q8", type=int, default=64,
+                        help="[HysterDiagMinLenQ8] 對角線運動判別長度門檻 (Q.8, 預設 64)")
+    parser.add_argument("--dump-effective-cfg", action="store_true", default=False,
+                        help="印出最終合併後生效之標準 Key : Value 組態表")
     parser.add_argument("--no-timestamp", action="store_true", default=False,
                         help="停用時間戳記子目錄，固定覆寫寫入 runs/latest_<config>/")
     parser.add_argument("--bw-report", action="store_true", default=False,
@@ -427,31 +468,51 @@ def main():
         if not os.path.exists(pre_args.cfg):
             print(f"[錯誤] 找不到設定檔: {pre_args.cfg}")
             sys.exit(1)
-        cfg_dict = load_tracker_cfg(pre_args.cfg)
+        cfg_dict = load_tracker_cfg(pre_args.cfg, warn_unknown=True)
         cfg_defaults = {}
         if "ValidRegion" in cfg_dict and cfg_dict["ValidRegion"][2] > 0:
-            cfg_defaults["roi"] = ",".join(str(v) for v in cfg_dict["ValidRegion"])
+            cfg_defaults["valid_region"] = ",".join(str(v) for v in cfg_dict["ValidRegion"])
         cfg_map = {
             "NumericMode": "numeric_mode",
             "FpnMode": "fpn_mode",
-            "PredictorMode": "predictor",
-            "FilterType": "filter",
+            "PredictorMode": "predictor_mode",
+            "RawShrinkBit": "raw_shrink_bit",
+            "FilterType": "filter_type",
             "FeatureBits": "feature_bits",
             "FeatureShift": "feature_shift",
-            "SearchRadius": "radius",
-            "SubpixelMode": "fixed_subpixel",
+            "CornerFlatBias": "corner_flat_bias",
+            "SearchRadius": "search_radius",
+            "SubpixelMode": "subpixel_mode",
+            "SubpelClamp63": "subpel_clamp63",
+            "SubpelDenDampQ12": "subpel_den_damp_q12",
+            "RecenterHillClimb": "recenter_hill_climb",
             "MaxPhysV": "max_phys_v",
             "MaxAccel": "max_accel",
-            "CoastDecayInterval": "coast_decay",
-            "CoastSharpThdQ8": "coast_sharp_thd",
-            "CoastExitCount": "coast_exit_cnt",
-            "AeScalarMode": "ae_scalar",
-            "OnlineCsbcMode": "csbc_online",
-            "CsbcScanLagsPerFrame": "csbc_scan_lags",
+            "CoastDecayInterval": "coast_decay_interval",
+            "MaxCoastFrames": "max_coast_frames",
+            "CoastSharpThdQ8": "coast_sharp_thd_q8",
+            "CoastExitCount": "coast_exit_count",
+            "KeyframeDist": "keyframe_dist",
+            "AeScalarMode": "ae_scalar_mode",
+            "OnlineCsbcMode": "online_csbc_mode",
+            "CsbcDecorrPx": "csbc_decorr_px",
+            "CsbcAdaptShift": "csbc_adapt_shift",
+            "CsbcWarmupMin": "csbc_warmup_min",
+            "CsbcScanLagsPerFrame": "csbc_scan_lags_per_frame",
+            "ZeroAnchorInitSamples": "zero_anchor_init_samples",
             "SurfaceMode": "surface_mode",
-            "SupJtrMode": "sup_jtr",
+            "InitialSurface": "initial_surface",
+            "DeskEnterVarQ8": "desk_enter_var_q8",
+            "DeskEnterMinQuadAct": "desk_enter_min_quad_act",
+            "GlassEnterCoreE": "glass_enter_core_e",
+            "SurfaceDebounce": "surface_debounce",
+            "SupJtrMode": "sup_jtr_mode",
+            "SupJtrInThdQ8": "sup_jtr_in_thd_q8",
+            "SupJtrOutThdQ8": "sup_jtr_out_thd_q8",
+            "SupJtrInCount": "sup_jtr_in_count",
             "HysterMode": "hyster_mode",
-            "HysterStepThdQ8": "hyster_thd",
+            "HysterStepThdQ8": "hyster_step_thd_q8",
+            "HysterDiagMinLenQ8": "hyster_diag_min_len_q8",
         }
         for ck, ak in cfg_map.items():
             if ck in cfg_dict:
@@ -460,15 +521,27 @@ def main():
 
     args = parser.parse_args()
 
+    cli_tokens = sys.argv[1:]
+    explicit_filter = ("FilterType" in cfg_dict) or any(
+        t == f or t.startswith(f + "=")
+        for t in cli_tokens
+        for f in ("--filter-type", "--filter", "--bandpass", "--no-bandpass")
+    )
+    explicit_fpn = ("FpnMode" in cfg_dict) or any(
+        t == f or t.startswith(f + "=")
+        for t in cli_tokens
+        for f in ("--fpn-mode", "--fpn")
+    )
+
     raw_path = find_raw_file(args.raw)
     if not raw_path or not os.path.exists(raw_path):
         print(f"[錯誤] 找不到 RAW 檔案: {args.raw}")
         sys.exit(1)
 
-    # 決定濾波器與單級多工模式 (--surface-mode auto 時禁止依檔名猜測滑鼠墊，完全靠純影像切換)
+    # 決定濾波器與單級多工模式 (顯式指定 --filter-type/--filter 或 FilterType 時禁止依檔名靜默竄改！)
     auto_surface_fixed = (args.numeric_mode == 'fixed' and args.surface_mode == 'auto')
-    is_mousepad = ('mousepad' in raw_path.lower()) and (not args.no_auto_surface) and (not auto_surface_fixed)
-    filter_type = args.filter.lower()
+    is_mousepad = ('mousepad' in raw_path.lower()) and (not args.no_auto_surface) and (not auto_surface_fixed) and (not explicit_filter)
+    filter_type = args.filter_type.lower()
     if not args.bandpass:
         filter_type = 'none'
 
@@ -476,12 +549,12 @@ def main():
     # 若明確指定 optnavi_ctrl / box2_saddle3，則交由濾波器內部完整執行，不重複疊加
     # 若明確指定 corner3x3，獨立呼叫單級 3x3 4-Corner
     use_corner_filter = (filter_type == 'corner3x3') or (is_mousepad and (filter_type not in ('optnavi_ctrl', 'box2_saddle3')))
-    if is_mousepad and args.filter == "bandpass3x7":
+    if is_mousepad and filter_type == "bandpass3x7":
         filter_type = 'none'
 
     fpn_mode = 'full' if args.fpn else args.fpn_mode.lower()
     gain_norm_mode = args.gain_norm.lower()
-    if is_mousepad and fpn_mode == 'csbc' and filter_type not in ('optnavi_ctrl', 'box2_saddle3') and args.fpn_mode == 'csbc':
+    if is_mousepad and (not explicit_fpn) and fpn_mode == 'csbc' and filter_type not in ('optnavi_ctrl', 'box2_saddle3') and args.fpn_mode == 'csbc':
         # 布質滑鼠墊紋理極強，單級 3x3 Corner 在 0-Byte 無 FPN 下免背景儲存即可追蹤
         fpn_mode = 'none'
 
@@ -507,8 +580,8 @@ def main():
         no_timestamp=args.no_timestamp,
         numeric_mode=args.numeric_mode,
         feat_bits=resolved_feat_bits,
-        ae_scalar=args.ae_scalar,
-        csbc_online=args.csbc_online,
+        ae_scalar=args.ae_scalar_mode,
+        csbc_online=args.online_csbc_mode,
         surface_mode=args.surface_mode,
         out_root=args.out_root
     )
@@ -519,12 +592,38 @@ def main():
     total_frames = header['num_frames']
     fps = header['fps']
     bit_depth = header.get('bit_depth', 8)
-    roi = parse_roi_arg(args.roi)
+    roi = parse_roi_arg(args.valid_region)
     if roi is None and w == 64 and h == 64:
         roi = (12, 12, 40, 40)
     roi_w = roi[2] if roi is not None else w
     roi_h = roi[3] if roi is not None else h
     roi_str = f"{roi[0]},{roi[1]},{roi[2]},{roi[3]}" if roi is not None else f"0,0,{w},{h} (full)"
+    if args.dump_effective_cfg:
+        eff_roi = f"{roi[0]} {roi[1]} {roi[2]} {roi[3]}" if roi is not None else "0 0 0 0"
+        print("[Effective Config (1:1 Canonical Schema)]")
+        for ck, val in [
+            ("NumericMode", args.numeric_mode), ("FpnMode", fpn_mode), ("PredictorMode", args.predictor_mode),
+            ("ValidRegion", eff_roi), ("RawShrinkBit", args.raw_shrink_bit),
+            ("FilterType", filter_type), ("FeatureBits", resolved_feat_bits), ("FeatureShift", resolved_feat_shift),
+            ("CornerFlatBias", args.corner_flat_bias), ("SearchRadius", args.search_radius if args.search_radius is not None else (2 if roi_w >= 64 else 1)),
+            ("SubpixelMode", args.subpixel_mode), ("SubpelClamp63", int(args.subpel_clamp63)),
+            ("SubpelDenDampQ12", args.subpel_den_damp_q12), ("RecenterHillClimb", int(args.recenter_hill_climb)),
+            ("MaxPhysV", args.max_phys_v), ("MaxAccel", args.max_accel),
+            ("CoastDecayInterval", args.coast_decay_interval), ("MaxCoastFrames", args.max_coast_frames),
+            ("CoastSharpThdQ8", args.coast_sharp_thd_q8), ("CoastExitCount", args.coast_exit_count),
+            ("KeyframeDist", args.keyframe_dist), ("AeScalarMode", args.ae_scalar_mode),
+            ("OnlineCsbcMode", args.online_csbc_mode), ("CsbcDecorrPx", args.csbc_decorr_px),
+            ("CsbcAdaptShift", args.csbc_adapt_shift), ("CsbcWarmupMin", args.csbc_warmup_min),
+            ("CsbcScanLagsPerFrame", args.csbc_scan_lags_per_frame), ("ZeroAnchorInitSamples", args.zero_anchor_init_samples),
+            ("SurfaceMode", args.surface_mode), ("InitialSurface", args.initial_surface),
+            ("DeskEnterVarQ8", args.desk_enter_var_q8), ("DeskEnterMinQuadAct", args.desk_enter_min_quad_act),
+            ("GlassEnterCoreE", args.glass_enter_core_e), ("SurfaceDebounce", args.surface_debounce),
+            ("SupJtrMode", args.sup_jtr_mode), ("SupJtrInThdQ8", args.sup_jtr_in_thd_q8),
+            ("SupJtrOutThdQ8", args.sup_jtr_out_thd_q8), ("SupJtrInCount", args.sup_jtr_in_count),
+            ("HysterMode", args.hyster_mode), ("HysterStepThdQ8", args.hyster_step_thd_q8),
+            ("HysterDiagMinLenQ8", args.hyster_diag_min_len_q8),
+        ]:
+            print(f"  {ck:<26s} : {val}")
     file_size_bytes = os.path.getsize(raw_path)
     file_mtime = datetime.fromtimestamp(os.path.getmtime(raw_path)).isoformat()
     now_iso = datetime.now().isoformat()
@@ -565,8 +664,8 @@ def main():
     print("=" * 78)
 
     # 1. 確定追蹤參數與準備 FPN / CSBC 模型 (36x36 / 40x40 ROI 全速域統一使用 r=1 3x3 搜尋，靠準確 PP 覆蓋 1+ ips！)
-    if args.radius is not None:
-        search_radius = args.radius
+    if args.search_radius is not None:
+        search_radius = args.search_radius
     else:
         search_radius = 2 if (roi_w >= 64) else 1
 
@@ -621,11 +720,11 @@ def main():
                 bandpass_type=filter_type,
                 feature_bits=resolved_feat_bits,
                 feature_shift=resolved_feat_shift,
-                subpixel_mode=args.fixed_subpixel,
+                subpixel_mode=args.subpixel_mode,
             )
             max_lag_csbc = max(4, search_radius + 3)
-            if args.csbc_online in ('cold', 'zero_anchor_cold'):
-                print(f"[1/3] 啟動 Stage C 零種子線上盲冷啟動 CSBC 狀態機 (mode={args.csbc_online}, 初始 B_S=0, AE 純量連動={args.ae_scalar.upper()})...")
+            if args.online_csbc_mode in ('cold', 'zero_anchor_cold'):
+                print(f"[1/3] 啟動 Stage C 零種子線上盲冷啟動 CSBC 狀態機 (mode={args.online_csbc_mode}, 初始 B_S=0, AE 純量連動={args.ae_scalar_mode.upper()})...")
                 static_bias_table = None
                 bg_cal_level = None
             elif args.csbc_seed:
@@ -633,7 +732,7 @@ def main():
                 if not seed_path or not os.path.exists(seed_path):
                     print(f"[錯誤] 找不到 --csbc-seed 種子 RAW 檔案: {args.csbc_seed}")
                     sys.exit(1)
-                print(f"[1/3] 載入跨表面出廠種子校正 B_S (Seed={os.path.basename(seed_path)}, online={args.csbc_online})...")
+                print(f"[1/3] 載入跨表面出廠種子校正 B_S (Seed={os.path.basename(seed_path)}, online={args.online_csbc_mode})...")
                 seed_hdr = OpniRawIO.read_header(seed_path)
                 seed_roi = None
                 if roi is not None and seed_hdr['width'] == w and seed_hdr['height'] == h:
@@ -649,7 +748,7 @@ def main():
                         return_bg_cal=True
                     )
             else:
-                print(f"[1/3] 執行純整數 CSBC 跨幀線上自校準 (Q.8 查表={resolved_feat_bits}b>>{resolved_feat_shift}, online={args.csbc_online}, AE={args.ae_scalar})...")
+                print(f"[1/3] 執行純整數 CSBC 跨幀線上自校準 (Q.8 查表={resolved_feat_bits}b>>{resolved_feat_shift}, online={args.online_csbc_mode}, AE={args.ae_scalar_mode})...")
                 with open(raw_path, 'rb') as f_cal:
                     static_bias_table, bg_cal_level = FixedPointTracker.calibrate_csbc_table_fixed(
                         raw_loader_fn=lambda idx: crop_roi(OpniRawIO.load_frame(f_cal, header, idx), roi),
@@ -684,58 +783,60 @@ def main():
         print("  [提示] 偵測到滑鼠墊紋理，啟用單級 3x3 4-Corner 抗鋸齒濾波器 (僅用 2 條 Line Buffer，免串聯)")
 
     if args.numeric_mode == 'fixed':
-        print(f"[2/3] 初始化 FixedPointTracker (Bit-True 純整數: {resolved_feat_bits}b>>{resolved_feat_shift}, r={search_radius} [{search_candidates}點], subpel={args.fixed_subpixel}, ae_scalar={args.ae_scalar}, csbc_online={args.csbc_online})...")
+        print(f"[2/3] 初始化 FixedPointTracker (Bit-True 純整數: {resolved_feat_bits}b>>{resolved_feat_shift}, r={search_radius} [{search_candidates}點], subpel={args.subpixel_mode}, ae_scalar={args.ae_scalar_mode}, csbc_online={args.online_csbc_mode})...")
         tracker = FixedPointTracker(
             search_radius=search_radius,
             subpixel_scale=32,
-            keyframe_dist=cfg_dict.get("KeyframeDist", 2.5),
+            keyframe_dist=args.keyframe_dist,
             squal_th=5.0,
             use_corner_filter=use_corner_filter,
-            corner_flat_bias=cfg_dict.get("CornerFlatBias", 2),
+            corner_flat_bias=args.corner_flat_bias,
             use_bandpass_filter=use_bandpass,
             bandpass_type=filter_type,
             feature_bits=resolved_feat_bits,
             feature_shift=resolved_feat_shift,
-            subpixel_mode=args.fixed_subpixel,
+            subpixel_mode=args.subpixel_mode,
             max_phys_v=max_phys_v,
             max_accel=args.max_accel,
-            coast_decay_interval=args.coast_decay,
-            coast_sharp_thd_q8=args.coast_sharp_thd,
-            coast_exit_cnt=args.coast_exit_cnt,
+            coast_decay_interval=args.coast_decay_interval,
+            max_coast_frames=args.max_coast_frames,
+            coast_sharp_thd_q8=args.coast_sharp_thd_q8,
+            coast_exit_cnt=args.coast_exit_count,
             static_bias_table_q8=static_bias_table,
-            ae_scalar_mode=args.ae_scalar,
+            ae_scalar_mode=args.ae_scalar_mode,
             bg_cal_level=bg_cal_level,
-            online_csbc_mode=args.csbc_online,
-            csbc_decorr_px=cfg_dict.get("CsbcDecorrPx", 24.0),
-            csbc_adapt_shift=cfg_dict.get("CsbcAdaptShift", 6),
-            csbc_warmup_min=cfg_dict.get("CsbcWarmupMin", 6),
-            csbc_scan_lags_per_frame=args.csbc_scan_lags,
-            zero_anchor_init_samples=cfg_dict.get("ZeroAnchorInitSamples", 1),
+            online_csbc_mode=args.online_csbc_mode,
+            csbc_decorr_px=args.csbc_decorr_px,
+            csbc_adapt_shift=args.csbc_adapt_shift,
+            csbc_warmup_min=args.csbc_warmup_min,
+            csbc_scan_lags_per_frame=args.csbc_scan_lags_per_frame,
+            zero_anchor_init_samples=args.zero_anchor_init_samples,
             surface_mode=args.surface_mode,
-            initial_surface=cfg_dict.get("InitialSurface", "glass"),
-            desk_enter_var_q8=cfg_dict.get("DeskEnterVarQ8", 350000),
-            desk_enter_min_quad_act=cfg_dict.get("DeskEnterMinQuadAct", 140),
-            glass_enter_core_e=cfg_dict.get("GlassEnterCoreE", 6000),
-            surface_debounce=cfg_dict.get("SurfaceDebounce", 24),
-            sup_jtr_mode=args.sup_jtr,
-            sup_jtr_in_thd_q8=cfg_dict.get("SupJtrInThdQ8", 48),
-            sup_jtr_out_thd_q8=cfg_dict.get("SupJtrOutThdQ8", 48),
-            sup_jtr_in_cnt=cfg_dict.get("SupJtrInCount", 10),
+            initial_surface=args.initial_surface,
+            desk_enter_var_q8=args.desk_enter_var_q8,
+            desk_enter_min_quad_act=args.desk_enter_min_quad_act,
+            glass_enter_core_e=args.glass_enter_core_e,
+            surface_debounce=args.surface_debounce,
+            sup_jtr_mode=args.sup_jtr_mode,
+            sup_jtr_in_thd_q8=args.sup_jtr_in_thd_q8,
+            sup_jtr_out_thd_q8=args.sup_jtr_out_thd_q8,
+            sup_jtr_in_cnt=args.sup_jtr_in_count,
             hyster_mode=args.hyster_mode,
-            hyster_step_thd_q8=args.hyster_thd,
-            hyster_diag_min_len_q8=cfg_dict.get("HysterDiagMinLenQ8", 64),
+            hyster_step_thd_q8=args.hyster_step_thd_q8,
+            hyster_diag_min_len_q8=args.hyster_diag_min_len_q8,
             subpel_clamp63=args.subpel_clamp63,
-            subpel_den_damp_q12=args.subpel_den_damp,
+            subpel_den_damp_q12=args.subpel_den_damp_q12,
             recenter_hill_climb=args.recenter_hill_climb,
-            raw_bits=bit_depth,
+            raw_shrink_bit=args.raw_shrink_bit,
+            raw_bits=max(1, bit_depth - args.raw_shrink_bit),
             roi_shape=(roi_h, roi_w),
         )
     else:
-        print(f"[2/3] 初始化 NormalModeTracker (搜尋半徑: {search_radius} [{search_candidates}點], predictor={args.predictor}, max_phys_v={max_phys_v}, 次像素: 解析解 2D 橢圓拋物面)...")
+        print(f"[2/3] 初始化 NormalModeTracker (搜尋半徑: {search_radius} [{search_candidates}點], predictor={args.predictor_mode}, max_phys_v={max_phys_v}, 次像素: 解析解 2D 橢圓拋物面)...")
         tracker = NormalModeTracker(
             search_radius=search_radius,
             subpixel_scale=32,
-            keyframe_dist=2.5,
+            keyframe_dist=args.keyframe_dist,
             squal_th=5.0,
             v_alpha=0.25,
             fpn_model=fpn_model,
@@ -747,9 +848,9 @@ def main():
             gain_norm_mode=gain_norm_mode,
             ref_bg_level=ref_bg_level,
             zncc_coast_th=args.zncc_coast_th,
-            predictor_mode=args.predictor,
+            predictor_mode=args.predictor_mode,
             max_accel=args.max_accel,
-            coast_decay_interval=args.coast_decay
+            coast_decay_interval=args.coast_decay_interval
         )
 
     # 3. 逐幀執行追蹤
@@ -762,6 +863,8 @@ def main():
             frame = crop_roi(OpniRawIO.load_frame(f, header, fi), roi)
             if frame is None:
                 break
+            if args.numeric_mode != 'fixed' and args.raw_shrink_bit > 0:
+                frame = np.asarray(frame, dtype=np.int32) >> args.raw_shrink_bit
             res = tracker.step(frame, fi)
             records.append((
                 fi,
@@ -819,8 +922,8 @@ def main():
         f.write(f"#   3. Corner_Filter: {'Enabled (4-Corner 0/45/90/135 deg)' if (use_corner_filter or filter_type == 'optnavi_ctrl') else 'Disabled (單級直出無串聯)'}\n")
         f.write(f"#   4. SQUAL_&_Textureless_Gate: {'CSBC 純淨微塵能量檢測 + 無紋理慣性滑行 (Coasting)' if fpn_mode == 'csbc' else f'3x3 Laplacian Variance (閾值={squal_th_val})'}\n")
         f.write(f"#   5. Correlation_Surface: {'CSBC 去靜態偏置協方差曲面' if fpn_mode == 'csbc' else '面積補償去均值互協方差 (Pure Cross-Correlation)'} (搜尋半徑={search_radius}, {search_candidates} 點, CorrMAC~={corr_macs_per_frame}/frame)\n")
-        f.write(f"#   6. Trajectory_Predictor: {args.predictor.upper()} (max_phys_v={max_phys_v}, max_accel={args.max_accel}, coast_decay={args.coast_decay}, numeric={args.numeric_mode})\n")
-        f.write(f"#   7. Subpixel_Interpolation: {'定點數純小數移位減法 frac_div_sat1_round (' + args.fixed_subpixel + ', 1/32 px)' if args.numeric_mode == 'fixed' else '解析解 2D 橢圓拋物面峰值擬合 (+ 安全1D退避, 1/32 px)'}\n")
+        f.write(f"#   6. Trajectory_Predictor: {args.predictor_mode.upper()} (max_phys_v={max_phys_v}, max_accel={args.max_accel}, coast_decay={args.coast_decay_interval}, numeric={args.numeric_mode})\n")
+        f.write(f"#   7. Subpixel_Interpolation: {'定點數純小數移位減法 frac_div_sat1_round (' + args.subpixel_mode + ', 1/32 px)' if args.numeric_mode == 'fixed' else '解析解 2D 橢圓拋物面峰值擬合 (+ 安全1D退避, 1/32 px)'}\n")
         f.write(f"# HARDWARE_RESOURCE: Line_Buffer={hw_specs['line_buffers']} 條 (視窗高={hw_specs['win_rows']}列, 節省 {hw_specs['sram_savings_pct']:.1f}%), FPN_Memory={fpn_mem_bytes} Bytes (節省 {fpn_mem_saving_pct:.1f}%), Filter={hw_specs['macs_per_pix']} MAC/pix, Corr={corr_macs_per_frame} MAC/frame\n")
         f.write(f"# TRACKING_METRICS: closure_error={closure_error_px:.2f}px, radius={r_est:.2f}px, radial_rmse={radial_rmse_px:.2f}px, global_traj_rmse={global_traj_rmse_px:.2f}px ({rmse_ref_type}), aspect_xy={aspect_ratio_xy:.3f}, mean_squal={np.mean(squals):.1f}\n")
         f.write(f"# STAGE_A_DIAGNOSTICS: pp_center_hit={diag['pp_center_hit_pct']:.1f}%, border_hit={diag['border_hit_pct']:.1f}%, coast_ratio={diag['coast_ratio_pct']:.1f}%, recenter={diag['recenter_frames']}, kf_updates={diag['keyframe_updates']}, spike_clamped={diag['spike_clamped_frames']}\n")
@@ -912,20 +1015,25 @@ def main():
             "search_candidates": search_candidates,
             "corr_macs_per_frame": corr_macs_per_frame,
             "numeric_mode": args.numeric_mode,
-            "ae_scalar_mode": args.ae_scalar if args.numeric_mode == 'fixed' else "none",
-            "online_csbc_mode": args.csbc_online if args.numeric_mode == 'fixed' else "off",
+            "ae_scalar_mode": args.ae_scalar_mode if args.numeric_mode == 'fixed' else "none",
+            "online_csbc_mode": args.online_csbc_mode if args.numeric_mode == 'fixed' else "off",
             "csbc_seed": args.csbc_seed,
             "surface_mode": args.surface_mode if args.numeric_mode == 'fixed' else "manual",
-            "predictor_mode": args.predictor,
+            "predictor_mode": args.predictor_mode,
             "max_phys_v": float(max_phys_v),
             "max_accel": float(args.max_accel),
-            "coast_decay_interval": int(args.coast_decay),
-            "coast_sharp_thd_q8": int(args.coast_sharp_thd),
-            "coast_exit_cnt": int(args.coast_exit_cnt),
+            "coast_decay_interval": int(args.coast_decay_interval),
+            "max_coast_frames": int(args.max_coast_frames),
+            "coast_sharp_thd_q8": int(args.coast_sharp_thd_q8),
+            "coast_exit_cnt": int(args.coast_exit_count),
             "zncc_coast_th": args.zncc_coast_th,
-            "subpixel_method": args.fixed_subpixel if args.numeric_mode == 'fixed' else "analytical_2d_paraboloid",
+            "subpixel_method": args.subpixel_mode if args.numeric_mode == 'fixed' else "analytical_2d_paraboloid",
+            "subpel_clamp63": bool(args.subpel_clamp63),
+            "subpel_den_damp_q12": int(args.subpel_den_damp_q12),
+            "recenter_hill_climb": bool(args.recenter_hill_climb),
+            "raw_shrink_bit": int(args.raw_shrink_bit),
             "subpixel_scale": 32,
-            "keyframe_dist": 2.5,
+            "keyframe_dist": float(args.keyframe_dist),
             "squal_threshold": float(squal_th_val),
             "v_alpha": 0.25
         },
@@ -967,7 +1075,7 @@ def main():
             plt.plot(xc + r_est * np.cos(th), yc + r_est * np.sin(th), color='#94a3b8', linestyle='--', linewidth=1.2, label=f'Fitted Circle (R={r_est:.1f}px)')
         gn_tag = f", gn={gain_norm_mode}" if gain_norm_mode != 'none' else ""
         num_tag = f", FIXED {resolved_feat_bits}b>>{resolved_feat_shift}" if args.numeric_mode == 'fixed' else ""
-        plt.plot(xs, ys, color='#2563eb', linewidth=1.6, label=f'Normal Mode ({filter_type}, fpn={fpn_mode}, r={search_radius}, {args.predictor}{num_tag}{gn_tag})')
+        plt.plot(xs, ys, color='#2563eb', linewidth=1.6, label=f'Normal Mode ({filter_type}, fpn={fpn_mode}, r={search_radius}, {args.predictor_mode}{num_tag}{gn_tag})')
         plt.scatter(xs[0], ys[0], color='#10b981', s=80, marker='o', edgecolors='black', label='Start (0, 0)', zorder=5)
         plt.scatter(xs[-1], ys[-1], color='#ef4444', s=80, marker='s', edgecolors='black', label=f'End ({xs[-1]:.1f}, {ys[-1]:.1f})', zorder=5)
         plt.title(f"ToG Normal Mode ({args.numeric_mode.upper()}): {os.path.basename(raw_path)}\nFilter: {filter_type.upper()} (LineBuf={hw_specs['line_buffers']}, FPN={fpn_mode.upper()}:{fpn_mem_bytes}B, r={search_radius} [{search_candidates}pt]{num_tag}{gn_tag})\nE_close={closure_error_px:.2f}px | Global_RMSE={global_traj_rmse_px:.2f}px | RadRMSE={radial_rmse_px:.2f}px | X/Y={aspect_ratio_xy:.3f}", fontsize=10, fontweight='bold')

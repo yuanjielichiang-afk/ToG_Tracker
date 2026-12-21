@@ -1025,6 +1025,51 @@ void tog_tracker_on_sleep_wake(TogTracker *t, bool deep_sleep) {
     }
 }
 
+static void maybe_hill_climb_patch(
+    TogTracker *t, int64_t patch[9], int32_t *dx_int, int32_t *dy_int, bool apply_csbc)
+{
+    if (!t->cfg.recenter_hill_climb) return;
+    int64_t best_val = patch[4];
+    int32_t best_dr = 0, best_dc = 0;
+    for (int32_t r2 = 0; r2 < 3; ++r2) {
+        for (int32_t c2 = 0; c2 < 3; ++c2) {
+            if (r2 == 1 && c2 == 1) continue;
+            int64_t v = patch[r2 * 3 + c2];
+            if (v > best_val) {
+                best_val = v;
+                best_dr = r2 - 1;
+                best_dc = c2 - 1;
+            }
+        }
+    }
+    if (best_dr == 0 && best_dc == 0) return;
+
+    int32_t new_dx = *dx_int + best_dc;
+    int32_t new_dy = *dy_int + best_dr;
+    if (apply_csbc && t->has_bs_table) {
+        int32_t lim_lag = t->csbc_max_lag - 1;
+        if (i32_abs(new_dx) > lim_lag || i32_abs(new_dy) > lim_lag) return;
+    }
+
+    int64_t new_patch[9];
+    for (int32_t dy2 = -1; dy2 <= 1; ++dy2) {
+        for (int32_t dx2 = -1; dx2 <= 1; ++dx2) {
+            int32_t old_r = 1 + best_dr + dy2;
+            int32_t old_c = 1 + best_dc + dx2;
+            if (old_r >= 0 && old_r <= 2 && old_c >= 0 && old_c <= 2) {
+                new_patch[(dy2 + 1) * 3 + (dx2 + 1)] = patch[old_r * 3 + old_c];
+            } else {
+                new_patch[(dy2 + 1) * 3 + (dx2 + 1)] = eval_cov_fixed_q8(
+                    t, t->ref_feat, t->cur_feat, new_dx + dx2, new_dy + dy2, apply_csbc);
+                t->frame_recenter_evals++;
+            }
+        }
+    }
+    memcpy(patch, new_patch, sizeof(new_patch));
+    *dx_int = new_dx;
+    *dy_int = new_dy;
+}
+
 static void fill_zero_step_result(const TogTracker *t, int32_t frame_idx, bool kf_upd, TogStepResult *out) {
     if (!out) return;
     out->frame_idx       = frame_idx;
@@ -1332,9 +1377,12 @@ bool tog_tracker_step(
                         }
                     }
                 }
+                maybe_hill_climb_patch(t, patch, &dx_int, &dy_int, true);
             }
 
-            TogSubpelOut sp = tog_subpel_eval(patch, t->cfg.subpixel_mode, t->subpel_bit);
+            TogSubpelOut sp = tog_subpel_eval_ex(
+                patch, t->cfg.subpixel_mode, t->subpel_bit,
+                t->cfg.subpel_clamp63, t->cfg.subpel_den_damp_q12);
             if (sp.abs_det_or_den > t->max_subpel_det) t->max_subpel_det = sp.abs_det_or_den;
             t->overflow_count += (uint32_t)sp.ovf_cnt;
             if (sp.used_fallback_1d) t->subpel_fallback_1d_count++;
@@ -1456,9 +1504,12 @@ bool tog_tracker_step(
                     }
                 }
             }
+            maybe_hill_climb_patch(t, patch, &dx_int, &dy_int, false);
         }
 
-        TogSubpelOut sp = tog_subpel_eval(patch, t->cfg.subpixel_mode, t->subpel_bit);
+        TogSubpelOut sp = tog_subpel_eval_ex(
+            patch, t->cfg.subpixel_mode, t->subpel_bit,
+            t->cfg.subpel_clamp63, t->cfg.subpel_den_damp_q12);
         if (sp.abs_det_or_den > t->max_subpel_det) t->max_subpel_det = sp.abs_det_or_den;
         t->overflow_count += (uint32_t)sp.ovf_cnt;
         if (sp.used_fallback_1d) t->subpel_fallback_1d_count++;

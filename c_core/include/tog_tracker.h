@@ -244,6 +244,9 @@ typedef struct {
     int32_t ovf_cnt;
 } TogSubpelOut;
 
+TogSubpelOut tog_subpel_eval_ex(
+    const int64_t z[9], TogSubpixelMode mode, int subpel_bit,
+    bool clamp_q6_63, int32_t den_damp_q12);
 TogSubpelOut tog_subpel_eval(const int64_t z[9], TogSubpixelMode mode, int subpel_bit);
 
 /* Post-processor API */

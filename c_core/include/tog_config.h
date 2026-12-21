@@ -107,6 +107,9 @@ typedef struct {
     int32_t           search_radius;          /* 1 => 3x3 */
     int32_t           subpixel_scale;         /* default 32 => subpel_bit = 5 */
     TogSubpixelMode   subpixel_mode;
+    bool              subpel_clamp63;         /* decomp: clamp x0/y0/kx/ky to [-63,+63] */
+    int32_t           subpel_den_damp_q12;    /* decomp: denominator damping in Q.12 (0=off) */
+    bool              recenter_hill_climb;    /* recenter: optional 1-step integer hill-climb */
     bool              zero_mean_cov;
     int32_t           max_phys_v_q8;          /* default 4.0 * 256 = 1024 */
     int32_t           max_accel_q8;           /* default 4.0 * 256 = 1024 */

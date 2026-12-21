@@ -71,38 +71,76 @@ Hardware Q-Format & Bit-Width Specification (Single Source of Truth, Stage 0 ~ S
 """
 
 import os
+import difflib
 import numpy as np
 
+# 單一權威設定鍵定義 (對應 cfg/tog_tracker.cfg 與 run_normal_mode.py --kebab-case CLI)
+CANONICAL_CFG_KEYS = {
+    "NumericMode", "FpnMode", "PredictorMode",
+    "ValidRegion", "RawShrinkBit",
+    "FilterType", "FeatureBits", "FeatureShift", "CornerFlatBias",
+    "SearchRadius", "SubpixelMode", "SubpelClamp63", "SubpelDenDampQ12", "RecenterHillClimb",
+    "MaxPhysV", "MaxAccel", "CoastDecayInterval", "MaxCoastFrames",
+    "CoastSharpThdQ8", "CoastExitCount", "KeyframeDist",
+    "AeScalarMode", "OnlineCsbcMode", "CsbcDecorrPx", "CsbcAdaptShift",
+    "CsbcWarmupMin", "CsbcScanLagsPerFrame", "ZeroAnchorInitSamples",
+    "SurfaceMode", "InitialSurface", "DeskEnterVarQ8", "DeskEnterMinQuadAct",
+    "GlassEnterCoreE", "SurfaceDebounce",
+    "SupJtrMode", "SupJtrInThdQ8", "SupJtrOutThdQ8", "SupJtrInCount",
+    "HysterMode", "HysterStepThdQ8", "HysterDiagMinLenQ8",
+}
 
-def load_tracker_cfg(cfg_path):
+# 僅供 C99 DLL / 即時韌體使用的合法設定鍵 (於 Python 端安全忽略，不發警告)
+DLL_ONLY_CFG_KEYS = {
+    "ZeroMeanCov", "CpiScalingMode", "CpiOutIirShift", "CpiAutoIirThd0", "CpiAutoIirThd1",
+    "SensorPitchUm", "InvertAxisX", "InvertAxisY", "SwapAxisXY",
+    "LandingPredMode", "LandingMaxRange", "LandingConfirmFrames", "LandingSimThdQ6", "LandingMaxFrames",
+}
+
+_INT_CFG_KEYS = {
+    "RawShrinkBit", "FeatureBits", "FeatureShift", "CornerFlatBias",
+    "SearchRadius", "SubpelDenDampQ12",
+    "CoastDecayInterval", "MaxCoastFrames", "CoastSharpThdQ8", "CoastExitCount",
+    "CsbcAdaptShift", "CsbcWarmupMin", "CsbcScanLagsPerFrame", "ZeroAnchorInitSamples",
+    "DeskEnterVarQ8", "DeskEnterMinQuadAct", "GlassEnterCoreE", "SurfaceDebounce",
+    "SupJtrMode", "SupJtrInThdQ8", "SupJtrOutThdQ8", "SupJtrInCount",
+    "HysterMode", "HysterStepThdQ8", "HysterDiagMinLenQ8",
+}
+_BOOL_CFG_KEYS = {"SubpelClamp63", "RecenterHillClimb"}
+_FLOAT_CFG_KEYS = {"MaxPhysV", "MaxAccel", "KeyframeDist", "CsbcDecorrPx"}
+
+
+def load_tracker_cfg(cfg_path, warn_unknown=True):
     """
     解析集中式 Key : Value # Comment 設定檔，回傳參數字典。
+    對未知鍵名進行白名單檢核與拼字建議提示，防止靜默忽略導致實驗偏差。
     """
     cfg = {}
     if not cfg_path or not os.path.exists(cfg_path):
         return cfg
+    all_known = CANONICAL_CFG_KEYS | DLL_ONLY_CFG_KEYS
     with open(cfg_path, "r", encoding="utf-8") as f:
-        for raw_line in f:
+        for line_no, raw_line in enumerate(f, 1):
             line = raw_line.split("#", 1)[0].strip()
             if not line or ":" not in line:
                 continue
             k, v = [p.strip() for p in line.split(":", 1)]
             if not v:
                 continue
+            if warn_unknown and (k not in all_known):
+                close = difflib.get_close_matches(k, sorted(all_known), n=2, cutoff=0.6)
+                hint = f" (你是否是指: {', '.join(close)}?)" if close else ""
+                print(f"  [設定警告] {os.path.basename(cfg_path)}:{line_no} 未知設定鍵 {k!r}{hint}")
             if k == "ValidRegion":
                 parts = [int(p) for p in v.replace(",", " ").split()]
                 if len(parts) == 4:
                     cfg[k] = tuple(parts)
-            elif k in (
-                "RawShrinkBit", "FeatureBits", "FeatureShift", "CornerFlatBias",
-                "SearchRadius", "CoastDecayInterval", "CoastSharpThdQ8", "CoastExitCount",
-                "CsbcAdaptShift", "CsbcWarmupMin", "CsbcScanLagsPerFrame", "ZeroAnchorInitSamples",
-                "DeskEnterVarQ8", "DeskEnterMinQuadAct", "GlassEnterCoreE", "SurfaceDebounce",
-                "SupJtrMode", "SupJtrInThdQ8", "SupJtrOutThdQ8", "SupJtrInCount",
-                "HysterMode", "HysterStepThdQ8", "HysterDiagMinLenQ8",
-            ):
+            elif k in _INT_CFG_KEYS:
                 cfg[k] = int(v.split()[0])
-            elif k in ("MaxPhysV", "MaxAccel", "KeyframeDist", "CsbcDecorrPx"):
+            elif k in _BOOL_CFG_KEYS:
+                tok = v.split()[0].lower()
+                cfg[k] = tok in ("1", "true", "on", "yes")
+            elif k in _FLOAT_CFG_KEYS:
                 cfg[k] = float(v.split()[0])
             else:
                 cfg[k] = v.split()[0]
@@ -897,6 +935,7 @@ class FixedPointTracker:
                  subpixel_mode='parabolic_2d',
                  zero_mean_cov=True,
                  max_phys_v=4.0, max_accel=4.0, coast_decay_interval=0,
+                 max_coast_frames=0,
                  coast_sharp_thd_q8=0, coast_exit_cnt=1,
                  static_bias_table_q8=None,
                  ae_scalar_mode='none', bg_cal_level=None,
@@ -911,6 +950,7 @@ class FixedPointTracker:
                  sup_jtr_in_cnt=10, hyster_mode=0, hyster_step_thd_q8=32,
                  hyster_diag_min_len_q8=64,
                  subpel_clamp63=False, subpel_den_damp_q12=0, recenter_hill_climb=False,
+                 raw_shrink_bit=0,
                  raw_bits=None, roi_shape=None):
         self.r = int(search_radius)
         # subpixel_scale=32 -> subpel_bit=5
@@ -1016,6 +1056,8 @@ class FixedPointTracker:
         self.max_phys_v_q8 = int(round(max_phys_v * 256.0))
         self.max_accel_q8 = int(round(max_accel * 256.0))
         self.coast_decay_interval = int(coast_decay_interval)
+        self.max_coast_frames = max(0, int(max_coast_frames))
+        self.raw_shrink_bit = max(0, int(raw_shrink_bit))
 
         if self.static_bias_table_q8 is not None:
             kf_px = min(float(keyframe_dist), 2.0)
@@ -2306,6 +2348,8 @@ class FixedPointTracker:
                 self.desk_frames += 1
         if not self._bw_initialized:
             self._init_bitwidth_specs(raw_frame=raw_frame)
+        if self.raw_shrink_bit > 0:
+            raw_frame = np.asarray(raw_frame, dtype=np.int32) >> self.raw_shrink_bit
         ae_sum_frame = int(np.sum(raw_frame, dtype=np.int32))  # U(P_in+ceil(log2(W*H))) | exact AE_SUM (1x/frame)
         bg_shr4_frame = max(1, ae_sum_frame >> 4)              # U(P_in+ceil(log2(W*H))-4) | TRUNC >>4 (1x/frame)
         self._bw_record('ae_sum', ae_sum_frame)
@@ -2519,11 +2563,20 @@ class FixedPointTracker:
                 self.coast_recover_cnt = 0
 
             if is_coasting:
-                fdx_q8 = self.vx_q8
-                fdy_q8 = self.vy_q8
-                dx_q8 = self.last_dx_q8 + fdx_q8
-                dy_q8 = self.last_dy_q8 + fdy_q8
-                self._update_velocity_fixed(fdx_q8, fdy_q8, is_coasting=True)
+                if self.max_coast_frames > 0 and self.consec_coast >= self.max_coast_frames:
+                    self.vx_q8 = 0
+                    self.vy_q8 = 0
+                    fdx_q8 = 0
+                    fdy_q8 = 0
+                    dx_q8 = self.last_dx_q8
+                    dy_q8 = self.last_dy_q8
+                    self._update_velocity_fixed(0, 0, is_coasting=True)
+                else:
+                    fdx_q8 = self.vx_q8
+                    fdy_q8 = self.vy_q8
+                    dx_q8 = self.last_dx_q8 + fdx_q8
+                    dy_q8 = self.last_dy_q8 + fdy_q8
+                    self._update_velocity_fixed(fdx_q8, fdy_q8, is_coasting=True)
             else:
                 if u_idx == r and v_idx == r:
                     self.stats['center_hit_frames'] += 1

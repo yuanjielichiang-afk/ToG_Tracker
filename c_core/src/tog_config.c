@@ -67,6 +67,9 @@ void tog_config_set_defaults(TogConfig *cfg) {
     cfg->search_radius            = 1;
     cfg->subpixel_scale           = 32;
     cfg->subpixel_mode            = TOG_SUBPEL_PARABOLIC_2D_DECOMP;
+    cfg->subpel_clamp63           = false;
+    cfg->subpel_den_damp_q12      = 0;
+    cfg->recenter_hill_climb      = false;
     cfg->zero_mean_cov            = true;
     cfg->max_phys_v_q8            = 4 * 256;
     cfg->max_accel_q8             = 4 * 256;
@@ -193,6 +196,13 @@ bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
             else if (streq_ci(tok, "parabolic_2d_approx"))           cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_APPROX;
             else if (streq_ci(tok, "parabolic_1d_proj"))             cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_1D_PROJ;
             else if (streq_ci(tok, "optnavi_3x3"))                   cfg->subpixel_mode = TOG_SUBPEL_OPTNAVI_3X3;
+        } else if (strcmp(key, "SubpelClamp63") == 0) {
+            cfg->subpel_clamp63 = (atoi(tok) != 0 || streq_ci(tok, "true") || streq_ci(tok, "on"));
+        } else if (strcmp(key, "SubpelDenDampQ12") == 0) {
+            int d = atoi(tok);
+            cfg->subpel_den_damp_q12 = (d > 0) ? d : 0;
+        } else if (strcmp(key, "RecenterHillClimb") == 0) {
+            cfg->recenter_hill_climb = (atoi(tok) != 0 || streq_ci(tok, "true") || streq_ci(tok, "on"));
         } else if (strcmp(key, "ZeroMeanCov") == 0) {
             cfg->zero_mean_cov = (atoi(tok) != 0 || streq_ci(tok, "true"));
         } else if (strcmp(key, "MaxPhysV") == 0) {

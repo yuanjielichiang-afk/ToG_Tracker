@@ -186,7 +186,8 @@ static TogSubpelOut eval_parabolic_2d_decomp_max(const int64_t z[9], int q_bits,
     return out;
 }
 
-static TogSubpelOut eval_parabolic_2d_decomp(const int64_t z[9], int subpel_bit) {
+static TogSubpelOut eval_parabolic_2d_decomp(
+    const int64_t z[9], int subpel_bit, bool clamp_q6_63, int32_t den_damp_q12) {
     TogSubpelOut out = { 0, 0, false, 0, 0 };
     LinearSys2D sys;
     extract_linear_sys(z, &sys);
@@ -196,6 +197,10 @@ static TogSubpelOut eval_parabolic_2d_decomp(const int64_t z[9], int subpel_bit)
 
     int32_t x0_q6 = (sys.d_x > 0) ? tog_frac_div_sat1_round(sys.a1, sys.d_x, 6) : 0;
     int32_t y0_q6 = (sys.d_y > 0) ? tog_frac_div_sat1_round(sys.a2, sys.d_y, 6) : 0;
+    if (clamp_q6_63) {
+        x0_q6 = i32_clamp(x0_q6, -63, 63);
+        y0_q6 = i32_clamp(y0_q6, -63, 63);
+    }
 
     if (sys.d_x <= 0 || sys.d_y <= 0 || i64_abs(sys.a5) >= sys.d_x || i64_abs(sys.a5) >= sys.d_y) {
         out.dx_q = i32_clamp((int32_t)tog_sym_round_rshift(x0_q6, q_shift), -lim, lim);
@@ -206,9 +211,13 @@ static TogSubpelOut eval_parabolic_2d_decomp(const int64_t z[9], int subpel_bit)
 
     int32_t kx_q6 = tog_frac_div_sat1_round(sys.a5, sys.d_x, 6);
     int32_t ky_q6 = tog_frac_div_sat1_round(sys.a5, sys.d_y, 6);
+    if (clamp_q6_63) {
+        kx_q6 = i32_clamp(kx_q6, -63, 63);
+        ky_q6 = i32_clamp(ky_q6, -63, 63);
+    }
     int32_t nx_q12  = (x0_q6 << 6) + kx_q6 * y0_q6;
     int32_t ny_q12  = (y0_q6 << 6) + ky_q6 * x0_q6;
-    int32_t den_q12 = (1 << 12) - kx_q6 * ky_q6;
+    int32_t den_q12 = (1 << 12) - kx_q6 * ky_q6 + ((den_damp_q12 > 0) ? den_damp_q12 : 0);
 
     out.abs_det_or_den = i64_abs(den_q12);
     if (i64_abs(nx_q12) > 32767 || i64_abs(ny_q12) > 32767 || den_q12 <= 0 || den_q12 > 32767) {
@@ -296,12 +305,14 @@ static TogSubpelOut eval_optnavi_3x3(const int64_t z[9], int subpel_bit) {
     return out;
 }
 
-TogSubpelOut tog_subpel_eval(const int64_t z[9], TogSubpixelMode mode, int subpel_bit) {
+TogSubpelOut tog_subpel_eval_ex(
+    const int64_t z[9], TogSubpixelMode mode, int subpel_bit,
+    bool clamp_q6_63, int32_t den_damp_q12) {
     switch (mode) {
     case TOG_SUBPEL_OPTNAVI_3X3:               return eval_optnavi_3x3(z, subpel_bit);
     case TOG_SUBPEL_PARABOLIC_1D_PROJ:         return eval_parabolic_1d_proj(z, subpel_bit);
     case TOG_SUBPEL_PARABOLIC_2D_APPROX:       return eval_parabolic_2d_approx(z, subpel_bit);
-    case TOG_SUBPEL_PARABOLIC_2D_DECOMP:       return eval_parabolic_2d_decomp(z, subpel_bit);
+    case TOG_SUBPEL_PARABOLIC_2D_DECOMP:       return eval_parabolic_2d_decomp(z, subpel_bit, clamp_q6_63, den_damp_q12);
     case TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q6: return eval_parabolic_2d_decomp_max(z, 6, subpel_bit);
     case TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q7: return eval_parabolic_2d_decomp_max(z, 7, subpel_bit);
     case TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q8: return eval_parabolic_2d_decomp_max(z, 8, subpel_bit);
@@ -311,4 +322,8 @@ TogSubpelOut tog_subpel_eval(const int64_t z[9], TogSubpixelMode mode, int subpe
     case TOG_SUBPEL_PARABOLIC_2D:
     default:                                   return eval_parabolic_2d_clz(z, subpel_bit);
     }
+}
+
+TogSubpelOut tog_subpel_eval(const int64_t z[9], TogSubpixelMode mode, int subpel_bit) {
+    return tog_subpel_eval_ex(z, mode, subpel_bit, false, 0);
 }
