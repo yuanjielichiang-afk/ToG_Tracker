@@ -47,7 +47,9 @@ typedef enum {
     TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q8 = 7, /* decomp_max Q.8 (M=max(d_x,d_y)) */
     TOG_SUBPEL_PARABOLIC_2D_CLZ_S9        = 8, /* CLZ S9  (9x9 mul, det S20) */
     TOG_SUBPEL_PARABOLIC_2D_CLZ_S10       = 9, /* CLZ S10 (10x10 mul, det S22) */
-    TOG_SUBPEL_PARABOLIC_2D_CLZ_S11       = 10 /* CLZ S11 (11x11 mul, det S24) */
+    TOG_SUBPEL_PARABOLIC_2D_CLZ_S11       = 10,/* CLZ S11 (11x11 mul, det S24) */
+    TOG_SUBPEL_PARABOLIC_2D_CLZ_S7        = 11,/* CLZ S7  (6-cyc 0-mul shift-add / 7x7, det S16) */
+    TOG_SUBPEL_PARABOLIC_2D_CLZ_S8        = 12 /* CLZ S8  (8x8 mul / 7-cyc shift-add, det S18) */
 } TogSubpixelMode;
 
 typedef enum {

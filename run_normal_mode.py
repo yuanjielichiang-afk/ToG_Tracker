@@ -399,6 +399,7 @@ def main():
     parser.add_argument("--subpixel-mode", "--fixed-subpixel", dest="subpixel_mode", default="parabolic_2d",
                         choices=[
                             "parabolic_2d",
+                            "parabolic_2d_clz_s7", "parabolic_2d_clz_s8",
                             "parabolic_2d_clz_s9", "parabolic_2d_clz_s10", "parabolic_2d_clz_s11",
                             "parabolic_2d_decomp",
                             "parabolic_2d_decomp_max_q6", "parabolic_2d_decomp_max_q7", "parabolic_2d_decomp_max_q8",

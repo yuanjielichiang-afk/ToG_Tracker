@@ -213,6 +213,17 @@ def main():
             "SubpixelMode": "parabolic_2d_decomp", "CoastSharpThdQ8": 0, "OnlineCsbcMode": "off",
             "SurfaceMode": "manual",
         })
+        # Case 4b: 2602 box2_saddle3 (4b>>5) + CLZ S7 (0-mul S16) & CLZ S8 (S18)
+        all_ok &= run_case(exe_path, "2602_b2s3_4b5_CLZ_S7_LeoMP14", f_mp, {
+            "FpnMode": "none", "FilterType": "box2_saddle3", "FeatureBits": 4, "FeatureShift": 5,
+            "SubpixelMode": "parabolic_2d_clz_s7", "CoastSharpThdQ8": 0, "OnlineCsbcMode": "off",
+            "SurfaceMode": "manual",
+        })
+        all_ok &= run_case(exe_path, "2602_b2s3_4b5_CLZ_S8_LeoMP14", f_mp, {
+            "FpnMode": "none", "FilterType": "box2_saddle3", "FeatureBits": 4, "FeatureShift": 5,
+            "SubpixelMode": "parabolic_2d_clz_s8", "CoastSharpThdQ8": 0, "OnlineCsbcMode": "off",
+            "SurfaceMode": "manual",
+        })
         # Case 5: Stage D Auto Surface Switch (Glass -> MousePad -> Glass synthetic concat on 36x36)
         if os.path.exists(glass_1ips):
             f_mp36 = f_mp[:400, 2:38, 2:38]

@@ -66,7 +66,7 @@ void tog_config_set_defaults(TogConfig *cfg) {
 
     cfg->search_radius            = 1;
     cfg->subpixel_scale           = 32;
-    cfg->subpixel_mode            = TOG_SUBPEL_PARABOLIC_2D_DECOMP;
+    cfg->subpixel_mode            = TOG_SUBPEL_PARABOLIC_2D_CLZ_S9;
     cfg->subpel_clamp63           = false;
     cfg->subpel_den_damp_q12      = 0;
     cfg->recenter_hill_climb      = false;
@@ -190,6 +190,8 @@ bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
             else if (streq_ci(tok, "parabolic_2d_decomp_max_q6"))    cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q6;
             else if (streq_ci(tok, "parabolic_2d_decomp_max_q7"))    cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q7;
             else if (streq_ci(tok, "parabolic_2d_decomp_max_q8"))    cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q8;
+            else if (streq_ci(tok, "parabolic_2d_clz_s7"))           cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_CLZ_S7;
+            else if (streq_ci(tok, "parabolic_2d_clz_s8"))           cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_CLZ_S8;
             else if (streq_ci(tok, "parabolic_2d_clz_s9"))           cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_CLZ_S9;
             else if (streq_ci(tok, "parabolic_2d_clz_s10"))          cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_CLZ_S10;
             else if (streq_ci(tok, "parabolic_2d_clz_s11"))          cfg->subpixel_mode = TOG_SUBPEL_PARABOLIC_2D_CLZ_S11;

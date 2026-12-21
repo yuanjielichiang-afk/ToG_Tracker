@@ -59,6 +59,10 @@
 #define DEN_DAMP_Q12 0
 #endif
 
+#ifndef SUBPEL_CLZ_USE_SHIFT_ADD
+#define SUBPEL_CLZ_USE_SHIFT_ADD 0
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -124,7 +128,9 @@ SubpelResult subpel_parabolic_2d_decomp_max_fixed(const int64_t z[9], int q_bits
 
 /*
  * Full 2D Parameterized CLZ: Dynamic Shift to S(mag_bits+1) + Cramer's Rule.
- *   - Supports mag_bits in {8, 9, 10, 12}:
+ *   - Supports mag_bits in {6, 7, 8, 9, 10, 12}:
+ *       mag_bits=6  -> CLZ S7  ([-63,  +63],  6-cyc shift-add 0-mul / 7x7, det S16, num S15)
+ *       mag_bits=7  -> CLZ S8  ([-127, +127], 8x8 mul / 7-cyc shift-add,     det S18, num S17)
  *       mag_bits=8  -> CLZ S9  ([-255, +255],   9x9 mul,   det S20, num S19)
  *       mag_bits=9  -> CLZ S10 ([-511, +511],  10x10 mul,  det S22, num S21)
  *       mag_bits=10 -> CLZ S11 ([-1023,+1023], 11x11 mul,  det S24, num S23)

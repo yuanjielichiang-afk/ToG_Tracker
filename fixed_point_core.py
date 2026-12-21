@@ -528,19 +528,39 @@ def compute_squal_lap_var_q8(feat_int, return_ovf=False):
     return (val, ovf) if return_ovf else val
 
 
+def mul_shift_add_signed(a, b, mag_bits=6):
+    """
+    0 硬體乘法器逐位元移位加法乘法器 (供 CLZ S7/S8 硬體驗證，mag_bits 週期):
+      - 對任意有號數 a, b (|b| < 2^mag_bits)，數學與位元結果 100% 等價於 a * b。
+    """
+    va = int(a)
+    vb = int(b)
+    if va == 0 or vb == 0:
+        return 0
+    neg = (vb < 0)
+    ub = -vb if neg else vb
+    acc = 0
+    for bit in range(int(mag_bits)):
+        if (ub >> bit) & 1:
+            acc += (va << bit)
+    return -acc if neg else acc
+
+
 def subpel_parabolic_2d_fixed(patch_int, subpel_bit=5, return_meta=False, bw_out=None, clz_mag_bits=12):
     """
     全整數 2D 橢圓拋物面最小平方法次像素峰值求解 (0 通用除法器, CLZ 動態正規化 -> Cramer's Rule -> frac_div_sat1_round):
       數學公式對應 (浮點最小平方法係數全部同乘 12 免除 /6 與 /4)：
         - a1..a4 原為 /6 -> *2；a5 原為 /4 -> *3；駐點方程 2*a3*x + a5*y = -a1, a5*x + 2*a4*y = -a2
         - 對應線性係數 d_x = -2*a3_fixed, d_y = -2*a4_fixed，故 det = 4*a3*a4 - a5^2
-      位寬規格 (輸入 patch_int 為 P-bit 有號數，支援 clz_mag_bits ∈ {8, 9, 10, 12})：
+      位寬規格 (輸入 patch_int 為 P-bit 有號數，支援 clz_mag_bits ∈ {6, 7, 8, 9, 10, 12})：
         - 原始係數最壞位寬: a1/a2/a5 為 S(P+4), a3/a4 為 S(P+5) (d_x/d_y 為 S(P+6))
         - 經 CLZ 動態右移 sh = max(0, bit_length(m) - clz_mag_bits) 壓進 S(clz_mag_bits+1):
-            clz_mag_bits=8  -> CLZ S9  ([-255, +255],   9x9 乘, det S20, num S19)
-            clz_mag_bits=9  -> CLZ S10 ([-511, +511],  10x10 乘, det S22, num S21)
-            clz_mag_bits=10 -> CLZ S11 ([-1023,+1023], 11x11 乘, det S24, num S23)
-            clz_mag_bits=12 -> CLZ S13 ([-4095,+4095], 13x13 乘, det S28, num S27) [預設]
+            clz_mag_bits=6  -> CLZ S7  ([-63,  +63],  6-cycle shift-add 0-mul / 7x7, det S16, num S15)
+            clz_mag_bits=7  -> CLZ S8  ([-127, +127], 8x8 乘 / 7-cyc shift-add,     det S18, num S17)
+            clz_mag_bits=8  -> CLZ S9  ([-255, +255],  9x9 乘, det S20, num S19)
+            clz_mag_bits=9  -> CLZ S10 ([-511, +511], 10x10 乘, det S22, num S21)
+            clz_mag_bits=10 -> CLZ S11 ([-1023,+1023],11x11 乘, det S24, num S23)
+            clz_mag_bits=12 -> CLZ S13 ([-4095,+4095],13x13 乘, det S28, num S27) [預設]
         - 最終輸出: Q.5 ([-16, +16] = S6: 1s+0i+5f，單位 1/32 px)
     回傳:
       return_meta=False: (dx_q, dy_q, used_fallback_1d)
@@ -1234,6 +1254,10 @@ class FixedPointTracker:
             det_bits, det_formula = 22, "S22 (CLZ S10)"
         elif sm == 'parabolic_2d_clz_s9':
             det_bits, det_formula = 20, "S20 (CLZ S9)"
+        elif sm == 'parabolic_2d_clz_s8':
+            det_bits, det_formula = 18, "S18 (CLZ S8)"
+        elif sm == 'parabolic_2d_clz_s7':
+            det_bits, det_formula = 16, "S16 (CLZ S7 0-mul)"
         elif sm == 'parabolic_2d_decomp_max_q8':
             det_bits, det_formula = 19, "S19 (decomp_max Q.8)"
         elif sm == 'parabolic_2d_decomp_max_q7':
@@ -1692,8 +1716,15 @@ class FixedPointTracker:
                 self.fp_stats['overflow_count'] += ovf
             if fb1d:
                 self.fp_stats['subpel_fallback_1d_count'] += 1
-        elif self.subpixel_mode in ('parabolic_2d_clz_s9', 'parabolic_2d_clz_s10', 'parabolic_2d_clz_s11'):
-            mb = 8 if self.subpixel_mode.endswith('_s9') else (9 if self.subpixel_mode.endswith('_s10') else 10)
+        elif self.subpixel_mode in ('parabolic_2d_clz_s7', 'parabolic_2d_clz_s8', 'parabolic_2d_clz_s9', 'parabolic_2d_clz_s10', 'parabolic_2d_clz_s11'):
+            clz_mb_map = {
+                'parabolic_2d_clz_s7': 6,
+                'parabolic_2d_clz_s8': 7,
+                'parabolic_2d_clz_s9': 8,
+                'parabolic_2d_clz_s10': 9,
+                'parabolic_2d_clz_s11': 10,
+            }
+            mb = clz_mb_map[self.subpixel_mode]
             dx_q, dy_q, fb1d, abs_det, ovf = subpel_parabolic_2d_fixed(
                 patch_int, subpel_bit=self.subpel_bit, return_meta=True, bw_out=bw, clz_mag_bits=mb
             )

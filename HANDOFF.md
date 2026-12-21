@@ -5,10 +5,11 @@
 ---
 
 ## 1. 目前階段與最新 Git Commit
-- **當前進度**：**Release v1 完成（CLI ↔ `.cfg` ↔ C99 1:1 權威名稱對齊、未知鍵拼字警告、顯式濾波器防 mousepad 覆寫、雙端 `RawShrinkBit` / `MaxCoastFrames` / `SubpelClamp63` / `SubpelDenDampQ12` / `RecenterHillClimb` 補齊，11,000 幀 Bit-True `0` 差異、`Overflow = 0`）**；正依序推進五階段演進計畫（`v1` 已完成 → 下一版 `v2`）。
-- **基準 Commit**：本版提交將建立 `v1` 里程碑於 `origin/main`（詳見 [v1_cli_cfg_report.md](reports/v1_cli_cfg_latest/v1_cli_cfg_report.md)）。
+- **當前進度**：**Release v2 完成（次像素 `CLZ S7 0-mul / S8 / S9` 極致化簡 + `handoff_2602` 2,500 筆向量 `/W4 /WX` `0` 差異 + 15,000 幀 `c_core` Bit-True `0` 差異 + `15_NG / 16_NG / 17_NG` 全 `@Certain Angle` 與玻璃回歸共 63 組全程 `Overflow = 0`，`c_core` 預設次像素升級為 `CLZ S9`）**；正依序推進五階段演進計畫（`v1: 7803f35` → `v2` 已完成 → 下一版 `v3`）。
+- **基準 Commit**：本版提交將建立 `v2` 里程碑於 `origin/main`（詳見 [v2_subpel_report.md](reports/v2_subpel_latest/v2_subpel_report.md) 與 [v1_cli_cfg_report.md](reports/v1_cli_cfg_latest/v1_cli_cfg_report.md)）。
 - **核心交付檔案**：
-  - [`test_cli_cfg_alignment.py`](test_cli_cfg_alignment.py) 與 [`reports/v1_cli_cfg_latest/v1_cli_cfg_report.md`](reports/v1_cli_cfg_latest/v1_cli_cfg_report.md)：`v1` CLI/cfg/C99 1:1 對齊驗證測試與報告。
+  - [`run_v2_subpel_simplification.py`](run_v2_subpel_simplification.py) 與 [`reports/v2_subpel_latest/v2_subpel_report.md`](reports/v2_subpel_latest/v2_subpel_report.md)：`v2` `CLZ S7/S8/S9/S10/S13` vs `decomp_max` 63 組消融腳本、圖表與報告。
+  - [`test_cli_cfg_alignment.py`](test_cli_cfg_alignment.py) 與 [`reports/v1_cli_cfg_latest/v1_cli_cfg_report.md`](reports/v1_cli_cfg_latest/v1_cli_cfg_report.md)：`v1` CLI/cfg/C99 1:1 對齊驗證測試與報告（Commit `7803f35`）。
   - [`c_core/`](c_core/) 與 [`c_core/standalone_dll/`](c_core/standalone_dll/)：**100% 獨立零依賴標準 C99 定點核心與方案 B 獨立 `libnavi.dll`**（`tog_ae.c` 自研硬體 AE/AG 回呼、`tog_lift.c` 抬鼠與超暗 CSBC 防汙染保護、`tog_opm_exports.c` 完整 37 個純 C ABI 匯出 + 選配 `TogDiagLog` 實機診斷探針；產出僅 **69 KB**、0 OpenCV、0 `C:\git` 相依）。
   - [`build_tog_dll.bat`](build_tog_dll.bat)：一鍵建置與雙驗證腳本（編譯 `tog_core` + 69 KB 獨立 `libnavi.dll` → 跑 11,000 幀 Bit-True 0 差異驗證 + `verify_standalone_dll.py` 模擬 Mouse App 測試 → 打包 `dist_dll\plan_b_standalone\` 與選配 `dist_dll\plan_a_legacy_hook\`）。
   - [`cfg/optmouse_tog_sample.cfg`](cfg/optmouse_tog_sample.cfg)：實機 Mouse App / `optmouse-test.exe` 設定範本（`OptmouseMode : tog` + `TogConfigFile : tog_tracker.cfg`，已補齊舊版 `AlignMarginOutUB/LB` 啟動檢核參數）。
@@ -155,6 +156,6 @@
 ---
 
 ## 5. 下一步行動清單（Next Steps）
-1. **推進 Release v2（次像素 `2d_parabolic` 極致化簡與全特定角度驗證）**：
-   - 於 [`fixed_point_core.py`](fixed_point_core.py)、[`handoff_2602/`](handoff_2602/) 與 [`c_core/`](c_core/) 實作 **`CLZ S7 / S8`（`det S16/S18`、6-cycle 0 硬體乘法器移位加展開）**，並於全部 `@Certain Angle` 資料集（`15_NG / 16_NG / 17_NG`）+ 玻璃回歸集完成 Pareto 實測與 Git 推送。
-2. **後續依序推進 `v3`（新一代各向同性強化微塵通用 Filter）→ `v4`（CSBC 迷你/零 Anchor 生命週期建表 + 非 CSBC 替代方案）→ `v5`（Power Saving + 全場景 Skating + 總回歸套件）**。
+1. **推進 Release v3（新一代各向同性微塵強化通用 Filter 研發、雙戰場消融與 C99 同步）**：
+   - 於 [`fixed_point_core.py`](fixed_point_core.py)、[`tracker_core.py`](tracker_core.py)、[`run_normal_mode.py`](run_normal_mode.py) 與 [`c_core/`](c_core/) 實作 **`bandpass3x7_r0`、`box2_lap4`、`box2_lap8`、`dog5x5_zn`、`wide_dog5x5`** 等 0 乘法器核，並於 5 組方波資料集與 7 組玻璃資料集同場 PK `(b2+sad3)+(2d_parabolic)` 與 `bp3x7`。
+2. **後續依序推進 `v4`（CSBC 迷你/零 Anchor 生命週期建表 + 非 CSBC 替代方案）→ `v5`（Power Saving + 全場景 Skating + 總回歸套件）**。

@@ -10,7 +10,7 @@
  *   - subpel_parabolic_2d_approx_fixed (CLAMP_Q6_63=0 or 1)
  *   - subpel_parabolic_2d_approx_s7_fixed
  *   - subpel_parabolic_2d_decomp_max_fixed (q_bits = 6 / 7 / 8)
- *   - subpel_parabolic_2d_clz_nbits_fixed (mag_bits = 8 / 9 / 10 / 12 -> S9/S10/S11/S13)
+ *   - subpel_parabolic_2d_clz_nbits_fixed (mag_bits = 6 / 7 / 8 / 9 / 10 / 12 -> S7..S13)
  *   - subpel_parabolic_2d_clz_fixed (ABI wrapper -> S13)
  *
  * Build examples:
@@ -66,6 +66,8 @@ int main(int argc, char **argv) {
         int cs9_dx, cs9_dy, cs9_fb;
         int cs10_dx, cs10_dy, cs10_fb;
         int cs11_dx, cs11_dy, cs11_fb;
+        int cs7_dx, cs7_dy, cs7_fb;
+        int cs8_dx, cs8_dy, cs8_fb;
 
         int n = sscanf(
             line,
@@ -74,7 +76,8 @@ int main(int argc, char **argv) {
             "%lld,%lld,%lld,%lld,%lld,"
             "%d,%d,%d,%d,"
             "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
-            "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+            "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,"
+            "%d,%d,%d,%d,%d,%d",
             &id, ctype,
             &z_ll[0], &z_ll[1], &z_ll[2],
             &z_ll[3], &z_ll[4], &z_ll[5],
@@ -93,9 +96,11 @@ int main(int argc, char **argv) {
             &dm8_dx, &dm8_dy, &dm8_fb,
             &cs9_dx, &cs9_dy, &cs9_fb,
             &cs10_dx, &cs10_dy, &cs10_fb,
-            &cs11_dx, &cs11_dy, &cs11_fb
+            &cs11_dx, &cs11_dy, &cs11_fb,
+            &cs7_dx, &cs7_dy, &cs7_fb,
+            &cs8_dx, &cs8_dy, &cs8_fb
         );
-        if (n != 59) {
+        if (n != 65) {
             fprintf(stderr, "[ERROR] Malformed row at line %d (parsed %d fields)\n", total + 2, n);
             fclose(fp);
             return 2;
@@ -118,6 +123,8 @@ int main(int argc, char **argv) {
         SubpelResult rdm6 = subpel_parabolic_2d_decomp_max_fixed(z, 6, 5);
         SubpelResult rdm7 = subpel_parabolic_2d_decomp_max_fixed(z, 7, 5);
         SubpelResult rdm8 = subpel_parabolic_2d_decomp_max_fixed(z, 8, 5);
+        SubpelResult rcs7  = subpel_parabolic_2d_clz_nbits_fixed(z, 6, 5);
+        SubpelResult rcs8  = subpel_parabolic_2d_clz_nbits_fixed(z, 7, 5);
         SubpelResult rcs9  = subpel_parabolic_2d_clz_nbits_fixed(z, 8, 5);
         SubpelResult rcs10 = subpel_parabolic_2d_clz_nbits_fixed(z, 9, 5);
         SubpelResult rcs11 = subpel_parabolic_2d_clz_nbits_fixed(z, 10, 5);
@@ -148,7 +155,9 @@ int main(int argc, char **argv) {
             (rdm8.dx_q == dm8_dx && rdm8.dy_q == dm8_dy && (int)rdm8.used_fallback_1d == dm8_fb) &&
             (rcs9.dx_q == cs9_dx && rcs9.dy_q == cs9_dy && (int)rcs9.used_fallback_1d == cs9_fb) &&
             (rcs10.dx_q == cs10_dx && rcs10.dy_q == cs10_dy && (int)rcs10.used_fallback_1d == cs10_fb) &&
-            (rcs11.dx_q == cs11_dx && rcs11.dy_q == cs11_dy && (int)rcs11.used_fallback_1d == cs11_fb);
+            (rcs11.dx_q == cs11_dx && rcs11.dy_q == cs11_dy && (int)rcs11.used_fallback_1d == cs11_fb) &&
+            (rcs7.dx_q == cs7_dx && rcs7.dy_q == cs7_dy && (int)rcs7.used_fallback_1d == cs7_fb) &&
+            (rcs8.dx_q == cs8_dx && rcs8.dy_q == cs8_dy && (int)rcs8.used_fallback_1d == cs8_fb);
 
         if (strstr(ctype, "aniso") != NULL) {
             aniso_cnt++;
@@ -170,8 +179,8 @@ int main(int argc, char **argv) {
     }
 
     fclose(fp);
-    printf("[C99 VERIFY | CLAMP_Q6_63=%d DEN_DAMP_Q12=%d] Checked %d vectors (aniso=%d) -> Mismatches = %d (%s)\n",
-           CLAMP_Q6_63, DEN_DAMP_Q12, total, aniso_cnt, mismatches,
+    printf("[C99 VERIFY | CLAMP_Q6_63=%d DEN_DAMP_Q12=%d SHIFT_ADD=%d] Checked %d vectors (aniso=%d) -> Mismatches = %d (%s)\n",
+           CLAMP_Q6_63, DEN_DAMP_Q12, SUBPEL_CLZ_USE_SHIFT_ADD, total, aniso_cnt, mismatches,
            (mismatches == 0) ? "100% BIT-EXACT PASS" : "FAIL");
     return (mismatches == 0) ? 0 : 1;
 }

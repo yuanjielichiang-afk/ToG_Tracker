@@ -316,6 +316,8 @@ TogSubpelOut tog_subpel_eval_ex(
     case TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q6: return eval_parabolic_2d_decomp_max(z, 6, subpel_bit);
     case TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q7: return eval_parabolic_2d_decomp_max(z, 7, subpel_bit);
     case TOG_SUBPEL_PARABOLIC_2D_DECOMP_MAX_Q8: return eval_parabolic_2d_decomp_max(z, 8, subpel_bit);
+    case TOG_SUBPEL_PARABOLIC_2D_CLZ_S7:       return eval_parabolic_2d_clz_nbits(z, 6, subpel_bit);
+    case TOG_SUBPEL_PARABOLIC_2D_CLZ_S8:       return eval_parabolic_2d_clz_nbits(z, 7, subpel_bit);
     case TOG_SUBPEL_PARABOLIC_2D_CLZ_S9:       return eval_parabolic_2d_clz_nbits(z, 8, subpel_bit);
     case TOG_SUBPEL_PARABOLIC_2D_CLZ_S10:      return eval_parabolic_2d_clz_nbits(z, 9, subpel_bit);
     case TOG_SUBPEL_PARABOLIC_2D_CLZ_S11:      return eval_parabolic_2d_clz_nbits(z, 10, subpel_bit);

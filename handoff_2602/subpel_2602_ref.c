@@ -286,6 +286,24 @@ SubpelResult subpel_parabolic_2d_decomp_max_fixed(const int64_t z[9], int q_bits
     return res;
 }
 
+static inline int64_t clz_mul_s(int64_t a, int64_t b, int mag_bits) {
+#if SUBPEL_CLZ_USE_SHIFT_ADD
+    if (a == 0 || b == 0) return 0;
+    bool neg = (b < 0);
+    uint64_t ub = (uint64_t)(neg ? -b : b);
+    int64_t acc = 0;
+    for (int bit = 0; bit < mag_bits; ++bit) {
+        if ((ub >> (unsigned)bit) & 1U) {
+            acc += (a << bit);
+        }
+    }
+    return neg ? -acc : acc;
+#else
+    (void)mag_bits;
+    return a * b;
+#endif
+}
+
 SubpelResult subpel_parabolic_2d_clz_nbits_fixed(const int64_t z[9], int mag_bits, int subpel_bit) {
     int64_t a1 = 2 * ((z[2] - z[0]) + (z[5] - z[3]) + (z[8] - z[6]));  /* S(P+4) */
     int64_t a2 = 2 * ((z[6] - z[0]) + (z[7] - z[1]) + (z[8] - z[2]));  /* S(P+4) */
@@ -318,7 +336,7 @@ SubpelResult subpel_parabolic_2d_clz_nbits_fixed(const int64_t z[9], int mag_bit
         a5 = i64_clamp(sym_round_rshift(a5, sh), -max_mag, max_mag);  /* S(mag_bits+1) */
     }
 
-    int64_t det = 4 * a3 * a4 - a5 * a5;  /* S(2*mag_bits+4) | (mag_bits+1)x(mag_bits+1) mul */
+    int64_t det = 4 * clz_mul_s(a3, a4, mag_bits) - clz_mul_s(a5, a5, mag_bits);  /* S(2*mag_bits+4) */
     int32_t lim = ((int32_t)1) << (subpel_bit - 1);
 
     SubpelResult res;
@@ -329,8 +347,8 @@ SubpelResult subpel_parabolic_2d_clz_nbits_fixed(const int64_t z[9], int mag_bit
         return res;
     }
 
-    int64_t num_x = -2 * a4 * a1 + a5 * a2;  /* S(2*mag_bits+3) */
-    int64_t num_y = -2 * a3 * a2 + a5 * a1;  /* S(2*mag_bits+3) */
+    int64_t num_x = -2 * clz_mul_s(a4, a1, mag_bits) + clz_mul_s(a5, a2, mag_bits);  /* S(2*mag_bits+3) */
+    int64_t num_y = -2 * clz_mul_s(a3, a2, mag_bits) + clz_mul_s(a5, a1, mag_bits);  /* S(2*mag_bits+3) */
     res.dx_q = i32_clamp(frac_div_sat1_round(num_x, det, subpel_bit), -lim, lim);  /* S6 (1s+0i+5f) */
     res.dy_q = i32_clamp(frac_div_sat1_round(num_y, det, subpel_bit), -lim, lim);  /* S6 (1s+0i+5f) */
     res.used_fallback_1d = false;
