@@ -408,9 +408,13 @@ def main():
                             "parabolic_2d_decomp",
                             "parabolic_2d_decomp_max_q6", "parabolic_2d_decomp_max_q7", "parabolic_2d_decomp_max_q8",
                             "parabolic_2d_approx", "parabolic_2d_approx_s7",
+                            "parabolic_2d_force", "parabolic_2d_zero",
+                            "parabolic_2d_decomp_guard_m", "parabolic_2d_approx_guard_m",
                             "parabolic_1d_proj", "optnavi_3x3",
                         ],
                         help="[SubpixelMode] 定點數無除法次像素演算法")
+    parser.add_argument("--clz-mag-bits", type=int, default=12, choices=[6, 7, 8, 9, 10, 12],
+                        help="[實驗] parabolic_2d_force / parabolic_2d_zero 之 CLZ 正規化位數 (預設 12=S13, 8=S9)")
     parser.add_argument("--subpel-clamp63", action="store_true", default=False,
                         help="[SubpelClamp63] 於 parabolic_2d_decomp 啟用 x0/y0/kx/ky ±63 飽和夾限")
     parser.add_argument("--subpel-den-damp-q12", "--subpel-den-damp", dest="subpel_den_damp_q12", type=int, default=0,
@@ -861,6 +865,7 @@ def main():
             hyster_diag_min_len_q8=args.hyster_diag_min_len_q8,
             subpel_clamp63=args.subpel_clamp63,
             subpel_den_damp_q12=args.subpel_den_damp_q12,
+            clz_mag_bits=args.clz_mag_bits,
             recenter_hill_climb=args.recenter_hill_climb,
             raw_shrink_bit=args.raw_shrink_bit,
             landing_pred_mode=args.landing_pred_mode,
@@ -974,6 +979,7 @@ def main():
                 f"max_filt_acc={fp_stats['max_filter_acc']}, max_corr_acc={fp_stats['max_corr_acc']}, "
                 f"max_subpel_det={fp_stats['max_subpel_det']}, max_corr_evals={fp_stats['max_corr_evals_per_frame']}, "
                 f"fb1d={fp_stats['subpel_fallback_1d_count']}, "
+                f"zeroed={fp_stats['subpel_zeroed_count']}, guard_trig={fp_stats['subpel_guard_trig_count']}, "
                 f"ae_scalar={fp_stats['ae_scalar_mode']}, csbc_online={fp_stats['online_csbc_mode']}, state={fp_stats['csbc_state']}, "
                 f"csbc_upd={fp_stats['csbc_updates']}, csbc_rej={fp_stats['csbc_rejected']}, warm_frame={fp_stats['csbc_warmup_done_frame']}, "
                 f"ae_scale_q8=[{fp_stats['ae_scale_min_q8']},{fp_stats['ae_scale_max_q8']}], "
@@ -1203,7 +1209,8 @@ def main():
     print(f"  Stage A 預測統計  : PP中心命中={diag['pp_center_hit_pct']:.1f}%, 觸邊={diag['border_hit_pct']:.1f}% (重取樣={diag['recenter_frames']}), TL滑行={diag['coast_ratio_pct']:.1f}%, Ref換幀={diag['keyframe_updates']}, 突波鉗位={diag['spike_clamped_frames']}")
     print(f"  相關搜尋估算算力  : r={search_radius} ({search_candidates} 點), CorrMAC ~ {corr_macs_per_frame}/frame")
     if fp_stats is not None:
-        print(f"  Stage B 定點統計  : {fp_stats['feature_bits']}b>>{fp_stats['feature_shift']} | Overflow={fp_stats['overflow_count']} | Sat={fp_stats['feature_sat_rate_pct']:.4f}% | MaxFiltAcc={fp_stats['max_filter_acc']} | MaxCorrAcc={fp_stats['max_corr_acc']} | MaxDet={fp_stats['max_subpel_det']} | MaxCorrEvals={fp_stats['max_corr_evals_per_frame']} | FB1D={fp_stats['subpel_fallback_1d_count']}")
+        extra_sp = f" | Zeroed={fp_stats['subpel_zeroed_count']} | GuardTrig={fp_stats['subpel_guard_trig_count']}" if (fp_stats['subpel_zeroed_count'] or fp_stats['subpel_guard_trig_count'] or fp_stats['subpixel_mode'] in ('parabolic_2d_force', 'parabolic_2d_zero')) else ""
+        print(f"  Stage B 定點統計  : {fp_stats['feature_bits']}b>>{fp_stats['feature_shift']} | Overflow={fp_stats['overflow_count']} | Sat={fp_stats['feature_sat_rate_pct']:.4f}% | MaxFiltAcc={fp_stats['max_filter_acc']} | MaxCorrAcc={fp_stats['max_corr_acc']} | MaxDet={fp_stats['max_subpel_det']} | MaxCorrEvals={fp_stats['max_corr_evals_per_frame']} | FB1D={fp_stats['subpel_fallback_1d_count']}{extra_sp}")
         print(f"  Stage C 自適應統計: AE={fp_stats['ae_scalar_mode']} scale=[{fp_stats['ae_scale_min_q8']}..{fp_stats['ae_scale_max_q8']}]/256 | CSBC={fp_stats['online_csbc_mode']} ({fp_stats['csbc_state']}) upd={fp_stats['csbc_updates']} rej={fp_stats['csbc_rejected']} warm={fp_stats['csbc_warmup_done_frame']} B00={fp_stats['final_bs00_q8']}")
         print(f"  Stage D 雙路徑統計: mode={fp_stats['surface_mode']}, active={fp_stats['active_surface']}, switches={fp_stats['surface_switches']}, glass_frames={fp_stats['glass_frames']}, desk_frames={fp_stats['desk_frames']}")
         print(f"  Coast Sharp防呆統計: sharp_thd={fp_stats['coast_sharp_thd_q8']}, exit_cnt={fp_stats['coast_exit_cnt']}, sharp_rej={fp_stats['coast_sharp_rejects']}, exit_hold={fp_stats['coast_exit_holds']}")

@@ -32,7 +32,7 @@
      ```
 - **核心交付檔案總覽**：
   - [`c_core/`](c_core/) 與 [`c_core/standalone_dll/`](c_core/standalone_dll/)：100% 獨立零相依 C99 定點核心與 37 匯出 ABI `libnavi.dll`（含 `tog_power.h/.c` Multi-Stage `Run0..3`＋`CSBC 1-pt` 喚醒、`tog_landing.c` 與 `tog_tracker.c` 全場景 Desk/Glass 空中重捕獲）。
-  - [`fixed_point_core.py`](fixed_point_core.py) & [`run_normal_mode.py`](run_normal_mode.py) & [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：`46` 個 `CANONICAL_CFG_KEYS`（含 5 個 `Landing*` 鍵）＋ `9` 個 `DLL_ONLY_CFG_KEYS`，100% 同步 C99 `FixedPointLandingAcq`。
+  - [`fixed_point_core.py`](fixed_point_core.py) & [`run_normal_mode.py`](run_normal_mode.py) & [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：`46` 個 `CANONICAL_CFG_KEYS`（含 5 個 `Landing*` 鍵）＋ `9` 個 `DLL_ONLY_CFG_KEYS`，100% 同步 C99 `FixedPointLandingAcq`；另含 4 個 Python 端實驗用次像素退避消融模式（`parabolic_2d_force`、`parabolic_2d_zero`、`parabolic_2d_decomp_guard_m`、`parabolic_2d_approx_guard_m`）與 `--clz-mag-bits`。
   - [`handoff_2602/`](handoff_2602/) & [`export_rtl_vectors.py`](export_rtl_vectors.py)：2602 2D 次像素 2,500 筆向量 C99 交接包與全管線 RTL Testbench `.hex` 匯出工具。
   - [`run_regression_suite.py`](run_regression_suite.py)：涵蓋 `v1..v5` 五大端到端測試閘門。
 
@@ -63,6 +63,10 @@
 - **v5 Part B 全場景 Skating（合成 Desk/Glass + 實拍 `C:\Data\Skating_Test` 21 檔 / 202 段）**：
   - **真實 Leo `Skating_Test`**：`off` `Hit@+25 = 135/202 (66.8%), DirOK = 83.2%` → **`proj1d / pyramid` `193/202 (95.5%), DirOK = 202/202 (100.0%), Fuse = 24, AvgUs = 16.6/16.9, Ovf = 0`**（其中 `AEOFF` 達 **`94/94 = 100%`**）。
   - **合成 Desk & Glass CSBC**：`Desk Lift-Land (8,-5)` `pyramid` `2f, VelRMSE=0.012 px/f`；`Desk Mid-Flight Reversal (7,4)` `proj1d/pyramid` `reacq=2, 2f, VelRMSE=0.005 px/f`；`Glass CSBC Lift-Land (4,-2)` `proj1d` `3f, VelRMSE=0.000, DispErr=17.89 px`（`off=332.90 px`）；`Glass CSBC Mid-Flight Reversal (3,2)` `proj1d` `reacq=1, 2f, VelRMSE=0.000, DispErr=17.39 px`（`off=356.88 px`）。
+- **2D Parabolic 退避機制與 `guard_M` 消融實驗（Python 端，不改 C99 / 預設值，`15/16/17_NG`, `box2_saddle3 4b>>5`, `fpn=none`, 全數 `Overflow = 0`）**：
+  - `parabolic_2d_force` / `parabolic_2d_zero`（`CLZ S13` 取消 1D 退避）：三檔共 240,000 幀 `GuardTrig = 0 / Zeroed = 0 / FB1D = 0`，與 `parabolic_2d` 逐位元一致（`perp_RMSE = 0.0420 / 0.0265 / 0.0268 px`, `rev_glitch = 5,546 / 6,370 / 5,717`）。
+  - `parabolic_2d_decomp_guard_m`：`FB1D` 由 `17,612 / 17,586 / 16,740` 歸 `0`，`perp_RMSE` 由 `0.2044 / 0.1905 / 0.1559` 降至 `0.0383 / 0.0285 / 0.0335 px`，但 `rev_glitch` 仍達 `15,111 / 15,764 / 13,511`（遠高於 `parabolic_2d`）。
+  - `parabolic_2d_approx_guard_m`：`FB1D` 由 `16,578 / 17,610 / 16,272` 歸 `0`，`perp_RMSE` 降至 `0.0468 / 0.0348 / 0.0390 px`，惟 `perp_ptp` 擴大至 `0.2765~0.2994 px` 且 `17_NG` `rev_glitch` 升至 `14,861`。
 
 ---
 

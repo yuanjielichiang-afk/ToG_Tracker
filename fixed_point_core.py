@@ -1479,6 +1479,237 @@ def subpel_parabolic_2d_decomp_max_fixed(patch_int, q_bits=8, subpel_bit=5, retu
     return dx_q, dy_q, False
 
 
+def subpel_parabolic_2d_force_fixed(patch_int, subpel_bit=5, return_meta=False, bw_out=None, clz_mag_bits=12):
+    """
+    實驗模式 1: 強制 2D Parabolic (取消凹向/鞍點退回 1D 保護，其餘與 subpel_parabolic_2d_fixed 相同)
+      - 當 det <= 0 or a3 >= 0 or a4 >= 0 時，不執行 _p1d()，強迫計算 num_x/num_y 並呼叫 frac_div_sat1_round
+        (遇 det == 0 時由 frac_div_sat1_round 自動安全回傳 0)，最後夾限於 [-lim, +lim]。
+      - used_fallback_1d 永遠為 False；return_meta='full' 時額外回傳 guard_triggered 供統計分析。
+      - 預設 clz_mag_bits=12 (CLZ S13)；亦支援 clz_mag_bits ∈ {6, 7, 8, 9, 10, 12}。
+    """
+    z = patch_int
+    a1 = 2 * int(z[0, 2] - z[0, 0] + z[1, 2] - z[1, 0] + z[2, 2] - z[2, 0])
+    a2 = 2 * int(z[2, 0] - z[0, 0] + z[2, 1] - z[0, 1] + z[2, 2] - z[0, 2])
+    a3 = 2 * int(
+        (int(z[0, 2]) + int(z[0, 0]) - 2 * int(z[0, 1]))
+        + (int(z[1, 2]) + int(z[1, 0]) - 2 * int(z[1, 1]))
+        + (int(z[2, 2]) + int(z[2, 0]) - 2 * int(z[2, 1]))
+    )
+    a4 = 2 * int(
+        (int(z[2, 0]) + int(z[0, 0]) - 2 * int(z[1, 0]))
+        + (int(z[2, 1]) + int(z[0, 1]) - 2 * int(z[1, 1]))
+        + (int(z[2, 2]) + int(z[0, 2]) - 2 * int(z[1, 2]))
+    )
+    a5 = 3 * int(int(z[2, 2]) - int(z[2, 0]) - int(z[0, 2]) + int(z[0, 0]))
+    if bw_out is not None:
+        bw_out['a1_a2_a5'] = max(abs(a1), abs(a2), abs(a5))
+        bw_out['dx_dy'] = max(abs(a3) << 1, abs(a4) << 1)
+
+    mag_bits = int(clz_mag_bits)
+    max_mag = (1 << mag_bits) - 1
+    m = max(abs(a1), abs(a2), abs(a3), abs(a4), abs(a5))
+    sh = max(0, m.bit_length() - mag_bits)
+    if sh > 0:
+        a1 = max(-max_mag, min(max_mag, sym_round_rshift(a1, sh)))
+        a2 = max(-max_mag, min(max_mag, sym_round_rshift(a2, sh)))
+        a3 = max(-max_mag, min(max_mag, sym_round_rshift(a3, sh)))
+        a4 = max(-max_mag, min(max_mag, sym_round_rshift(a4, sh)))
+        a5 = max(-max_mag, min(max_mag, sym_round_rshift(a5, sh)))
+
+    det = 4 * a3 * a4 - a5 * a5
+    lim = 1 << (subpel_bit - 1)
+    det_bits = 2 * mag_bits + 4
+    num_bits = 2 * mag_bits + 3
+    det_hi = (1 << (det_bits - 1)) - 1
+    det_lo = -(1 << (det_bits - 1))
+    num_hi = (1 << (num_bits - 1)) - 1
+    num_lo = -(1 << (num_bits - 1))
+    ovf = 1 if (det > det_hi or det < det_lo) else 0
+    guard_trig = (det <= 0 or a3 >= 0 or a4 >= 0)
+
+    num_x = -2 * a4 * a1 + a5 * a2
+    num_y = -2 * a3 * a2 + a5 * a1
+    if bw_out is not None:
+        bw_out['det_or_den'] = max(abs(det), abs(num_x), abs(num_y))
+    if num_x > num_hi or num_x < num_lo:
+        ovf += 1
+    if num_y > num_hi or num_y < num_lo:
+        ovf += 1
+    dx_q = frac_div_sat1_round(num_x, det, frac_bits=subpel_bit)
+    dy_q = frac_div_sat1_round(num_y, det, frac_bits=subpel_bit)
+    dx_out = max(-lim, min(lim, dx_q))
+    dy_out = max(-lim, min(lim, dy_q))
+    if return_meta == 'full':
+        return dx_out, dy_out, False, abs(det), ovf, guard_trig
+    if return_meta:
+        return dx_out, dy_out, False, abs(det), ovf
+    return dx_out, dy_out, False
+
+
+def subpel_parabolic_2d_zero_fixed(patch_int, subpel_bit=5, return_meta=False, bw_out=None, clz_mag_bits=12):
+    """
+    實驗模式 2: 遇凹向上/鞍點直接歸零 (取消退回 1D，直接輸出 dx_out=0, dy_out=0)
+      - 其餘與 subpel_parabolic_2d_fixed 相同；預設 clz_mag_bits=12 (CLZ S13)。
+      - 當 det <= 0 or a3 >= 0 or a4 >= 0 時回傳 (0, 0)；return_meta='full' 時額外回傳 zeroed 供與 1D fallback 區隔。
+    """
+    z = patch_int
+    a1 = 2 * int(z[0, 2] - z[0, 0] + z[1, 2] - z[1, 0] + z[2, 2] - z[2, 0])
+    a2 = 2 * int(z[2, 0] - z[0, 0] + z[2, 1] - z[0, 1] + z[2, 2] - z[0, 2])
+    a3 = 2 * int(
+        (int(z[0, 2]) + int(z[0, 0]) - 2 * int(z[0, 1]))
+        + (int(z[1, 2]) + int(z[1, 0]) - 2 * int(z[1, 1]))
+        + (int(z[2, 2]) + int(z[2, 0]) - 2 * int(z[2, 1]))
+    )
+    a4 = 2 * int(
+        (int(z[2, 0]) + int(z[0, 0]) - 2 * int(z[1, 0]))
+        + (int(z[2, 1]) + int(z[0, 1]) - 2 * int(z[1, 1]))
+        + (int(z[2, 2]) + int(z[0, 2]) - 2 * int(z[1, 2]))
+    )
+    a5 = 3 * int(int(z[2, 2]) - int(z[2, 0]) - int(z[0, 2]) + int(z[0, 0]))
+    if bw_out is not None:
+        bw_out['a1_a2_a5'] = max(abs(a1), abs(a2), abs(a5))
+        bw_out['dx_dy'] = max(abs(a3) << 1, abs(a4) << 1)
+
+    mag_bits = int(clz_mag_bits)
+    max_mag = (1 << mag_bits) - 1
+    m = max(abs(a1), abs(a2), abs(a3), abs(a4), abs(a5))
+    sh = max(0, m.bit_length() - mag_bits)
+    if sh > 0:
+        a1 = max(-max_mag, min(max_mag, sym_round_rshift(a1, sh)))
+        a2 = max(-max_mag, min(max_mag, sym_round_rshift(a2, sh)))
+        a3 = max(-max_mag, min(max_mag, sym_round_rshift(a3, sh)))
+        a4 = max(-max_mag, min(max_mag, sym_round_rshift(a4, sh)))
+        a5 = max(-max_mag, min(max_mag, sym_round_rshift(a5, sh)))
+
+    det = 4 * a3 * a4 - a5 * a5
+    if bw_out is not None:
+        bw_out['det_or_den'] = abs(det)
+    lim = 1 << (subpel_bit - 1)
+    det_bits = 2 * mag_bits + 4
+    num_bits = 2 * mag_bits + 3
+    det_hi = (1 << (det_bits - 1)) - 1
+    det_lo = -(1 << (det_bits - 1))
+    num_hi = (1 << (num_bits - 1)) - 1
+    num_lo = -(1 << (num_bits - 1))
+    ovf = 1 if (det > det_hi or det < det_lo) else 0
+
+    if det <= 0 or a3 >= 0 or a4 >= 0:
+        if return_meta == 'full':
+            return 0, 0, True, abs(det), ovf, True
+        if return_meta:
+            return 0, 0, True, abs(det), ovf
+        return 0, 0, True
+
+    num_x = -2 * a4 * a1 + a5 * a2
+    num_y = -2 * a3 * a2 + a5 * a1
+    if bw_out is not None:
+        bw_out['det_or_den'] = max(abs(det), abs(num_x), abs(num_y))
+    if num_x > num_hi or num_x < num_lo:
+        ovf += 1
+    if num_y > num_hi or num_y < num_lo:
+        ovf += 1
+    dx_q = frac_div_sat1_round(num_x, det, frac_bits=subpel_bit)
+    dy_q = frac_div_sat1_round(num_y, det, frac_bits=subpel_bit)
+    dx_out = max(-lim, min(lim, dx_q))
+    dy_out = max(-lim, min(lim, dy_q))
+    if return_meta == 'full':
+        return dx_out, dy_out, False, abs(det), ovf, False
+    if return_meta:
+        return dx_out, dy_out, False, abs(det), ovf
+    return dx_out, dy_out, False
+
+
+def subpel_parabolic_2d_decomp_guard_m_fixed(patch_int, subpel_bit=5, return_meta=False, bw_out=None,
+                                             clamp_q6_63=False, den_damp_q12=0):
+    """
+    實驗模式 3: subpel_parabolic_2d_decomp_fixed 之單變因對照 (僅將第一道保護條件改為 M = max(d_x, d_y))
+      - 原式: if d_x <= 0 or d_y <= 0 or abs(a5) >= d_x or abs(a5) >= d_y:
+      - 改為: M = max(d_x, d_y); if d_x <= 0 or d_y <= 0 or abs(a5) >= M:
+      - 其餘 x0_q6, y0_q6, kx_q6, ky_q6, nx_q12, ny_q12, den_q12 與 den_q12 <= 0 退避邏輯 100% 保持不變。
+    """
+    a1, a2, d_x, d_y, a5 = _extract_parabolic_linear_sys(patch_int)
+    if bw_out is not None:
+        bw_out['a1_a2_a5'] = max(abs(a1), abs(a2), abs(a5))
+        bw_out['dx_dy'] = max(abs(d_x), abs(d_y))
+    lim = 1 << (subpel_bit - 1)
+    q_shift = max(0, 6 - subpel_bit)
+    x0_q6 = frac_div_sat1_round(a1, d_x, frac_bits=6) if d_x > 0 else 0
+    y0_q6 = frac_div_sat1_round(a2, d_y, frac_bits=6) if d_y > 0 else 0
+    if clamp_q6_63:
+        x0_q6 = max(-63, min(63, x0_q6))
+        y0_q6 = max(-63, min(63, y0_q6))
+
+    M = max(d_x, d_y)
+    if d_x <= 0 or d_y <= 0 or abs(a5) >= M:
+        if bw_out is not None:
+            bw_out['det_or_den'] = 0
+        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))
+        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))
+        if return_meta:
+            return dx_fb, dy_fb, True, 0, 0
+        return dx_fb, dy_fb, True
+
+    kx_q6 = frac_div_sat1_round(a5, d_x, frac_bits=6)
+    ky_q6 = frac_div_sat1_round(a5, d_y, frac_bits=6)
+    if clamp_q6_63:
+        kx_q6 = max(-63, min(63, kx_q6))
+        ky_q6 = max(-63, min(63, ky_q6))
+    nx_q12 = (x0_q6 << 6) + kx_q6 * y0_q6
+    ny_q12 = (y0_q6 << 6) + ky_q6 * x0_q6
+    den_q12 = (1 << 12) - kx_q6 * ky_q6 + int(den_damp_q12)
+    if bw_out is not None:
+        bw_out['det_or_den'] = max(abs(nx_q12), abs(ny_q12), abs(den_q12))
+    ovf = 1 if (abs(nx_q12) > 32767 or abs(ny_q12) > 32767 or den_q12 <= 0 or den_q12 > 32767) else 0
+    if den_q12 <= 0:
+        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))
+        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))
+        if return_meta:
+            return dx_fb, dy_fb, True, abs(den_q12), ovf
+        return dx_fb, dy_fb, True
+
+    dx_q = max(-lim, min(lim, frac_div_sat1_round(nx_q12, den_q12, frac_bits=subpel_bit)))
+    dy_q = max(-lim, min(lim, frac_div_sat1_round(ny_q12, den_q12, frac_bits=subpel_bit)))
+    if return_meta:
+        return dx_q, dy_q, False, abs(den_q12), ovf
+    return dx_q, dy_q, False
+
+
+def subpel_parabolic_2d_approx_guard_m_fixed(patch_int, subpel_bit=5, bw_out=None):
+    """
+    實驗模式 4: subpel_parabolic_2d_approx_fixed 之單變因對照 (僅將第一道保護條件改為 M = max(d_x, d_y))
+      - 原式: if d_x <= 0 or d_y <= 0 or abs(a5) >= d_x or abs(a5) >= d_y:
+      - 改為: M = max(d_x, d_y); if d_x <= 0 or d_y <= 0 or abs(a5) >= M:
+      - 其餘 2-step Gauss-Seidel 疊代運算 100% 保持不變。
+    """
+    a1, a2, d_x, d_y, a5 = _extract_parabolic_linear_sys(patch_int)
+    if bw_out is not None:
+        bw_out['a1_a2_a5'] = max(abs(a1), abs(a2), abs(a5))
+        bw_out['dx_dy'] = max(abs(d_x), abs(d_y))
+    lim = 1 << (subpel_bit - 1)
+    q_shift = max(0, 6 - subpel_bit)
+    x0_q6 = frac_div_sat1_round(a1, d_x, frac_bits=6) if d_x > 0 else 0
+    y0_q6 = frac_div_sat1_round(a2, d_y, frac_bits=6) if d_y > 0 else 0
+    M = max(d_x, d_y)
+    if d_x <= 0 or d_y <= 0 or abs(a5) >= M:
+        if bw_out is not None:
+            bw_out['det_or_den'] = max(abs(x0_q6), abs(y0_q6))
+        dx_fb = max(-lim, min(lim, sym_round_rshift(x0_q6, q_shift)))
+        dy_fb = max(-lim, min(lim, sym_round_rshift(y0_q6, q_shift)))
+        return dx_fb, dy_fb, True
+
+    kx_q6 = frac_div_sat1_round(a5, d_x, frac_bits=6)
+    ky_q6 = frac_div_sat1_round(a5, d_y, frac_bits=6)
+    x_q6 = x0_q6 + sym_round_rshift(kx_q6 * y0_q6, 6)
+    y_q6 = y0_q6 + sym_round_rshift(ky_q6 * x_q6, 6)
+    x_q6 = x0_q6 + sym_round_rshift(kx_q6 * y_q6, 6)
+    y_q6 = y0_q6 + sym_round_rshift(ky_q6 * x_q6, 6)
+    if bw_out is not None:
+        bw_out['det_or_den'] = max(abs(x_q6), abs(y_q6))
+    dx_q = max(-lim, min(lim, sym_round_rshift(x_q6, q_shift)))
+    dy_q = max(-lim, min(lim, sym_round_rshift(y_q6, q_shift)))
+    return dx_q, dy_q, False
+
+
 def subpel_optnavi_3x3_fixed(patch_int, subpel_bit=5, bw_out=None):
     """
     基準對照組: 3x3 (1,2,1)>>2 投影 1D 次像素內插 + frac_div_sat1_round (外加 2*c - l - r > 0 凹向保護)，
@@ -1544,6 +1775,7 @@ class FixedPointTracker:
                  sup_jtr_in_cnt=10, hyster_mode=0, hyster_step_thd_q8=32,
                  hyster_diag_min_len_q8=64,
                  subpel_clamp63=False, subpel_den_damp_q12=0, recenter_hill_climb=False,
+                 clz_mag_bits=12,
                  raw_shrink_bit=0, fpn_extra_mode='off',
                  landing_pred_mode='off', landing_max_range=16, landing_confirm_frames=2,
                  landing_sim_thd_q6=22, landing_max_frames=24,
@@ -1559,6 +1791,7 @@ class FixedPointTracker:
         self.subpixel_mode = (subpixel_mode or 'parabolic_2d').lower()
         self.subpel_clamp63 = bool(subpel_clamp63)
         self.subpel_den_damp_q12 = max(0, int(subpel_den_damp_q12))
+        self.clz_mag_bits = int(clz_mag_bits)
         self.recenter_hill_climb = bool(recenter_hill_climb)
         self.zero_mean_cov = bool(zero_mean_cov)
 
@@ -1770,6 +2003,8 @@ class FixedPointTracker:
             'max_mul_acc': 0,
             'max_subpel_det': 0,
             'subpel_fallback_1d_count': 0,
+            'subpel_zeroed_count': 0,
+            'subpel_guard_trig_count': 0,
         }
         self._validate_filter_config()
         self._bw_raw_bits = int(raw_bits) if raw_bits is not None else None
@@ -1863,6 +2098,10 @@ class FixedPointTracker:
         sm = self.subpixel_mode
         if sm == 'parabolic_2d':
             det_bits, det_formula = 28, "S28 (CLZ S13)"
+        elif sm in ('parabolic_2d_force', 'parabolic_2d_zero'):
+            det_bits = 2 * self.clz_mag_bits + 4
+            tag = 'force' if sm == 'parabolic_2d_force' else 'zero'
+            det_formula = f"S{det_bits} (CLZ S{self.clz_mag_bits + 1} {tag})"
         elif sm == 'parabolic_2d_clz_s11':
             det_bits, det_formula = 24, "S24 (CLZ S11)"
         elif sm == 'parabolic_2d_clz_s10':
@@ -1879,6 +2118,10 @@ class FixedPointTracker:
             det_bits, det_formula = 17, "S17 (decomp_max Q.7)"
         elif sm == 'parabolic_2d_decomp_max_q6':
             det_bits, det_formula = 15, "S15 (decomp_max Q.6)"
+        elif sm == 'parabolic_2d_decomp_guard_m':
+            det_bits, det_formula = 16, "S16 (Q.12 guard_M)"
+        elif sm == 'parabolic_2d_approx_guard_m':
+            det_bits, det_formula = 10, "S10 (2-step Q.6 guard_M)"
         elif sm == 'parabolic_2d_decomp':
             det_bits, det_formula = 16, "S16 (Q.12)"
         elif sm == 'parabolic_2d_approx_s7':
@@ -2387,6 +2630,49 @@ class FixedPointTracker:
                 self.fp_stats['overflow_count'] += ovf
             if fb1d:
                 self.fp_stats['subpel_fallback_1d_count'] += 1
+        elif self.subpixel_mode == 'parabolic_2d_decomp_guard_m':
+            dx_q, dy_q, fb1d, abs_den, ovf = subpel_parabolic_2d_decomp_guard_m_fixed(
+                patch_int, subpel_bit=self.subpel_bit, return_meta=True, bw_out=bw,
+                clamp_q6_63=self.subpel_clamp63, den_damp_q12=self.subpel_den_damp_q12,
+            )
+            if abs_den > self.fp_stats['max_subpel_det']:
+                self.fp_stats['max_subpel_det'] = abs_den
+            if ovf > 0:
+                self.fp_stats['overflow_count'] += ovf
+            if fb1d:
+                self.fp_stats['subpel_fallback_1d_count'] += 1
+        elif self.subpixel_mode == 'parabolic_2d_approx_guard_m':
+            dx_q, dy_q, fb1d = subpel_parabolic_2d_approx_guard_m_fixed(
+                patch_int, subpel_bit=self.subpel_bit, bw_out=bw
+            )
+            if fb1d:
+                self.fp_stats['subpel_fallback_1d_count'] += 1
+        elif self.subpixel_mode == 'parabolic_2d_force':
+            dx_q, dy_q, fb1d, abs_det, ovf, guard_trig = subpel_parabolic_2d_force_fixed(
+                patch_int, subpel_bit=self.subpel_bit, return_meta='full', bw_out=bw,
+                clz_mag_bits=self.clz_mag_bits,
+            )
+            if abs_det > self.fp_stats['max_subpel_det']:
+                self.fp_stats['max_subpel_det'] = abs_det
+            if ovf > 0:
+                self.fp_stats['overflow_count'] += ovf
+            if guard_trig:
+                self.fp_stats['subpel_guard_trig_count'] += 1
+            if fb1d:
+                self.fp_stats['subpel_fallback_1d_count'] += 1
+        elif self.subpixel_mode == 'parabolic_2d_zero':
+            dx_q, dy_q, zeroed, abs_det, ovf, guard_trig = subpel_parabolic_2d_zero_fixed(
+                patch_int, subpel_bit=self.subpel_bit, return_meta='full', bw_out=bw,
+                clz_mag_bits=self.clz_mag_bits,
+            )
+            if abs_det > self.fp_stats['max_subpel_det']:
+                self.fp_stats['max_subpel_det'] = abs_det
+            if ovf > 0:
+                self.fp_stats['overflow_count'] += ovf
+            if guard_trig:
+                self.fp_stats['subpel_guard_trig_count'] += 1
+            if zeroed:
+                self.fp_stats['subpel_zeroed_count'] += 1
         elif self.subpixel_mode in ('parabolic_2d_decomp_max_q6', 'parabolic_2d_decomp_max_q7', 'parabolic_2d_decomp_max_q8'):
             qb = 6 if self.subpixel_mode.endswith('_q6') else (7 if self.subpixel_mode.endswith('_q7') else 8)
             dx_q, dy_q, fb1d, abs_den, ovf = subpel_parabolic_2d_decomp_max_fixed(
@@ -3674,6 +3960,9 @@ class FixedPointTracker:
             'max_mul_acc': self.fp_stats['max_mul_acc'],
             'max_subpel_det': self.fp_stats['max_subpel_det'],
             'subpel_fallback_1d_count': self.fp_stats['subpel_fallback_1d_count'],
+            'subpel_zeroed_count': self.fp_stats['subpel_zeroed_count'],
+            'subpel_guard_trig_count': self.fp_stats['subpel_guard_trig_count'],
+            'clz_mag_bits': self.clz_mag_bits,
             'ae_scalar_mode': self.ae_scalar_mode,
             'online_csbc_mode': self.online_csbc_mode,
             'csbc_state': self.csbc_state,
