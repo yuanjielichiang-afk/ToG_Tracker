@@ -89,6 +89,7 @@ CANONICAL_CFG_KEYS = {
     "SupJtrMode", "SupJtrInThdQ8", "SupJtrOutThdQ8", "SupJtrInCount",
     "HysterMode", "HysterStepThdQ8", "HysterDiagMinLenQ8",
     "LandingPredMode", "LandingMaxRange", "LandingConfirmFrames", "LandingSimThdQ6", "LandingMaxFrames",
+    "GthMode",
 }
 
 # 僅供 C99 DLL / 即時韌體使用的合法設定鍵 (於 Python 端安全忽略，不發警告)

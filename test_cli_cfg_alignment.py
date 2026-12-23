@@ -107,9 +107,51 @@ def test_raw_shrink_and_max_coast_parity():
     print("[PASS] FixedPointTracker raw_shrink_bit & max_coast_frames smoke test (Overflow=0)")
 
 
+def test_alias_csv_and_gth_mode_flag():
+    from run_normal_mode import _resolve_alias_csv_name
+    assert _resolve_alias_csv_name("20261223_114500_b2s3_none_fix4b_sp2_box2_saddle3_4b5_07_force_s13") == "07_force_s13.csv"
+    assert _resolve_alias_csv_name("20261223_114500_b2s3_none_sp2_box2_saddle3_18_float_2d") == "18_float_2d.csv"
+    assert _resolve_alias_csv_name("20261223_114500_b2s3_none_fix4b_07_force_s13_01") == "07_force_s13_01.csv"
+    assert _resolve_alias_csv_name("20261223_114500_b2s3_none_fix4b") == "20261223_114500_b2s3_none_fix4b.csv"
+    assert _resolve_alias_csv_name("Track_B_NormalMode") == "Track_B_NormalMode_alias.csv"
+
+    mp_14 = r"C:\Data\鋸齒不對稱\14_鋸齒不對稱(白鼠墊NG).raw"
+    if os.path.exists(mp_14):
+        import struct
+        with tempfile.TemporaryDirectory() as td:
+            raw_p = os.path.join(td, "gth_test.raw")
+            with open(mp_14, "rb") as src, open(raw_p, "wb") as dst:
+                hdr = bytearray(src.read(128))
+                struct.pack_into("<I", hdr, 12, 20)
+                dst.write(hdr)
+                dst.write(src.read(20 * 64 * 64 * 2))
+            out_dir = os.path.join(td, "07_force_s13")
+            proc = subprocess.run([
+                sys.executable, os.path.join(ROOT, "run_normal_mode.py"), raw_p,
+                "--cfg", os.path.join(ROOT, "cfg", "tog_tracker.cfg"),
+                "--numeric-mode", "fixed", "--filter-type", "box2_saddle3",
+                "--fpn-mode", "none", "--feature-bits", "4", "--feature-shift", "5",
+                "--no-circle-gth", "--dump-effective-cfg", "--out", out_dir,
+            ], capture_output=True, text=True, check=True)
+            assert "GthMode                    : none" in proc.stdout, proc.stdout
+            base_csv = os.path.join(out_dir, "Track_B_NormalMode.csv")
+            alias_csv = os.path.join(out_dir, "07_force_s13.csv")
+            assert os.path.exists(base_csv) and os.path.exists(alias_csv)
+            with open(base_csv, "rb") as fb, open(alias_csv, "rb") as fa:
+                assert fb.read() == fa.read()
+            import json
+            with open(os.path.join(out_dir, "run_meta.json"), "r", encoding="utf-8") as fm:
+                meta = json.load(fm)
+            assert meta["hardware_and_algorithm_config"]["circle_gth_enabled"] is False
+            assert meta["hardware_and_algorithm_config"]["gth_mode"] == "none"
+            assert meta["tracking_metrics"]["estimated_circle_radius_px"] == "NA"
+    print("[PASS] Alias CSV naming/copy & --no-circle-gth / GthMode metadata verified")
+
+
 if __name__ == "__main__":
     test_cfg_and_cli_schema_1_to_1()
     test_unknown_key_warning()
     test_explicit_filter_not_overridden_by_mousepad_name()
     test_raw_shrink_and_max_coast_parity()
+    test_alias_csv_and_gth_mode_flag()
     print("ALL V1 CLI/CFG ALIGNMENT TESTS PASS")

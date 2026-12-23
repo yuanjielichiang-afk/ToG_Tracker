@@ -17,6 +17,7 @@ ToG Tracker: Standalone Normal Mode Runner (純自主追蹤執行器)
 """
 
 import os
+import re
 import csv
 import sys
 import shutil
@@ -218,6 +219,25 @@ def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpas
     index_csv = os.path.join(seq_root, "runs_index.csv")
     return os.path.abspath(out_dir), os.path.abspath(latest_dir), os.path.abspath(index_csv), run_id
 
+def _resolve_alias_csv_name(run_id):
+    """
+    從 run_id 擷取末尾編號+名稱後綴 (如 07_force_s13.csv、18_float_2d.csv)；
+    不符格式或與主檔重名時退回 <run_id>.csv (仍重名則加上 _alias)。
+    """
+    safe_id = re.sub(r'[<>:"/\\|?*]+', "_", str(run_id or "").strip()).strip(" .")
+    if not safe_id:
+        return None
+    m = re.search(r".*(?:^|_)(\d{1,3}_[A-Za-z0-9_]*[A-Za-z][A-Za-z0-9_]*)$", safe_id)
+    cand_stem = m.group(1) if m else safe_id
+    alias_name = f"{cand_stem}.csv"
+    reserved = {"track_b_normalmode.csv", "track_b_normalmode_latest.csv"}
+    if alias_name.lower() in reserved:
+        alias_name = f"{safe_id}.csv"
+    if alias_name.lower() in reserved:
+        alias_name = f"{safe_id}_alias.csv"
+    return alias_name
+
+
 def fit_kasa_circle(xs, ys):
     """Kasa 最小平方法正圓擬合，回傳 (xc, yc, r_fit, radial_rmse_px, aspect_ratio_xy)"""
     if len(xs) < 10 or (np.ptp(xs) < 1.0 and np.ptp(ys) < 1.0):
@@ -364,6 +384,10 @@ def main():
     parser.add_argument("--search-radius", "--radius", "-r", dest="search_radius", type=int, default=None,
                         help="[SearchRadius] 搜尋半徑 (預設: 36x36/40x40 ROI 為 1)")
     parser.add_argument("--plot", action="store_true", default=True, help="是否生成 2D 軌跡折線圖 (預設開啟)")
+    parser.add_argument("--gth-mode", default="circle", choices=["auto", "circle", "none"],
+                        help="[GthMode] 參考真值/圓形擬合模式: circle (預設) / auto / none")
+    parser.add_argument("--no-circle-gth", action="store_true", default=False,
+                        help="關閉圓形 GTH 擬合與繪製（等價於 --gth-mode none），改為單欄放大主軌跡")
     parser.add_argument("--filter-type", "--filter", dest="filter_type", default="bandpass3x7",
                         choices=["bandpass3x7", "bandpass3x7_r0", "box2_lap4", "box2_lap8", "dog5x5_zn", "wide_dog5x5", "bandpass5x7", "bandpass7", "bandpass5", "bandpass5_sep", "optnavi_ctrl", "box2_saddle3", "corner3x3", "none"],
                         help="[FilterType] 單級前處理濾波器 (預設: bandpass3x7；等向新核: box2_lap4 / box2_lap8 / dog5x5_zn / wide_dog5x5 / bandpass3x7_r0)")
@@ -538,6 +562,7 @@ def main():
             "LandingConfirmFrames": "landing_confirm_frames",
             "LandingSimThdQ6": "landing_sim_thd_q6",
             "LandingMaxFrames": "landing_max_frames",
+            "GthMode": "gth_mode",
         }
         for ck, ak in cfg_map.items():
             if ck in cfg_dict:
@@ -545,6 +570,7 @@ def main():
         parser.set_defaults(**cfg_defaults)
 
     args = parser.parse_args()
+    eff_gth_mode = "none" if args.no_circle_gth else str(args.gth_mode).lower()
 
     cli_tokens = sys.argv[1:]
     explicit_filter = ("FilterType" in cfg_dict) or any(
@@ -649,7 +675,7 @@ def main():
             ("HysterDiagMinLenQ8", args.hyster_diag_min_len_q8),
             ("LandingPredMode", args.landing_pred_mode), ("LandingMaxRange", args.landing_max_range),
             ("LandingConfirmFrames", args.landing_confirm_frames), ("LandingSimThdQ6", args.landing_sim_thd_q6),
-            ("LandingMaxFrames", args.landing_max_frames),
+            ("LandingMaxFrames", args.landing_max_frames), ("GthMode", eff_gth_mode),
         ]:
             print(f"  {ck:<26s} : {val}")
     file_size_bytes = os.path.getsize(raw_path)
@@ -938,8 +964,19 @@ def main():
     speeds = np.sqrt(dxs**2 + dys**2)
     moving_mask = speeds > 0.01
     closure_error_px = float(np.sqrt((xs[-1] - xs[0])**2 + (ys[-1] - ys[0])**2))
-    xc, yc, r_est, radial_rmse_px, aspect_ratio_xy, global_traj_rmse_px, rmse_ref_type = compute_circle_and_global_rmse(xs, ys, raw_path)
-    matched_gth = find_matched_gth_xy(raw_path, len(xs))
+    matched_gth = find_matched_gth_xy(raw_path, len(xs)) if eff_gth_mode != "none" else None
+    if eff_gth_mode == "circle":
+        circle_gth_enabled = True
+    elif eff_gth_mode == "none":
+        circle_gth_enabled = False
+    else:  # auto: 有匹配 GTH 或檔名含 circle 時才啟用圓形擬合與 GTH 對照
+        circle_gth_enabled = (matched_gth is not None) or ("circle" in raw_path.lower())
+
+    if circle_gth_enabled:
+        xc, yc, r_est, radial_rmse_px, aspect_ratio_xy, global_traj_rmse_px, rmse_ref_type = compute_circle_and_global_rmse(xs, ys, raw_path)
+    else:
+        xc, yc, r_est, radial_rmse_px, aspect_ratio_xy, global_traj_rmse_px, rmse_ref_type = None, None, None, None, None, None, "Disabled"
+        matched_gth = None
     diag = tracker.get_diagnostics()
     fp_stats = tracker.get_fixed_point_stats() if args.numeric_mode == 'fixed' else None
     bw_report = tracker.get_bitwidth_report() if args.numeric_mode == 'fixed' else None
@@ -970,7 +1007,10 @@ def main():
         f.write(f"#   6. Trajectory_Predictor: {args.predictor_mode.upper()} (max_phys_v={max_phys_v}, max_accel={args.max_accel}, coast_decay={args.coast_decay_interval}, numeric={args.numeric_mode})\n")
         f.write(f"#   7. Subpixel_Interpolation: {'定點數純小數移位減法 frac_div_sat1_round (' + args.subpixel_mode + ', 1/32 px)' if args.numeric_mode == 'fixed' else '解析解 2D 橢圓拋物面峰值擬合 (+ 安全1D退避, 1/32 px)'}\n")
         f.write(f"# HARDWARE_RESOURCE: Line_Buffer={hw_specs['line_buffers']} 條 (視窗高={hw_specs['win_rows']}列, 節省 {hw_specs['sram_savings_pct']:.1f}%), FPN_Memory={fpn_mem_bytes} Bytes (節省 {fpn_mem_saving_pct:.1f}%), Filter={hw_specs['macs_per_pix']} MAC/pix, Corr={corr_macs_per_frame} MAC/frame\n")
-        f.write(f"# TRACKING_METRICS: closure_error={closure_error_px:.2f}px, radius={r_est:.2f}px, radial_rmse={radial_rmse_px:.2f}px, global_traj_rmse={global_traj_rmse_px:.2f}px ({rmse_ref_type}), aspect_xy={aspect_ratio_xy:.3f}, mean_squal={np.mean(squals):.1f}\n")
+        if circle_gth_enabled:
+            f.write(f"# TRACKING_METRICS: closure_error={closure_error_px:.2f}px, radius={r_est:.2f}px, radial_rmse={radial_rmse_px:.2f}px, global_traj_rmse={global_traj_rmse_px:.2f}px ({rmse_ref_type}), aspect_xy={aspect_ratio_xy:.3f}, mean_squal={np.mean(squals):.1f}\n")
+        else:
+            f.write(f"# TRACKING_METRICS: closure_error={closure_error_px:.2f}px, radius=NA, radial_rmse=NA, global_traj_rmse=NA ({rmse_ref_type}), aspect_xy=NA, mean_squal={np.mean(squals):.1f}\n")
         f.write(f"# STAGE_A_DIAGNOSTICS: pp_center_hit={diag['pp_center_hit_pct']:.1f}%, border_hit={diag['border_hit_pct']:.1f}%, coast_ratio={diag['coast_ratio_pct']:.1f}%, recenter={diag['recenter_frames']}, kf_updates={diag['keyframe_updates']}, spike_clamped={diag['spike_clamped_frames']}\n")
         if fp_stats is not None:
             f.write(
@@ -995,6 +1035,19 @@ def main():
         for i in range(len(records)):
             f.write(f"{int(frames_idx[i])},{dxs[i]:.4f},{dys[i]:.4f},{xs[i]:.4f},{ys[i]:.4f},{squals[i]:.2f}\n")
     print(f"\n[完成] 已成功匯出標準 CSV 軌跡 (含完整 Feature Generation 標頭與 UTF-8 BOM): {csv_target}")
+
+    # 4.1 額外複製內容完全相同的別名 CSV (避免覆蓋主檔，遇 PermissionError 不中斷)
+    alias_csv_name = _resolve_alias_csv_name(run_id)
+    alias_csv_path = None
+    if alias_csv_name:
+        cand_alias = os.path.join(out_dir, alias_csv_name)
+        if os.path.abspath(cand_alias) != os.path.abspath(csv_target):
+            try:
+                shutil.copy2(csv_target, cand_alias)
+                alias_csv_path = cand_alias
+                print(f"[完成] 已複製別名 CSV: {alias_csv_path}")
+            except PermissionError:
+                print(f"  [警告] 別名 CSV {alias_csv_name} 正被其他軟體鎖定，已略過複製。")
 
     # 4.5 若有 CSBC static_bias_table，同步匯出 static_bias_table.csv 供離線與線上分佈檢視
     final_bs_tbl = (
@@ -1033,6 +1086,7 @@ def main():
             "timestamp": now_iso,
             "run_id": run_id,
             "output_directory": out_dir,
+            "alias_csv": alias_csv_name if alias_csv_path else None,
             "command_args": sys.argv[1:]
         },
         "image_specifications": {
@@ -1083,6 +1137,8 @@ def main():
             "landing_confirm_frames": int(args.landing_confirm_frames),
             "landing_sim_thd_q6": int(args.landing_sim_thd_q6),
             "landing_max_frames": int(args.landing_max_frames),
+            "gth_mode": eff_gth_mode,
+            "circle_gth_enabled": bool(circle_gth_enabled),
             "subpixel_scale": 32,
             "keyframe_dist": float(args.keyframe_dist),
             "squal_threshold": float(squal_th_val),
@@ -1093,12 +1149,12 @@ def main():
             "active_moving_frames": int(np.sum(moving_mask)),
             "active_moving_ratio": float(np.mean(moving_mask)),
             "closure_error_px": round(closure_error_px, 2),
-            "estimated_circle_radius_px": round(r_est, 2),
-            "radial_rmse_px": round(radial_rmse_px, 2),
-            "global_traj_rmse_px": round(global_traj_rmse_px, 2),
+            "estimated_circle_radius_px": round(r_est, 2) if circle_gth_enabled else "NA",
+            "radial_rmse_px": round(radial_rmse_px, 2) if circle_gth_enabled else "NA",
+            "global_traj_rmse_px": round(global_traj_rmse_px, 2) if circle_gth_enabled else "NA",
             "rmse_ref_type": rmse_ref_type,
-            "aspect_ratio_xy": round(aspect_ratio_xy, 3),
-            "circle_center_px": [round(xc, 2), round(yc, 2)],
+            "aspect_ratio_xy": round(aspect_ratio_xy, 3) if circle_gth_enabled else "NA",
+            "circle_center_px": [round(xc, 2), round(yc, 2)] if circle_gth_enabled else "NA",
             "final_position_px": [round(float(xs[-1]), 2), round(float(ys[-1]), 2)],
             "mean_speed_px_per_frame": round(float(np.mean(speeds[moving_mask])) if np.any(moving_mask) else 0.0, 3),
             "max_speed_px_per_frame": round(float(np.max(speeds)), 3),
@@ -1113,31 +1169,45 @@ def main():
         json.dump(meta_data, f, indent=2, ensure_ascii=False)
     print(f"[完成] 已成功記錄結構化元數據日誌: {meta_path}")
 
-    # 6. 繪製並儲存軌跡圖 (含最佳擬合理想正圓參考虛線)
+    # 6. 繪製並儲存軌跡圖 (啟用圓形 GTH 時疊加擬合正圓參考；關閉時單欄放大主軌跡)
     plot_path = None
     if args.plot and len(xs) > 1:
         plot_path = os.path.join(out_dir, "Track_B_NormalMode_plot.png")
-        plt.figure(figsize=(8, 8))
-        if matched_gth is not None:
-            gx, gy, _ = matched_gth
-            plt.plot(gx, gy, color='#10b981', linestyle=':', linewidth=1.6, alpha=0.85, label='Dataset GTH')
-        if r_est > 1.0:
-            th = np.linspace(0, 2 * np.pi, 360)
-            plt.plot(xc + r_est * np.cos(th), yc + r_est * np.sin(th), color='#94a3b8', linestyle='--', linewidth=1.2, label=f'Fitted Circle (R={r_est:.1f}px)')
         gn_tag = f", gn={gain_norm_mode}" if gain_norm_mode != 'none' else ""
         num_tag = f", FIXED {resolved_feat_bits}b>>{resolved_feat_shift}" if args.numeric_mode == 'fixed' else ""
-        plt.plot(xs, ys, color='#2563eb', linewidth=1.6, label=f'Normal Mode ({filter_type}, fpn={fpn_mode}, r={search_radius}, {args.predictor_mode}{num_tag}{gn_tag})')
-        plt.scatter(xs[0], ys[0], color='#10b981', s=80, marker='o', edgecolors='black', label='Start (0, 0)', zorder=5)
-        plt.scatter(xs[-1], ys[-1], color='#ef4444', s=80, marker='s', edgecolors='black', label=f'End ({xs[-1]:.1f}, {ys[-1]:.1f})', zorder=5)
-        plt.title(f"ToG Normal Mode ({args.numeric_mode.upper()}): {os.path.basename(raw_path)}\nFilter: {filter_type.upper()} (LineBuf={hw_specs['line_buffers']}, FPN={fpn_mode.upper()}:{fpn_mem_bytes}B, r={search_radius} [{search_candidates}pt]{num_tag}{gn_tag})\nE_close={closure_error_px:.2f}px | Global_RMSE={global_traj_rmse_px:.2f}px | RadRMSE={radial_rmse_px:.2f}px | X/Y={aspect_ratio_xy:.3f}", fontsize=10, fontweight='bold')
-        plt.xlabel("Accumulated X (pixels)", fontsize=11)
-        plt.ylabel("Accumulated Y (pixels)", fontsize=11)
-        plt.grid(True, linestyle='--', alpha=0.5)
-        plt.axis('equal')
-        plt.legend(loc='best')
-        plt.tight_layout()
-        plt.savefig(plot_path, dpi=150)
-        plt.close()
+        if circle_gth_enabled:
+            fig, ax = plt.subplots(figsize=(8, 8))
+            if matched_gth is not None:
+                gx, gy, _ = matched_gth
+                ax.plot(gx, gy, color='#10b981', linestyle=':', linewidth=1.6, alpha=0.85, label='Dataset GTH')
+            if r_est is not None and r_est > 1.0:
+                th = np.linspace(0, 2 * np.pi, 360)
+                ax.plot(xc + r_est * np.cos(th), yc + r_est * np.sin(th), color='#94a3b8', linestyle='--', linewidth=1.2, label=f'Fitted Circle (R={r_est:.1f}px)')
+            ax.plot(xs, ys, color='#2563eb', linewidth=1.6, label=f'Normal Mode ({filter_type}, fpn={fpn_mode}, r={search_radius}, {args.predictor_mode}{num_tag}{gn_tag})')
+            ax.scatter(xs[0], ys[0], color='#10b981', s=80, marker='o', edgecolors='black', label='Start (0, 0)', zorder=5)
+            ax.scatter(xs[-1], ys[-1], color='#ef4444', s=80, marker='s', edgecolors='black', label=f'End ({xs[-1]:.1f}, {ys[-1]:.1f})', zorder=5)
+            ax.set_title(f"ToG Normal Mode ({args.numeric_mode.upper()}): {os.path.basename(raw_path)}\nFilter: {filter_type.upper()} (LineBuf={hw_specs['line_buffers']}, FPN={fpn_mode.upper()}:{fpn_mem_bytes}B, r={search_radius} [{search_candidates}pt]{num_tag}{gn_tag})\nE_close={closure_error_px:.2f}px | Global_RMSE={global_traj_rmse_px:.2f}px | RadRMSE={radial_rmse_px:.2f}px | X/Y={aspect_ratio_xy:.3f}", fontsize=10, fontweight='bold')
+            ax.set_aspect('equal')
+        else:
+            fig, ax = plt.subplots(figsize=(10, 8))
+            ax.plot(xs, ys, color='#2563eb', linewidth=1.8, label=f'Normal Mode ({filter_type}, subpel={args.subpixel_mode}, fpn={fpn_mode}, r={search_radius}{num_tag}{gn_tag})')
+            ax.scatter(xs[0], ys[0], color='#10b981', s=85, marker='o', edgecolors='black', label=f'Start ({xs[0]:.1f}, {ys[0]:.1f})', zorder=5)
+            ax.scatter(xs[-1], ys[-1], color='#ef4444', s=85, marker='s', edgecolors='black', label=f'End ({xs[-1]:.1f}, {ys[-1]:.1f})', zorder=5)
+            span_x = max(1e-3, float(np.ptp(xs)))
+            span_y = max(1e-3, float(np.ptp(ys)))
+            pad_x = max(1.0, span_x * 0.08)
+            pad_y = max(1.0, span_y * 0.08)
+            ax.set_xlim(float(np.min(xs)) - pad_x, float(np.max(xs)) + pad_x)
+            ax.set_ylim(float(np.min(ys)) - pad_y, float(np.max(ys)) + pad_y)
+            ax.set_aspect('equal', adjustable='datalim')
+            ax.set_title(f"ToG Normal Mode ({args.numeric_mode.upper()}, Main Trajectory): {os.path.basename(raw_path)}\nFilter: {filter_type.upper()} (LineBuf={hw_specs['line_buffers']}, FPN={fpn_mode.upper()}:{fpn_mem_bytes}B, subpel={args.subpixel_mode}{num_tag}{gn_tag})\nFrames={len(xs)} | E_close={closure_error_px:.2f}px | End=({xs[-1]:+.1f}, {ys[-1]:+.1f})px | Circle GTH=Disabled", fontsize=10, fontweight='bold')
+        ax.set_xlabel("Accumulated X (pixels)", fontsize=11)
+        ax.set_ylabel("Accumulated Y (pixels)", fontsize=11)
+        ax.grid(True, linestyle='--', alpha=0.5)
+        ax.legend(loc='best')
+        fig.tight_layout()
+        fig.savefig(plot_path, dpi=150)
+        plt.close(fig)
         print(f"[完成] 已生成軌跡視覺化圖: {plot_path}")
 
     # 6.5 產生一鍵定位原始 RAW 檔捷徑 (open_raw_folder.bat)
@@ -1150,13 +1220,16 @@ def main():
     # 7. 同步 latest/ 目錄並追加版本索引至 runs_index.csv (不覆蓋任何歷史 run)
     if latest_dir:
         os.makedirs(latest_dir, exist_ok=True)
-        for src_p, dst_name in [
+        sync_items = [
             (csv_target, "Track_B_NormalMode.csv"),
             (meta_path, "run_meta.json"),
             (plot_path, "Track_B_NormalMode_plot.png"),
             (bs_csv_path, "static_bias_table.csv"),
             (raw_link_bat, "open_raw_folder.bat"),
-        ]:
+        ]
+        if alias_csv_path and alias_csv_name:
+            sync_items.append((alias_csv_path, alias_csv_name))
+        for src_p, dst_name in sync_items:
             if src_p and os.path.exists(src_p):
                 try:
                     shutil.copy2(src_p, os.path.join(latest_dir, dst_name))
@@ -1183,8 +1256,13 @@ def main():
                 writer.writerow([
                     now_iso, run_id, filter_type, fpn_mode, gain_norm_mode,
                     search_radius, "" if args.zncc_coast_th is None else args.zncc_coast_th,
-                    f"{closure_error_px:.2f}", f"{r_est:.2f}", f"{radial_rmse_px:.2f}",
-                    f"{global_traj_rmse_px:.2f}", rmse_ref_type, f"{aspect_ratio_xy:.3f}", out_dir, raw_path
+                    f"{closure_error_px:.2f}",
+                    f"{r_est:.2f}" if circle_gth_enabled else "NA",
+                    f"{radial_rmse_px:.2f}" if circle_gth_enabled else "NA",
+                    f"{global_traj_rmse_px:.2f}" if circle_gth_enabled else "NA",
+                    rmse_ref_type,
+                    f"{aspect_ratio_xy:.3f}" if circle_gth_enabled else "NA",
+                    out_dir, raw_path
                 ])
         except PermissionError:
             pass
@@ -1196,9 +1274,12 @@ def main():
     print(f"  總處理幀數        : {len(xs)} 幀")
     print(f"  運動活躍幀數      : {np.sum(moving_mask)} 幀 ({np.mean(moving_mask)*100:.1f}%)")
     print(f"  回原點閉環誤差    : {closure_error_px:.2f} px")
-    print(f"  全域軌跡誤差均方根: {global_traj_rmse_px:.2f} px (基準: {rmse_ref_type})")
-    print(f"  圓度誤差均方根    : {radial_rmse_px:.2f} px (長寬比 X/Y={aspect_ratio_xy:.3f})")
-    print(f"  擬合圓半徑        : {r_est:.2f} px (中心: [{xc:.1f}, {yc:.1f}])")
+    if circle_gth_enabled:
+        print(f"  全域軌跡誤差均方根: {global_traj_rmse_px:.2f} px (基準: {rmse_ref_type})")
+        print(f"  圓度誤差均方根    : {radial_rmse_px:.2f} px (長寬比 X/Y={aspect_ratio_xy:.3f})")
+        print(f"  擬合圓半徑        : {r_est:.2f} px (中心: [{xc:.1f}, {yc:.1f}])")
+    else:
+        print(f"  圓形 GTH 擬合     : Disabled (gth_mode={eff_gth_mode})")
     print(f"  最終累積位移 (X)  : {xs[-1]:+.2f} px")
     print(f"  最終累積位移 (Y)  : {ys[-1]:+.2f} px")
     print(f"  X 座標極值範圍    : [{np.min(xs):.2f}, {np.max(xs):.2f}] px (跨距: {np.ptp(xs):.2f} px)")

@@ -32,7 +32,7 @@
      ```
 - **核心交付檔案總覽**：
   - [`c_core/`](c_core/) 與 [`c_core/standalone_dll/`](c_core/standalone_dll/)：100% 獨立零相依 C99 定點核心與 37 匯出 ABI `libnavi.dll`（含 `tog_power.h/.c` Multi-Stage `Run0..3`＋`CSBC 1-pt` 喚醒、`tog_landing.c` 與 `tog_tracker.c` 全場景 Desk/Glass 空中重捕獲）。
-  - [`fixed_point_core.py`](fixed_point_core.py) & [`run_normal_mode.py`](run_normal_mode.py) & [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：`46` 個 `CANONICAL_CFG_KEYS`（含 5 個 `Landing*` 鍵）＋ `9` 個 `DLL_ONLY_CFG_KEYS`，100% 同步 C99 `FixedPointLandingAcq`；另含 4 個 Python 端實驗用次像素退避消融模式（`parabolic_2d_force`、`parabolic_2d_zero`、`parabolic_2d_decomp_guard_m`、`parabolic_2d_approx_guard_m`）與 `--clz-mag-bits`。
+  - [`fixed_point_core.py`](fixed_point_core.py) & [`run_normal_mode.py`](run_normal_mode.py) & [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：`47` 個 `CANONICAL_CFG_KEYS`（含 5 個 `Landing*` 鍵與 `GthMode`）＋ `9` 個 `DLL_ONLY_CFG_KEYS`，100% 同步 C99 `FixedPointLandingAcq`；含 4 個 Python 端實驗用次像素退避消融模式（`parabolic_2d_force`、`parabolic_2d_zero`、`parabolic_2d_decomp_guard_m`、`parabolic_2d_approx_guard_m`）、`--clz-mag-bits`、輸出別名 CSV 與 `latest/` 同步（含 `PermissionError` 防護）、以及 `--gth-mode` / `--no-circle-gth` 單欄放大主軌跡繪圖。
   - [`handoff_2602/`](handoff_2602/) & [`export_rtl_vectors.py`](export_rtl_vectors.py)：2602 2D 次像素 2,500 筆向量 C99 交接包與全管線 RTL Testbench `.hex` 匯出工具。
   - [`run_regression_suite.py`](run_regression_suite.py)：涵蓋 `v1..v5` 五大端到端測試閘門。
 
@@ -52,7 +52,7 @@
 
 ## 3. 最新基準測試關鍵數據（v5 全數 `Overflow = 0`）
 - **一鍵回歸閘門 (`python run_regression_suite.py`, `20.69s`)**：
-  - `1. CLI<->cfg 46+9 Alignment`：PASS (`5.38s`)
+  - `1. CLI<->cfg 47+9 Alignment`：PASS（含別名 CSV 命名/複製與 `--no-circle-gth` / `GthMode` 驗證）
   - `2. 2602 Subpixel Golden Vectors (MSVC /W4 /WX)`：**`2,500 / 2,500` 筆 `0` 差異** (`2.99s`)
   - `3. Python vs C99 Bit-True (26 案例)`：**`0` 差異、`Overflow = 0`** (`11.00s`)
   - `4. Standalone libnavi.dll Host Sim`：AE/AG、3-Tier LoD、`Run0..3`＋`CSBC 1-pt Glass Wakeup` **PASS (`skips=129, Ovf=0`)**

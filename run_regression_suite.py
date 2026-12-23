@@ -1,7 +1,7 @@
 """
 ToG_Tracker Release v5 End-to-End CI Regression Gate (v1 .. v5)
 Runs all 5 core verification suites and exits non-zero on any mismatch or overflow:
-  1. test_cli_cfg_alignment.py     (v1+v5: 46-key 1:1 CLI<->.cfg alignment & guards)
+  1. test_cli_cfg_alignment.py     (v1+v5: 47-key 1:1 CLI<->.cfg alignment & guards)
   2. handoff_2602/test_subpel_2602 (v2: C99 /W4 /WX compile + 2,500 golden vector bit-exact parity)
   3. c_core/test/verify_bittrue.py (v1..v5: Python vs C99 full-pipeline bit-exact parity, Ovf=0)
   4. c_core/test/verify_standalone_dll.py (v5: Zero-OpenCV 37-export ABI, AE, LoD, Run0..3+1ptWake)
@@ -89,7 +89,7 @@ endif()
 def main():
     results = []
     ok1, dt1, rc1 = run_step(
-        "v1+v5 CLI <-> cfg 1:1 Schema Alignment (46 keys)",
+        "v1+v5 CLI <-> cfg 1:1 Schema Alignment (47 keys)",
         [sys.executable, os.path.join(ROOT, "test_cli_cfg_alignment.py")],
     )
     results.append(("1. CLI<->cfg Alignment", ok1, dt1, rc1))
