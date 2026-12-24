@@ -432,13 +432,17 @@ def main():
                             "parabolic_2d_decomp",
                             "parabolic_2d_decomp_max_q6", "parabolic_2d_decomp_max_q7", "parabolic_2d_decomp_max_q8",
                             "parabolic_2d_approx", "parabolic_2d_approx_s7",
-                            "parabolic_2d_force", "parabolic_2d_zero",
+                            "parabolic_2d_force", "parabolic_2d_zero", "parabolic_2d_tikhonov",
                             "parabolic_2d_decomp_guard_m", "parabolic_2d_approx_guard_m",
                             "parabolic_1d_proj", "optnavi_3x3",
                         ],
                         help="[SubpixelMode] 定點數無除法次像素演算法")
     parser.add_argument("--clz-mag-bits", type=int, default=12, choices=[6, 7, 8, 9, 10, 12],
-                        help="[實驗] parabolic_2d_force / parabolic_2d_zero 之 CLZ 正規化位數 (預設 12=S13, 8=S9)")
+                        help="[實驗] parabolic_2d_force / parabolic_2d_zero / parabolic_2d_tikhonov 之 CLZ 正規化位數 (預設 12=S13, 8=S9, 6=S7)")
+    parser.add_argument("--tikh-cond-shift", type=int, default=1, choices=[0, 1, 2, 3],
+                        help="[實驗] parabolic_2d_tikhonov 條件數觸發門檻移位 (0:κ>5.8, 1:κ>13.9 預設, 2:κ>30.0, 3:κ>62.0)")
+    parser.add_argument("--tikh-damp-shift", type=int, default=4, choices=[0, 2, 3, 4, 5, 6],
+                        help="[實驗] parabolic_2d_tikhonov 對角線阻尼強度右移 (預設 4=1/16; 0=停用阻尼作 Bit-Exact 對照)")
     parser.add_argument("--subpel-clamp63", action="store_true", default=False,
                         help="[SubpelClamp63] 於 parabolic_2d_decomp 啟用 x0/y0/kx/ky ±63 飽和夾限")
     parser.add_argument("--subpel-den-damp-q12", "--subpel-den-damp", dest="subpel_den_damp_q12", type=int, default=0,
@@ -892,6 +896,8 @@ def main():
             subpel_clamp63=args.subpel_clamp63,
             subpel_den_damp_q12=args.subpel_den_damp_q12,
             clz_mag_bits=args.clz_mag_bits,
+            tikh_cond_shift=args.tikh_cond_shift,
+            tikh_damp_shift=args.tikh_damp_shift,
             recenter_hill_climb=args.recenter_hill_climb,
             raw_shrink_bit=args.raw_shrink_bit,
             landing_pred_mode=args.landing_pred_mode,
@@ -1013,6 +1019,11 @@ def main():
             f.write(f"# TRACKING_METRICS: closure_error={closure_error_px:.2f}px, radius=NA, radial_rmse=NA, global_traj_rmse=NA ({rmse_ref_type}), aspect_xy=NA, mean_squal={np.mean(squals):.1f}\n")
         f.write(f"# STAGE_A_DIAGNOSTICS: pp_center_hit={diag['pp_center_hit_pct']:.1f}%, border_hit={diag['border_hit_pct']:.1f}%, coast_ratio={diag['coast_ratio_pct']:.1f}%, recenter={diag['recenter_frames']}, kf_updates={diag['keyframe_updates']}, spike_clamped={diag['spike_clamped_frames']}\n")
         if fp_stats is not None:
+            damp_csv_str = (
+                f"damp_trig={fp_stats['subpel_damp_trig_count']}, "
+                if (fp_stats['subpixel_mode'] == 'parabolic_2d_tikhonov' or fp_stats['subpel_damp_trig_count'] > 0)
+                else ""
+            )
             f.write(
                 f"# FIXED_POINT_STATS: bits={fp_stats['feature_bits']}b>>{fp_stats['feature_shift']}, subpixel={fp_stats['subpixel_mode']}, "
                 f"overflow={fp_stats['overflow_count']}, sat_rate={fp_stats['feature_sat_rate_pct']:.4f}%, "
@@ -1020,6 +1031,7 @@ def main():
                 f"max_subpel_det={fp_stats['max_subpel_det']}, max_corr_evals={fp_stats['max_corr_evals_per_frame']}, "
                 f"fb1d={fp_stats['subpel_fallback_1d_count']}, "
                 f"zeroed={fp_stats['subpel_zeroed_count']}, guard_trig={fp_stats['subpel_guard_trig_count']}, "
+                f"{damp_csv_str}"
                 f"ae_scalar={fp_stats['ae_scalar_mode']}, csbc_online={fp_stats['online_csbc_mode']}, state={fp_stats['csbc_state']}, "
                 f"csbc_upd={fp_stats['csbc_updates']}, csbc_rej={fp_stats['csbc_rejected']}, warm_frame={fp_stats['csbc_warmup_done_frame']}, "
                 f"ae_scale_q8=[{fp_stats['ae_scale_min_q8']},{fp_stats['ae_scale_max_q8']}], "
@@ -1128,6 +1140,9 @@ def main():
             "coast_exit_cnt": int(args.coast_exit_count),
             "zncc_coast_th": args.zncc_coast_th,
             "subpixel_method": args.subpixel_mode if args.numeric_mode == 'fixed' else "analytical_2d_paraboloid",
+            "clz_mag_bits": int(args.clz_mag_bits),
+            "tikh_cond_shift": int(args.tikh_cond_shift),
+            "tikh_damp_shift": int(args.tikh_damp_shift),
             "subpel_clamp63": bool(args.subpel_clamp63),
             "subpel_den_damp_q12": int(args.subpel_den_damp_q12),
             "recenter_hill_climb": bool(args.recenter_hill_climb),
@@ -1291,6 +1306,8 @@ def main():
     print(f"  相關搜尋估算算力  : r={search_radius} ({search_candidates} 點), CorrMAC ~ {corr_macs_per_frame}/frame")
     if fp_stats is not None:
         extra_sp = f" | Zeroed={fp_stats['subpel_zeroed_count']} | GuardTrig={fp_stats['subpel_guard_trig_count']}" if (fp_stats['subpel_zeroed_count'] or fp_stats['subpel_guard_trig_count'] or fp_stats['subpixel_mode'] in ('parabolic_2d_force', 'parabolic_2d_zero')) else ""
+        if fp_stats['subpixel_mode'] == 'parabolic_2d_tikhonov' or fp_stats['subpel_damp_trig_count'] > 0:
+            extra_sp += f" | DampTrig={fp_stats['subpel_damp_trig_count']}"
         print(f"  Stage B 定點統計  : {fp_stats['feature_bits']}b>>{fp_stats['feature_shift']} | Overflow={fp_stats['overflow_count']} | Sat={fp_stats['feature_sat_rate_pct']:.4f}% | MaxFiltAcc={fp_stats['max_filter_acc']} | MaxCorrAcc={fp_stats['max_corr_acc']} | MaxDet={fp_stats['max_subpel_det']} | MaxCorrEvals={fp_stats['max_corr_evals_per_frame']} | FB1D={fp_stats['subpel_fallback_1d_count']}{extra_sp}")
         print(f"  Stage C 自適應統計: AE={fp_stats['ae_scalar_mode']} scale=[{fp_stats['ae_scale_min_q8']}..{fp_stats['ae_scale_max_q8']}]/256 | CSBC={fp_stats['online_csbc_mode']} ({fp_stats['csbc_state']}) upd={fp_stats['csbc_updates']} rej={fp_stats['csbc_rejected']} warm={fp_stats['csbc_warmup_done_frame']} B00={fp_stats['final_bs00_q8']}")
         print(f"  Stage D 雙路徑統計: mode={fp_stats['surface_mode']}, active={fp_stats['active_surface']}, switches={fp_stats['surface_switches']}, glass_frames={fp_stats['glass_frames']}, desk_frames={fp_stats['desk_frames']}")

@@ -32,7 +32,7 @@
      ```
 - **核心交付檔案總覽**：
   - [`c_core/`](c_core/) 與 [`c_core/standalone_dll/`](c_core/standalone_dll/)：100% 獨立零相依 C99 定點核心與 37 匯出 ABI `libnavi.dll`（含 `tog_power.h/.c` Multi-Stage `Run0..3`＋`CSBC 1-pt` 喚醒、`tog_landing.c` 與 `tog_tracker.c` 全場景 Desk/Glass 空中重捕獲）。
-  - [`fixed_point_core.py`](fixed_point_core.py) & [`run_normal_mode.py`](run_normal_mode.py) & [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：`47` 個 `CANONICAL_CFG_KEYS`（含 5 個 `Landing*` 鍵與 `GthMode`）＋ `9` 個 `DLL_ONLY_CFG_KEYS`，100% 同步 C99 `FixedPointLandingAcq`；含 4 個 Python 端實驗用次像素退避消融模式（`parabolic_2d_force`、`parabolic_2d_zero`、`parabolic_2d_decomp_guard_m`、`parabolic_2d_approx_guard_m`）、`--clz-mag-bits`、輸出別名 CSV 與 `latest/` 同步（含 `PermissionError` 防護）、以及 `--gth-mode` / `--no-circle-gth` 單欄放大主軌跡繪圖。
+  - [`fixed_point_core.py`](fixed_point_core.py) & [`run_normal_mode.py`](run_normal_mode.py) & [`cfg/tog_tracker.cfg`](cfg/tog_tracker.cfg)：`47` 個 `CANONICAL_CFG_KEYS`（含 5 個 `Landing*` 鍵與 `GthMode`）＋ `9` 個 `DLL_ONLY_CFG_KEYS`，100% 同步 C99 `FixedPointLandingAcq`；含 5 個 Python 端實驗用次像素消融模式（`parabolic_2d_force`、`parabolic_2d_zero`、`parabolic_2d_tikhonov`、`parabolic_2d_decomp_guard_m`、`parabolic_2d_approx_guard_m`）、`--clz-mag-bits`、`--tikh-cond-shift` / `--tikh-damp-shift`、輸出別名 CSV 與 `latest/` 同步（含 `PermissionError` 防護）、以及 `--gth-mode` / `--no-circle-gth` 單欄放大主軌跡繪圖。
   - [`handoff_2602/`](handoff_2602/) & [`export_rtl_vectors.py`](export_rtl_vectors.py)：2602 2D 次像素 2,500 筆向量 C99 交接包與全管線 RTL Testbench `.hex` 匯出工具。
   - [`run_regression_suite.py`](run_regression_suite.py)：涵蓋 `v1..v5` 五大端到端測試閘門。
 
@@ -67,6 +67,10 @@
   - `parabolic_2d_force` / `parabolic_2d_zero`（`CLZ S13` 取消 1D 退避）：三檔共 240,000 幀 `GuardTrig = 0 / Zeroed = 0 / FB1D = 0`，與 `parabolic_2d` 逐位元一致（`perp_RMSE = 0.0420 / 0.0265 / 0.0268 px`, `rev_glitch = 5,546 / 6,370 / 5,717`）。
   - `parabolic_2d_decomp_guard_m`：`FB1D` 由 `17,612 / 17,586 / 16,740` 歸 `0`，`perp_RMSE` 由 `0.2044 / 0.1905 / 0.1559` 降至 `0.0383 / 0.0285 / 0.0335 px`，但 `rev_glitch` 仍達 `15,111 / 15,764 / 13,511`（遠高於 `parabolic_2d`）。
   - `parabolic_2d_approx_guard_m`：`FB1D` 由 `16,578 / 17,610 / 16,272` 歸 `0`，`perp_RMSE` 降至 `0.0468 / 0.0348 / 0.0390 px`，惟 `perp_ptp` 擴大至 `0.2765~0.2994 px` 且 `17_NG` `rev_glitch` 升至 `14,861`。
+- **旋轉不變條件式對角線阻尼 `parabolic_2d_tikhonov` 消融（Python 端，不改 C99 / 47 鍵 cfg，全 55 組 `Overflow = 0`）**：
+  - `C_L_Stripes.raw`（`box2_saddle3 4b>>5, none`, 30k 幀）：`parabolic_2d` `FB1D=1,556, border_hit=70.67%, E_close=1.42 px, Leg2 perp_RMSE=0.3416 / ptp=1.9771 px` → 預設 `tikh_S13_c1_d4` 降至 `FB1D=0, DampTrig=29,266, border_hit=3.66%, E_close=0.38 px, Leg2 perp_RMSE=0.0787 / ptp=0.4886 px`；`tikh_S9_c1_d4` `FB1D=0, border_hit=4.32%, E_close=0.43 px, Leg2 perp_RMSE=0.0727 / ptp=0.4684 px`；`tikh_S13_c1_d5` Leg2 最佳 `perp_RMSE=0.0439 / ptp=0.2477 px`（惟 `border_hit=16.35%`）；全阻尼組於極慢速條紋之 `rev_glitch`（`10,061~14,094`）高於 `parabolic_2d`（`5,268`）。
+  - `15/16/17_NG`（`box2_saddle3 4b>>5, none`, 各 80k 幀）：`tikh_S13` 與 `tikh_S9` 皆 **`DampTrig = 0 / 0 / 0`**，與既有 `parabolic_2d` / `clz_s9` 100% 逐位元一致（零誤觸發）；`tikh_S7` 僅於 `15_NG` 觸發 2 次。
+  - `P3950_Circle_0.8inch_1rev_0.1ips-1.raw`（`bandpass3x7, csbc, 8b>>5`, 26,068 幀）：全 9 組 `DampTrig` 僅 `43~60` 次（`<0.23%`），`radius = 664.48~666.38 px`（基準 `664.89 px`），**零增益縮水**；`tikh_S13_c1_d4` `E_close` 由 `21.32` 降至 `15.11 px`、`RadRMSE` 由 `13.35` 降至 `13.19 px`。
 
 ---
 

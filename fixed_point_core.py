@@ -1620,6 +1620,136 @@ def subpel_parabolic_2d_zero_fixed(patch_int, subpel_bit=5, return_meta=False, b
     return dx_out, dy_out, False
 
 
+def subpel_parabolic_2d_tikhonov_fixed(
+    patch_int,
+    subpel_bit=5,
+    return_meta=False,
+    bw_out=None,
+    clz_mag_bits=12,
+    tikh_cond_shift=1,
+    tikh_damp_shift=4,
+):
+    """
+    實驗模式: 旋轉不變「條件式對角線阻尼 (Conditional Tikhonov Damping)」2D 拋物面次像素求解
+      - 前段係數萃取 (a1..a5)、CLZ 動態正規化至 S(clz_mag_bits+1) 與 det = 4*a3*a4 - a5^2
+        與 subpel_parabolic_2d_fixed 完全一致；當 tikh_damp_shift == 0 時與 parabolic_2d 逐位元相同。
+      - 當 a3 < 0 and a4 < 0 and tikh_damp_shift > 0 時，檢查旋轉不變條件數判準：
+          s_avg = ((-a3) + (-a4)) >> 1  (嚴格落於 [0, max_mag]，複用既有乘法器)
+          s2    = s_avg * s_avg
+          thr   = (s2 << 1) >> tikh_cond_shift
+                  (0: 2*s2 [κ>5.8], 1: s2 [κ>13.9, 預設], 2: s2>>1 [κ>30.0], 3: s2>>2 [κ>62.0])
+        若 det < thr，施加對角線阻尼 lam = max(1, ((-a3) + (-a4)) >> tikh_damp_shift)：
+          a3_r = a3 - lam, a4_r = a4 - lam
+        若 max(|a3_r|, |a4_r|) > max_mag，將 a1, a2, a3_r, a4_r, a5 同步以 sym_round_rshift(..., 1)
+        等比縮放並夾限於 ±max_mag，再重算 det = 4*a3*a4 - a5^2。
+      - 若阻尼後仍 det <= 0 or a3 >= 0 or a4 >= 0（如深鞍點），安全退回 _p1d()。
+    回傳:
+      return_meta='full': (dx_q, dy_q, used_fallback_1d, abs_det, ovf_cnt, damp_trig)
+      return_meta=True  : (dx_q, dy_q, used_fallback_1d, abs_det, ovf_cnt)
+      return_meta=False : (dx_q, dy_q, used_fallback_1d)
+    """
+    z = patch_int
+    a1 = 2 * int(z[0, 2] - z[0, 0] + z[1, 2] - z[1, 0] + z[2, 2] - z[2, 0])
+    a2 = 2 * int(z[2, 0] - z[0, 0] + z[2, 1] - z[0, 1] + z[2, 2] - z[0, 2])
+    a3 = 2 * int(
+        (int(z[0, 2]) + int(z[0, 0]) - 2 * int(z[0, 1]))
+        + (int(z[1, 2]) + int(z[1, 0]) - 2 * int(z[1, 1]))
+        + (int(z[2, 2]) + int(z[2, 0]) - 2 * int(z[2, 1]))
+    )
+    a4 = 2 * int(
+        (int(z[2, 0]) + int(z[0, 0]) - 2 * int(z[1, 0]))
+        + (int(z[2, 1]) + int(z[0, 1]) - 2 * int(z[1, 1]))
+        + (int(z[2, 2]) + int(z[0, 2]) - 2 * int(z[1, 2]))
+    )
+    a5 = 3 * int(int(z[2, 2]) - int(z[2, 0]) - int(z[0, 2]) + int(z[0, 0]))
+    if bw_out is not None:
+        bw_out['a1_a2_a5'] = max(abs(a1), abs(a2), abs(a5))
+        bw_out['dx_dy'] = max(abs(a3) << 1, abs(a4) << 1)
+
+    mag_bits = int(clz_mag_bits)
+    max_mag = (1 << mag_bits) - 1
+    m = max(abs(a1), abs(a2), abs(a3), abs(a4), abs(a5))
+    sh = max(0, m.bit_length() - mag_bits)
+    if sh > 0:
+        a1 = max(-max_mag, min(max_mag, sym_round_rshift(a1, sh)))
+        a2 = max(-max_mag, min(max_mag, sym_round_rshift(a2, sh)))
+        a3 = max(-max_mag, min(max_mag, sym_round_rshift(a3, sh)))
+        a4 = max(-max_mag, min(max_mag, sym_round_rshift(a4, sh)))
+        a5 = max(-max_mag, min(max_mag, sym_round_rshift(a5, sh)))
+
+    det = 4 * a3 * a4 - a5 * a5
+    lim = 1 << (subpel_bit - 1)
+    det_bits = 2 * mag_bits + 4
+    num_bits = 2 * mag_bits + 3
+    det_hi = (1 << (det_bits - 1)) - 1
+    det_lo = -(1 << (det_bits - 1))
+    num_hi = (1 << (num_bits - 1)) - 1
+    num_lo = -(1 << (num_bits - 1))
+    ovf = 1 if (det > det_hi or det < det_lo) else 0
+
+    damp_trig = False
+    damp_sh = int(tikh_damp_shift)
+    if a3 < 0 and a4 < 0 and damp_sh > 0:
+        s_avg = ((-a3) + (-a4)) >> 1
+        s2 = s_avg * s_avg
+        thr = (s2 << 1) >> int(tikh_cond_shift)
+        if det < thr:
+            damp_trig = True
+            lam = max(1, ((-a3) + (-a4)) >> damp_sh)
+            a3_r = a3 - lam
+            a4_r = a4 - lam
+            if max(abs(a3_r), abs(a4_r)) > max_mag:
+                a1 = max(-max_mag, min(max_mag, sym_round_rshift(a1, 1)))
+                a2 = max(-max_mag, min(max_mag, sym_round_rshift(a2, 1)))
+                a3 = max(-max_mag, min(max_mag, sym_round_rshift(a3_r, 1)))
+                a4 = max(-max_mag, min(max_mag, sym_round_rshift(a4_r, 1)))
+                a5 = max(-max_mag, min(max_mag, sym_round_rshift(a5, 1)))
+            else:
+                a3 = a3_r
+                a4 = a4_r
+            det = 4 * a3 * a4 - a5 * a5
+            if det > det_hi or det < det_lo:
+                ovf += 1
+
+    if bw_out is not None:
+        bw_out['det_or_den'] = abs(det)
+
+    if det <= 0 or a3 >= 0 or a4 >= 0:
+        def _p1d(s1, s2, s3):
+            den = 2 * (2 * int(s2) - int(s1) - int(s3))
+            if den <= 0:
+                return 0
+            num = int(s3) - int(s1)
+            v = frac_div_sat1_round(num, den, frac_bits=subpel_bit)
+            return max(-lim, min(lim, v))
+
+        dx_fb = _p1d(z[1, 0], z[1, 1], z[1, 2])
+        dy_fb = _p1d(z[0, 1], z[1, 1], z[2, 1])
+        if return_meta == 'full':
+            return dx_fb, dy_fb, True, abs(det), ovf, damp_trig
+        if return_meta:
+            return dx_fb, dy_fb, True, abs(det), ovf
+        return dx_fb, dy_fb, True
+
+    num_x = -2 * a4 * a1 + a5 * a2
+    num_y = -2 * a3 * a2 + a5 * a1
+    if bw_out is not None:
+        bw_out['det_or_den'] = max(abs(det), abs(num_x), abs(num_y))
+    if num_x > num_hi or num_x < num_lo:
+        ovf += 1
+    if num_y > num_hi or num_y < num_lo:
+        ovf += 1
+    dx_q = frac_div_sat1_round(num_x, det, frac_bits=subpel_bit)
+    dy_q = frac_div_sat1_round(num_y, det, frac_bits=subpel_bit)
+    dx_out = max(-lim, min(lim, dx_q))
+    dy_out = max(-lim, min(lim, dy_q))
+    if return_meta == 'full':
+        return dx_out, dy_out, False, abs(det), ovf, damp_trig
+    if return_meta:
+        return dx_out, dy_out, False, abs(det), ovf
+    return dx_out, dy_out, False
+
+
 def subpel_parabolic_2d_decomp_guard_m_fixed(patch_int, subpel_bit=5, return_meta=False, bw_out=None,
                                              clamp_q6_63=False, den_damp_q12=0):
     """
@@ -1776,7 +1906,7 @@ class FixedPointTracker:
                  sup_jtr_in_cnt=10, hyster_mode=0, hyster_step_thd_q8=32,
                  hyster_diag_min_len_q8=64,
                  subpel_clamp63=False, subpel_den_damp_q12=0, recenter_hill_climb=False,
-                 clz_mag_bits=12,
+                 clz_mag_bits=12, tikh_cond_shift=1, tikh_damp_shift=4,
                  raw_shrink_bit=0, fpn_extra_mode='off',
                  landing_pred_mode='off', landing_max_range=16, landing_confirm_frames=2,
                  landing_sim_thd_q6=22, landing_max_frames=24,
@@ -1793,6 +1923,8 @@ class FixedPointTracker:
         self.subpel_clamp63 = bool(subpel_clamp63)
         self.subpel_den_damp_q12 = max(0, int(subpel_den_damp_q12))
         self.clz_mag_bits = int(clz_mag_bits)
+        self.tikh_cond_shift = int(tikh_cond_shift)
+        self.tikh_damp_shift = int(tikh_damp_shift)
         self.recenter_hill_climb = bool(recenter_hill_climb)
         self.zero_mean_cov = bool(zero_mean_cov)
 
@@ -2006,6 +2138,7 @@ class FixedPointTracker:
             'subpel_fallback_1d_count': 0,
             'subpel_zeroed_count': 0,
             'subpel_guard_trig_count': 0,
+            'subpel_damp_trig_count': 0,
         }
         self._validate_filter_config()
         self._bw_raw_bits = int(raw_bits) if raw_bits is not None else None
@@ -2103,6 +2236,9 @@ class FixedPointTracker:
             det_bits = 2 * self.clz_mag_bits + 4
             tag = 'force' if sm == 'parabolic_2d_force' else 'zero'
             det_formula = f"S{det_bits} (CLZ S{self.clz_mag_bits + 1} {tag})"
+        elif sm == 'parabolic_2d_tikhonov':
+            det_bits = 2 * self.clz_mag_bits + 4
+            det_formula = f"S{det_bits} (CLZ S{self.clz_mag_bits + 1} tikh)"
         elif sm == 'parabolic_2d_clz_s11':
             det_bits, det_formula = 24, "S24 (CLZ S11)"
         elif sm == 'parabolic_2d_clz_s10':
@@ -2674,6 +2810,21 @@ class FixedPointTracker:
                 self.fp_stats['subpel_guard_trig_count'] += 1
             if zeroed:
                 self.fp_stats['subpel_zeroed_count'] += 1
+        elif self.subpixel_mode == 'parabolic_2d_tikhonov':
+            dx_q, dy_q, fb1d, abs_det, ovf, damp_trig = subpel_parabolic_2d_tikhonov_fixed(
+                patch_int, subpel_bit=self.subpel_bit, return_meta='full', bw_out=bw,
+                clz_mag_bits=self.clz_mag_bits,
+                tikh_cond_shift=self.tikh_cond_shift,
+                tikh_damp_shift=self.tikh_damp_shift,
+            )
+            if abs_det > self.fp_stats['max_subpel_det']:
+                self.fp_stats['max_subpel_det'] = abs_det
+            if ovf > 0:
+                self.fp_stats['overflow_count'] += ovf
+            if damp_trig:
+                self.fp_stats['subpel_damp_trig_count'] += 1
+            if fb1d:
+                self.fp_stats['subpel_fallback_1d_count'] += 1
         elif self.subpixel_mode in ('parabolic_2d_decomp_max_q6', 'parabolic_2d_decomp_max_q7', 'parabolic_2d_decomp_max_q8'):
             qb = 6 if self.subpixel_mode.endswith('_q6') else (7 if self.subpixel_mode.endswith('_q7') else 8)
             dx_q, dy_q, fb1d, abs_den, ovf = subpel_parabolic_2d_decomp_max_fixed(
@@ -3963,7 +4114,10 @@ class FixedPointTracker:
             'subpel_fallback_1d_count': self.fp_stats['subpel_fallback_1d_count'],
             'subpel_zeroed_count': self.fp_stats['subpel_zeroed_count'],
             'subpel_guard_trig_count': self.fp_stats['subpel_guard_trig_count'],
+            'subpel_damp_trig_count': self.fp_stats['subpel_damp_trig_count'],
             'clz_mag_bits': self.clz_mag_bits,
+            'tikh_cond_shift': self.tikh_cond_shift,
+            'tikh_damp_shift': self.tikh_damp_shift,
             'ae_scalar_mode': self.ae_scalar_mode,
             'online_csbc_mode': self.online_csbc_mode,
             'csbc_state': self.csbc_state,
