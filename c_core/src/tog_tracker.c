@@ -1513,6 +1513,19 @@ bool tog_tracker_step(
         squal_int = (cur_var_q8 > 0) ? (int32_t)(((int64_t)cur_var_q8 * 25) >> 8) : 0;
 
         bool raw_energy_ok = (best_score >= t->th_coast_sc_q8) && (cur_var_q8 >= t->th_coast_var_q8);
+        if (raw_energy_ok && t->cfg.coast_sim_thd_q8 > 0) {
+            /*
+             * Textureless white-noise drift guard (0 divisions, 0 SRAM):
+             * Pure temporal sensor noise has large single-frame cur_var_q8 (~20,000)
+             * yet low inter-frame best_score (~2,500 => rho ~0.12-0.23), and its 9
+             * independent lags fool Peak-to-Mean sharpness. Enforcing
+             * best_score / cur_var_q8 >= CoastSimThdQ8 / 256 cleanly blocks noise jumps.
+             */
+            if (best_score <= 0 || cur_var_q8 <= 0 ||
+                (best_score << 8) < (int64_t)cur_var_q8 * t->cfg.coast_sim_thd_q8) {
+                raw_energy_ok = false;
+            }
+        }
         if (t->landing.mode != TOG_LANDING_OFF) {
             /*
              * CSBC Glass mid-flight loss-of-lock fuse (only when LandingPredMode != off):
@@ -1600,15 +1613,17 @@ bool tog_tracker_step(
             t->coast_recover_cnt = 0;
         }
 
+        bool coast_halted = false;
         if (is_coasting) {
             if (t->cfg.max_coast_frames > 0 && t->consec_coast >= t->cfg.max_coast_frames) {
-                /* Runaway skating guard: halt inertia cleanly after extended textureless gap */
+                /* Runaway skating guard: halt inertia cleanly and refresh ref_feat so new dust wakes immediately */
+                coast_halted = true;
                 t->vx_q8 = 0;
                 t->vy_q8 = 0;
                 fdx_q8   = 0;
                 fdy_q8   = 0;
-                dx_q8    = t->last_dx_q8;
-                dy_q8    = t->last_dy_q8;
+                dx_q8    = 0;
+                dy_q8    = 0;
                 update_velocity_fixed(t, 0, 0, true);
             } else {
                 fdx_q8 = t->vx_q8;
@@ -1679,7 +1694,7 @@ bool tog_tracker_step(
         }
 
         int64_t dist2_q16 = (int64_t)t->last_dx_q8 * t->last_dx_q8 + (int64_t)t->last_dy_q8 * t->last_dy_q8;
-        if ((dist2_q16 >= t->kf_d2_q16 && cur_var_q8 >= t->th_kf_var_q8) || (dist2_q16 >= t->max_d2_q16)) {
+        if (coast_halted || (dist2_q16 >= t->kf_d2_q16 && cur_var_q8 >= t->th_kf_var_q8) || (dist2_q16 >= t->max_d2_q16)) {
             memcpy(t->ref_feat, t->cur_feat, feat_bytes);
             t->ref_idx      = frame_idx;
             t->ref_bg_level = t->cur_bg_level;
@@ -1689,10 +1704,14 @@ bool tog_tracker_step(
             kf_updated = true;
         }
 
-        if (t->cfg.online_csbc_mode == TOG_ONLINE_CSBC_LIFECYCLE_0A && t->bs_valid) {
-            if (cur_raw_var_q8 > 0 && cur_raw_var_q8 < (int32_t)(((int64_t)t->csbc_bs00_q8 * 3) >> 2)) {
+        if ((t->cfg.online_csbc_mode == TOG_ONLINE_CSBC_LIFECYCLE_0A && t->bs_valid) ||
+            (t->cfg.csbc_cold_robust && t->csbc_updates > 0)) {
+            bool overest = (cur_raw_var_q8 > 0 && cur_raw_var_q8 < (int32_t)(((int64_t)t->csbc_bs00_q8 * 3) >> 2)) ||
+                           (t->cfg.csbc_cold_robust && best_score < 0 && cur_raw_var_q8 > 0);
+            if (overest) {
                 t->bs_overest_cnt++;
-                if (t->bs_overest_cnt >= 16) {
+                int32_t overest_lim = (t->cfg.online_csbc_mode == TOG_ONLINE_CSBC_LIFECYCLE_0A) ? 16 : 24;
+                if (t->bs_overest_cnt >= overest_lim) {
                     const int32_t Lc = t->csbc_max_lag;
                     const int32_t side_c = 2 * Lc + 1;
                     const int32_t total_c = side_c * side_c;
@@ -1703,7 +1722,9 @@ bool tog_tracker_step(
                     t->base_bs00_q8 = i32_max(1, t->bs_table_q8[Lc * side_c + Lc]);
                     update_csbc_thresholds(t, t->base_bs00_q8);
                     t->bs_overest_cnt = 0;
-                    t->bs_fast_adapt_rem = 2;
+                    if (t->cfg.online_csbc_mode == TOG_ONLINE_CSBC_LIFECYCLE_0A) {
+                        t->bs_fast_adapt_rem = 2;
+                    }
                 }
             } else {
                 t->bs_overest_cnt = 0;

@@ -67,6 +67,9 @@
   - **硬體壞幀守門員（`tog_opm_exports.c`）**：偵測 `20MHz-1,2,4,5,6` 內 1~100 幀超出 10-bit 範圍（`-23,698 ~ +23,270`）之 FX3/FPGA 錯位破圖並丟棄保護（附 30 幀穩定緩衝），全 8 檔 **`ovf` 由 `87 / 52 / 7` 全部歸 `0`**。
   - **`CsbcColdRobust=1`（`tog_config.h/.c` + `tog_tracker.c`, 預設 `0` 保離線 Bit-True 0 差異）**：延後初次建表至 `>=60f`（要求 `<0.50` 嚴格去相關）、允許 `B_S` 向下快速收斂回真正 FPN 地板、並防止強微塵（`10MHz-1` `Resid/FPN=1105%`）卡死在 `upd=0`：
     - `20MHz-3.raw` 亂飄 `NetR` 由 `8,841 -> 1,049 counts` (**-88.1%**, `upd=13`)；`20MHz-5.raw` 由 `+5,981 / ovf=52 -> NetR=477 / ovf=0` (**-92.0%**)；`20MHz-6.raw` 由 `-1,738 -> NetR=282` (**-83.8%**)；`20MHz-4.raw` 由 `0.0%` 卡死恢復至 `NonZ=53.9%`；`10MHz-1.raw` 由 `NonZ=41.8% (upd=3) -> 68.4% (upd=7)`。
+  - **`CoastSimThdQ8` 無特徵白雜訊防亂飄閘門＋煞停刷新 `ref_feat`＋負分毒表消腫（`10MHz-亂跳*.raw` 5 檔實測，全程 `Overflow = 0`）**：
+    - 物理成因：Leo 10-bit 讀取白雜訊於無特徵乾淨玻璃仍有 `cur_var_q8 ≈ 21,000`，但跨幀互相關僅 `2,500~2,900`（`rho = 0.12~0.23`），其 9 格獨立尖刺可繞過 `CoastSharpThdQ8` 引發亂跳；此外舊版 `MaxCoastFrames` 煞停未刷新 `ref_feat` 導致滑回微塵區仍被舊參考幀死鎖。
+    - 實測成果（`CoastSimThdQ8=64 (0.25) + MaxCoastFrames=6 + CoastDecayInterval=2 + CoastExitCount=2 + CsbcColdRobust=1`）：`10MHz-亂跳` `NetR` **`8,891 -> 159` (-98.2%)**、`Fast>=3` **`4,981 -> 9 幀` (-99.82%)**；`亂跳1` `Fast` `896 -> 44` (-95.1%)；`亂跳2` `887 -> 322` (-63.7%)；`亂跳3` `NetR` `2,669 -> 308` (-88.5%)、`Fast` `1,151 -> 199` (-82.7%)；`亂跳4` `NetR` `3,206 -> 2,021`、`Fast` `638 -> 372`（相較 `rob0` 的 `2,288` 降幅顯著）。
 - **2D Parabolic 退避機制與 `guard_M` 消融實驗（Python 端，不改 C99 / 預設值，`15/16/17_NG`, `box2_saddle3 4b>>5`, `fpn=none`, 全數 `Overflow = 0`）**：
   - `parabolic_2d_force` / `parabolic_2d_zero`（`CLZ S13` 取消 1D 退避）：三檔共 240,000 幀 `GuardTrig = 0 / Zeroed = 0 / FB1D = 0`，與 `parabolic_2d` 逐位元一致（`perp_RMSE = 0.0420 / 0.0265 / 0.0268 px`, `rev_glitch = 5,546 / 6,370 / 5,717`）。
   - `parabolic_2d_decomp_guard_m`：`FB1D` 由 `17,612 / 17,586 / 16,740` 歸 `0`，`perp_RMSE` 由 `0.2044 / 0.1905 / 0.1559` 降至 `0.0383 / 0.0285 / 0.0335 px`，但 `rev_glitch` 仍達 `15,111 / 15,764 / 13,511`（遠高於 `parabolic_2d`）。
