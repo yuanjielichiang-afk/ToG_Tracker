@@ -126,6 +126,7 @@ typedef struct {
     int32_t           max_coast_frames;       /* default 0=unlimited (bit-exact); >0 caps runaway skating */
     int32_t           coast_sharp_thd_q8;     /* default 128 */
     int32_t           coast_sim_thd_q8;       /* default 0 (bit-exact); >0 enforces best_score/cur_var >= thd/256 against textureless noise drift */
+    int32_t           coast_ridge_thd_q8;     /* default 0 (bit-exact); >0 enforces 4*det(H)/tr(H)^2 >= thd/256 against 1D parallel-line aperture jumps */
     int32_t           coast_exit_count;       /* default 1 */
     int32_t           keyframe_dist_q8;       /* default 2.5 * 256 = 640 */
     int32_t           squal_th_int;           /* default 5 */

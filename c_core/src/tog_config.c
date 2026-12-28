@@ -77,6 +77,7 @@ void tog_config_set_defaults(TogConfig *cfg) {
     cfg->max_coast_frames         = 0;
     cfg->coast_sharp_thd_q8       = 128;
     cfg->coast_sim_thd_q8         = 0;
+    cfg->coast_ridge_thd_q8       = 0;
     cfg->coast_exit_count         = 1;
     cfg->keyframe_dist_q8         = 640; /* 2.5 px */
     cfg->squal_th_int             = 5;
@@ -226,6 +227,8 @@ bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
             cfg->coast_sharp_thd_q8 = atoi(tok);
         } else if (strcmp(key, "CoastSimThdQ8") == 0) {
             cfg->coast_sim_thd_q8 = atoi(tok);
+        } else if (strcmp(key, "CoastRidgeThdQ8") == 0) {
+            cfg->coast_ridge_thd_q8 = atoi(tok);
         } else if (strcmp(key, "CoastExitCount") == 0) {
             cfg->coast_exit_count = atoi(tok);
         } else if (strcmp(key, "KeyframeDist") == 0) {

@@ -1695,19 +1695,84 @@ bool tog_tracker_step(
                 maybe_hill_climb_patch(t, patch, &dx_int, &dy_int, true);
             }
 
-            TogSubpelOut sp = tog_subpel_eval_ex(
-                patch, t->cfg.subpixel_mode, t->subpel_bit,
-                t->cfg.subpel_clamp63, t->cfg.subpel_den_damp_q12);
-            if (sp.abs_det_or_den > t->max_subpel_det) t->max_subpel_det = sp.abs_det_or_den;
-            t->overflow_count += (uint32_t)sp.ovf_cnt;
-            if (sp.used_fallback_1d) t->subpel_fallback_1d_count++;
+            bool ridge_reject = false;
+            if (t->cfg.coast_ridge_thd_q8 > 0) {
+                /*
+                 * 1D Parallel-Line Aperture Guard (rotation-invariant Hessian isotropy):
+                 *   R_iso = 4 * det(H) / tr(H)^2 in [0, 1] (Q.8 = 256).
+                 * Normalized via CLZ shift to <=12-bit signed so det/tr^2 fit S26 with 0 overflow.
+                 * When R_iso < CoastRidgeThdQ8/256 (elongated 1D ridge), coast smoothly along
+                 * existing velocity instead of jumping 45 deg along normal flow.
+                 */
+                int64_t dx_sum = (2 * patch[1] - patch[2] - patch[0])
+                               + (2 * patch[4] - patch[5] - patch[3])
+                               + (2 * patch[7] - patch[8] - patch[6]);
+                int64_t dy_sum = (2 * patch[3] - patch[6] - patch[0])
+                               + (2 * patch[4] - patch[7] - patch[1])
+                               + (2 * patch[5] - patch[8] - patch[2]);
+                int64_t d_x = dx_sum << 2;
+                int64_t d_y = dy_sum << 2;
+                int64_t d_diag = patch[8] - patch[6] - patch[2] + patch[0];
+                int64_t a_5 = (d_diag << 1) + d_diag;
+                if (d_x <= 0 || d_y <= 0) {
+                    ridge_reject = true;
+                } else {
+                    int64_t mag = d_x;
+                    if (d_y > mag) mag = d_y;
+                    int64_t abs_a5 = (a_5 < 0) ? -a_5 : a_5;
+                    if (abs_a5 > mag) mag = abs_a5;
+                    int sh = 0;
+                    while (mag > 4095) {
+                        mag >>= 1;
+                        sh++;
+                    }
+                    int64_t sdx = d_x >> sh;
+                    int64_t sdy = d_y >> sh;
+                    int64_t sa5 = a_5 >> sh;
+                    int64_t det = sdx * sdy - sa5 * sa5;
+                    int64_t tr  = sdx + sdy;
+                    if (det <= 0 || (det << 10) < (tr * tr) * (int64_t)t->cfg.coast_ridge_thd_q8) {
+                        ridge_reject = true;
+                    }
+                }
+            }
 
-            int q_shift = 8 - t->subpel_bit;
-            dx_q8  = ((dx_int << t->subpel_bit) + sp.dx_q) << q_shift;
-            dy_q8  = ((dy_int << t->subpel_bit) + sp.dy_q) << q_shift;
-            fdx_q8 = dx_q8 - t->last_dx_q8;
-            fdy_q8 = dy_q8 - t->last_dy_q8;
-            update_velocity_fixed(t, fdx_q8, fdy_q8, false);
+            if (ridge_reject) {
+                is_coasting = true;
+                t->in_coasting = true;
+                t->coast_recover_cnt = 0;
+                t->coast_sharp_rejects++;
+                if (t->cfg.max_coast_frames > 0 && t->consec_coast >= t->cfg.max_coast_frames) {
+                    coast_halted = true;
+                    t->vx_q8 = 0;
+                    t->vy_q8 = 0;
+                    fdx_q8   = 0;
+                    fdy_q8   = 0;
+                    dx_q8    = 0;
+                    dy_q8    = 0;
+                    update_velocity_fixed(t, 0, 0, true);
+                } else {
+                    fdx_q8 = t->vx_q8;
+                    fdy_q8 = t->vy_q8;
+                    dx_q8  = t->last_dx_q8 + fdx_q8;
+                    dy_q8  = t->last_dy_q8 + fdy_q8;
+                    update_velocity_fixed(t, fdx_q8, fdy_q8, true);
+                }
+            } else {
+                TogSubpelOut sp = tog_subpel_eval_ex(
+                    patch, t->cfg.subpixel_mode, t->subpel_bit,
+                    t->cfg.subpel_clamp63, t->cfg.subpel_den_damp_q12);
+                if (sp.abs_det_or_den > t->max_subpel_det) t->max_subpel_det = sp.abs_det_or_den;
+                t->overflow_count += (uint32_t)sp.ovf_cnt;
+                if (sp.used_fallback_1d) t->subpel_fallback_1d_count++;
+
+                int q_shift = 8 - t->subpel_bit;
+                dx_q8  = ((dx_int << t->subpel_bit) + sp.dx_q) << q_shift;
+                dy_q8  = ((dy_int << t->subpel_bit) + sp.dy_q) << q_shift;
+                fdx_q8 = dx_q8 - t->last_dx_q8;
+                fdy_q8 = dy_q8 - t->last_dy_q8;
+                update_velocity_fixed(t, fdx_q8, fdy_q8, false);
+            }
         }
 
         t->global_x_q8 += fdx_q8;
