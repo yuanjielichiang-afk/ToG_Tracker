@@ -63,6 +63,10 @@
 - **v5 Part B 全場景 Skating（合成 Desk/Glass + 實拍 `C:\Data\Skating_Test` 21 檔 / 202 段）**：
   - **真實 Leo `Skating_Test`**：`off` `Hit@+25 = 135/202 (66.8%), DirOK = 83.2%` → **`proj1d / pyramid` `193/202 (95.5%), DirOK = 202/202 (100.0%), Fuse = 24, AvgUs = 16.6/16.9, Ovf = 0`**（其中 `AEOFF` 達 **`94/94 = 100%`**）。
   - **合成 Desk & Glass CSBC**：`Desk Lift-Land (8,-5)` `pyramid` `2f, VelRMSE=0.012 px/f`；`Desk Mid-Flight Reversal (7,4)` `proj1d/pyramid` `reacq=2, 2f, VelRMSE=0.005 px/f`；`Glass CSBC Lift-Land (4,-2)` `proj1d` `3f, VelRMSE=0.000, DispErr=17.89 px`（`off=332.90 px`）；`Glass CSBC Mid-Flight Reversal (3,2)` `proj1d` `reacq=1, 2f, VelRMSE=0.000, DispErr=17.39 px`（`off=356.88 px`）。
+- **FrogEye 實機 8 檔（`5MHz / 10MHz / 20MHz`, 各 10k 幀, `C:\PROJECT\ToG_Tracker\data\`）壞幀守門員＋`CsbcColdRobust=1` 實測（全數 `Overflow = 0`）**：
+  - **硬體壞幀守門員（`tog_opm_exports.c`）**：偵測 `20MHz-1,2,4,5,6` 內 1~100 幀超出 10-bit 範圍（`-23,698 ~ +23,270`）之 FX3/FPGA 錯位破圖並丟棄保護（附 30 幀穩定緩衝），全 8 檔 **`ovf` 由 `87 / 52 / 7` 全部歸 `0`**。
+  - **`CsbcColdRobust=1`（`tog_config.h/.c` + `tog_tracker.c`, 預設 `0` 保離線 Bit-True 0 差異）**：延後初次建表至 `>=60f`（要求 `<0.50` 嚴格去相關）、允許 `B_S` 向下快速收斂回真正 FPN 地板、並防止強微塵（`10MHz-1` `Resid/FPN=1105%`）卡死在 `upd=0`：
+    - `20MHz-3.raw` 亂飄 `NetR` 由 `8,841 -> 1,049 counts` (**-88.1%**, `upd=13`)；`20MHz-5.raw` 由 `+5,981 / ovf=52 -> NetR=477 / ovf=0` (**-92.0%**)；`20MHz-6.raw` 由 `-1,738 -> NetR=282` (**-83.8%**)；`20MHz-4.raw` 由 `0.0%` 卡死恢復至 `NonZ=53.9%`；`10MHz-1.raw` 由 `NonZ=41.8% (upd=3) -> 68.4% (upd=7)`。
 - **2D Parabolic 退避機制與 `guard_M` 消融實驗（Python 端，不改 C99 / 預設值，`15/16/17_NG`, `box2_saddle3 4b>>5`, `fpn=none`, 全數 `Overflow = 0`）**：
   - `parabolic_2d_force` / `parabolic_2d_zero`（`CLZ S13` 取消 1D 退避）：三檔共 240,000 幀 `GuardTrig = 0 / Zeroed = 0 / FB1D = 0`，與 `parabolic_2d` 逐位元一致（`perp_RMSE = 0.0420 / 0.0265 / 0.0268 px`, `rev_glitch = 5,546 / 6,370 / 5,717`）。
   - `parabolic_2d_decomp_guard_m`：`FB1D` 由 `17,612 / 17,586 / 16,740` 歸 `0`，`perp_RMSE` 由 `0.2044 / 0.1905 / 0.1559` 降至 `0.0383 / 0.0285 / 0.0335 px`，但 `rev_glitch` 仍達 `15,111 / 15,764 / 13,511`（遠高於 `parabolic_2d`）。
@@ -78,6 +82,7 @@
 1. **Glass CSBC 高速 Skating 上界 (`> L=4 px/f`)**：受限於 `CSBC 9×9` 表格最大延遲半徑 `L=4`，當玻璃上速度超過 `4 px/f`（壓測 `7.0 px/f`）時 `eff_r` 被夾限於 `4` 造成逾時或誤鎖定（`pyramid timeout`, `proj1d VelRMSE=10.16`）；若需更高速玻璃重鎖，下一階段須擴展 CSBC 至 `L=8` 或在 `ACQUIRING` 改用免查表 `bp3x7_r0` 粗搜。
 2. **`Sleep2 / Sleep3` 喚醒延遲量化與 `DeepClearBs=1` 盲區**：`div 64 / 256` 輪詢在極端省電下會產生對應 `54~156 ms (@1kHz)` 喚醒量化延遲；若設 `DeepClearBs=1` 清空 `B_S`，深睡醒後無灰塵乾淨玻璃將因 `obs00/min_var >= 0.75` 無法快速重建冷啟動表，故強烈建議保持預設 `DeepSleepClearBs : 0`（Retention Reg 保留 `123 B B_S`）。
 3. **跨環境數據相依提示**：`C:\Data\Skating_Test` 與 `14_鋸齒不對稱` 為本機大型 `.raw` 資料集（依規範不入版控）；若於無 `C:\Data` 環境執行 `verify_bittrue.py`，會自動退回 `data/leoDATA_FAMS/` 內建資料集。
+4. **實機 20MHz 時脈硬體壞幀與高 FPN 提醒**：實測 `20MHz (4024 fps)` 下 5/6 支錄影在開頭 40~180 幀（與 `20MHz-2` 尾段 `f>=9880`）出現超出 10-bit 範圍之錯位像素，且靜態 `FPN_std ≈ 24.5` 為 `5MHz (3.95)` 的 6.2 倍；DLL 端已加 10-bit 壞幀守門員與 `CsbcColdRobust=1` 保護，但實機測試仍強烈建議優先使用 **`10MHz (2012 fps)`**（0 壞幀、`resid_corr = 0.885`）。
 
 ---
 

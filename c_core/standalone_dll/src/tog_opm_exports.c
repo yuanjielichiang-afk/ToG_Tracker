@@ -75,6 +75,8 @@ struct OpmHandler {
 
     /* Runtime stats & diagnostic probe */
     int32_t  n_frames;
+    uint32_t bad_frames;
+    int32_t  bad_recover_cnt;
     bool     last_lifted;
     int32_t  latch_period;
     int32_t  latch_lift_cnt;
@@ -505,8 +507,8 @@ TOG_OPM_API ErrorCodes optmouse_open(OpmHandler *h, int frameRate) {
 TOG_OPM_API ErrorCodes optmouse_close(OpmHandler *h) {
     if (!h) return OPM_ERR_INITIALIZE;
     if (h->diag_fp) {
-        fprintf(h->diag_fp, "[TOG_STANDALONE_CLOSE] frames=%d ovf=%u csbc_upd=%d\n",
-                h->n_frames, h->last_out.overflow_count, h->last_out.csbc_updates);
+        fprintf(h->diag_fp, "[TOG_STANDALONE_CLOSE] frames=%d bad_f=%u ovf=%u csbc_upd=%d\n",
+                h->n_frames, h->bad_frames, h->last_out.overflow_count, h->last_out.csbc_updates);
         fclose(h->diag_fp);
         h->diag_fp = NULL;
     }
@@ -538,6 +540,44 @@ TOG_OPM_API ErrorCodes optmouse_perform(OpmHandler *h, Plane *curBuf, OpmDelta *
     if (ry0 + rh > fh) rh = fh - ry0;
 
     const int16_t *roi_ptr = curBuf->ptr + ry0 * st + rx0;
+
+    /* 0. Hardware corrupt-frame guard (reject out-of-range pixels e.g. 20MHz FX3/FPGA glitches) */
+    {
+        int32_t eff_bd = (bd > 0 && bd <= 14) ? bd : 10;
+        int32_t pix_max = (1 << eff_bd) - 1;
+        bool is_bad = false;
+        for (int32_t y = 0; y < rh && !is_bad; ++y) {
+            const int16_t *r = roi_ptr + y * st;
+            for (int32_t x = 0; x < rw; ++x) {
+                int32_t v = r[x];
+                if (v < 0 || v > pix_max) {
+                    is_bad = true;
+                    break;
+                }
+            }
+        }
+        if (is_bad) {
+            h->bad_frames++;
+            h->bad_recover_cnt = 30; /* wait 30 clean frames (~7.5ms@4kHz) so burst startup glitches settle before anchoring */
+            tog_tracker_on_lift_land(&h->bridge.tracker);
+            h->last_out.delta_x = 0;
+            h->last_out.delta_y = 0;
+            delta->x = 0;
+            delta->y = 0;
+            h->n_frames++;
+            return OPM_OK;
+        }
+        if (h->bad_recover_cnt > 0) {
+            h->bad_recover_cnt--;
+            tog_tracker_on_lift_land(&h->bridge.tracker);
+            h->last_out.delta_x = 0;
+            h->last_out.delta_y = 0;
+            delta->x = 0;
+            delta->y = 0;
+            h->n_frames++;
+            return OPM_OK;
+        }
+    }
 
     /* 1. Hardware AE/AG & 8-bit luminance stats */
     tog_ae_step(&h->ae, roi_ptr, rw, rh, st, bd - h->bridge.raw_shrink_bit, curBuf->aeIdx);

@@ -89,6 +89,7 @@ void tog_config_set_defaults(TogConfig *cfg) {
     cfg->csbc_max_lag             = 4;
     cfg->csbc_scan_lags_per_frame = 2;
     cfg->zero_anchor_init_samples = 1;
+    cfg->csbc_cold_robust         = false;
 
     cfg->surface_mode             = TOG_SURFACE_AUTO;
     cfg->initial_surface          = TOG_SURFACE_GLASS;
@@ -246,6 +247,8 @@ bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
             cfg->csbc_scan_lags_per_frame = atoi(tok);
         } else if (strcmp(key, "ZeroAnchorInitSamples") == 0) {
             cfg->zero_anchor_init_samples = atoi(tok);
+        } else if (strcmp(key, "CsbcColdRobust") == 0) {
+            cfg->csbc_cold_robust = (atoi(tok) != 0 || streq_ci(tok, "true") || streq_ci(tok, "on"));
         } else if (strcmp(key, "SurfaceMode") == 0) {
             if (streq_ci(tok, "auto"))        cfg->surface_mode = TOG_SURFACE_AUTO;
             else if (streq_ci(tok, "manual")) cfg->surface_mode = TOG_SURFACE_MANUAL;

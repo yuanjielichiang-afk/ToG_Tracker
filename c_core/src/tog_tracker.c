@@ -759,7 +759,8 @@ static bool update_online_csbc_fsm(
     const int32_t eff_cur_var_q8 = is_mini
         ? (int32_t)eval_cov_mini_anchor_self_q8(t, t->cur_feat, t->feat_w, t->feat_h)
         : cur_raw_var_q8;
-    const int64_t decorr_num = 192;
+    const bool robust_cold = t->cfg.csbc_cold_robust;
+    const int64_t decorr_num = (robust_cold && t->csbc_updates == 0 && (frame_idx - t->anchor_frame) < 160) ? 128 : 192;
     const int32_t L = t->csbc_max_lag;
     const int32_t side = 2 * L + 1;
     const int32_t total = side * side;
@@ -770,8 +771,11 @@ static bool update_online_csbc_fsm(
         t->csbc_updates < t->cfg.csbc_warmup_min) {
         t->csbc_state = TOG_CSBC_STATE_COLD_WARMUP;
         if (t->csbc_updates == 0) {
-            if ((frame_idx - t->anchor_frame) < 15) return false;
+            int32_t min_init_gap = robust_cold ? 60 : 15;
+            if ((frame_idx - t->anchor_frame) < min_init_gap) return false;
 
+            int32_t init_obs00 = 0;
+            int32_t init_min_var = 0;
             if (t->cfg.csbc_scan_lags_per_frame > 0) {
                 int32_t budget = i32_min(14, i32_max(t->cfg.csbc_scan_lags_per_frame, max_scan_budget));
                 if (!t->csbc_scan_active) {
@@ -781,6 +785,8 @@ static bool update_online_csbc_fsm(
                         : (int32_t)eval_cov_fixed_q8(t, t->anchor_feat, t->cur_feat, 0, 0, false);
                     t->frame_csbc_scan_evals++;
                     int32_t min_var = i32_min(t->anchor_var_q8, eff_cur_var_q8);
+                    init_obs00 = obs00;
+                    init_min_var = min_var;
                     if (obs00 <= 0 || obs00 >= (int32_t)tog_sym_round_rshift((int64_t)min_var * decorr_num, 8)) {
                         return false;
                     }
@@ -797,6 +803,8 @@ static bool update_online_csbc_fsm(
                     : (int32_t)eval_cov_fixed_q8(t, t->anchor_feat, t->cur_feat, 0, 0, false);
                 t->frame_csbc_scan_evals++;
                 int32_t min_var = i32_min(t->anchor_var_q8, eff_cur_var_q8);
+                init_obs00 = obs00;
+                init_min_var = min_var;
                 if (obs00 <= 0 || obs00 >= (int32_t)tog_sym_round_rshift((int64_t)min_var * decorr_num, 8)) {
                     return false;
                 }
@@ -805,7 +813,24 @@ static bool update_online_csbc_fsm(
                 t->frame_csbc_scan_evals += total;
             }
 
-            if (!is_clean_peak_sym) return false;
+            if (!is_clean_peak_sym) {
+                /*
+                 * Anti-deadlock guard (CsbcColdRobust=1): on high-dust glass (e.g. 10MHz Leo
+                 * where dust energy >> FPN), strong dust sidelobes can break center symmetry.
+                 * If we already waited >=120 frames and obs00 is well decorrelated (<25% var),
+                 * unlock with a conservative zero/low-bias initial table so tracking starts!
+                 */
+                int32_t obs00_sym = obs[L * side + L];
+                int32_t ref_var = (init_min_var > 0) ? init_min_var : i32_min(t->anchor_var_q8, eff_cur_var_q8);
+                if (robust_cold && (frame_idx - t->anchor_frame) >= 120 &&
+                    obs00_sym > 0 && obs00_sym < (ref_var >> 2)) {
+                    memset(obs, 0, sizeof(int32_t) * (size_t)total);
+                    obs[L * side + L] = obs00_sym;
+                    (void)init_obs00;
+                } else {
+                    return false;
+                }
+            }
 
             if (t->cfg.ae_scalar_mode == TOG_AE_SCALAR_RAW_SUM && t->bg_cal_level <= 0 && t->anchor_bg > 0) {
                 t->bg_cal_level = t->anchor_bg;
@@ -860,6 +885,10 @@ static bool update_online_csbc_fsm(
         int32_t obs00_sym = obs[L * side + L];
         if (is_clean_peak_sym && obs00_sym > 0 && obs00_sym <= (int32_t)(((int64_t)t->base_bs00_q8 * 3) >> 1)) {
             int sh = (t->csbc_updates == 1) ? 1 : ((t->csbc_updates < 4) ? 2 : 3);
+            /* Anti-poison downward floor: if a cleaner decorrelated sample is much lower, snap down fast! */
+            if (robust_cold && obs00_sym < (t->base_bs00_q8 * 3) / 4) {
+                sh = (obs00_sym < (t->base_bs00_q8 >> 1)) ? 0 : 1;
+            }
             for (int32_t i = 0; i < total; ++i) {
                 t->bs_table_q8[i] += (int32_t)tog_sym_round_rshift((int64_t)obs[i] - t->bs_table_q8[i], sh);
             }
@@ -917,8 +946,18 @@ static bool update_online_csbc_fsm(
 
     int32_t obs00 = obs[L * side + L];
     int32_t b00 = i32_max(1, t->bs_table_q8[L * side + L]);
-    if (!is_clean_peak_sym || obs00 < (b00 >> 1) || obs00 > (int32_t)(((int64_t)b00 * 3) >> 1)) {
+    bool allow_down_heal = robust_cold && is_clean_peak_sym && (obs00 > 0) && (obs00 < (b00 >> 1));
+    if (!is_clean_peak_sym || (!allow_down_heal && obs00 < (b00 >> 1)) || obs00 > (int32_t)(((int64_t)b00 * 3) >> 1)) {
         t->csbc_rejected++;
+    } else if (allow_down_heal) {
+        /* Anti-poison steady-state recovery: pull overestimated B_S down toward true static FPN floor */
+        for (int32_t i = 0; i < total; ++i) {
+            t->bs_table_q8[i] += (int32_t)tog_sym_round_rshift((int64_t)obs[i] - t->bs_table_q8[i], 1);
+        }
+        check_bs_s24_overflow(t);
+        t->base_bs00_q8 = i32_max(1, t->bs_table_q8[L * side + L]);
+        update_csbc_thresholds(t, t->base_bs00_q8);
+        t->csbc_updates++;
     } else {
         int32_t lim = i32_max(256, b00 >> 3);
         for (int32_t i = 0; i < total; ++i) {

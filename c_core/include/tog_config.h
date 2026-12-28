@@ -138,6 +138,7 @@ typedef struct {
     int32_t           csbc_max_lag;           /* default 4 */
     int32_t           csbc_scan_lags_per_frame; /* default 2 for real-time / 0 for burst */
     int32_t           zero_anchor_init_samples; /* default 1 */
+    bool              csbc_cold_robust;         /* 0=bit-exact legacy cold; 1=anti-poison downward floor + anti-deadlock */
 
     /* 5. Stage D (Auto Surface Classifier FSM) */
     TogSurfaceMode    surface_mode;
