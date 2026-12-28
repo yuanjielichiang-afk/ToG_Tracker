@@ -285,9 +285,11 @@ static int64_t eval_cov_fixed_q8(
 
     if (apply_csbc && t->has_bs_table) {
         const int32_t L = t->csbc_max_lag;
-        if (i32_abs(ux) <= L && i32_abs(uy) <= L) {
+        if ((i32_abs(ux) <= L && i32_abs(uy) <= L) || t->cfg.csbc_cold_robust) {
+            const int32_t cx = i32_clamp(ux, -L, L);
+            const int32_t cy = i32_clamp(uy, -L, L);
             const int32_t side = 2 * L + 1;
-            int64_t bval = t->bs_table_q8[(uy + L) * side + (ux + L)];
+            int64_t bval = t->bs_table_q8[(cy + L) * side + (cx + L)];
             if (t->frame_ae_scale_q8 != 256) {
                 bval = tog_sym_round_rshift(bval * t->frame_ae_scale_q8, 8);
             }
@@ -760,7 +762,13 @@ static bool update_online_csbc_fsm(
         ? (int32_t)eval_cov_mini_anchor_self_q8(t, t->cur_feat, t->feat_w, t->feat_h)
         : cur_raw_var_q8;
     const bool robust_cold = t->cfg.csbc_cold_robust;
-    const int64_t decorr_num = (robust_cold && t->csbc_updates == 0 && (frame_idx - t->anchor_frame) < 160) ? 128 : 192;
+    int64_t decorr_num = 192;
+    if (robust_cold && t->csbc_updates == 0) {
+        int32_t gap = frame_idx - t->anchor_frame;
+        if (gap < 160)      decorr_num = 128; /* 0.50: prevent premature 5ms poison table */
+        else if (gap < 240) decorr_num = 192; /* 0.75: standard decorrelation */
+        else                decorr_num = 244; /* 0.953: unlock ultra-high-FPN clean glass (e.g. P3950 column FPN) */
+    }
     const int32_t L = t->csbc_max_lag;
     const int32_t side = 2 * L + 1;
     const int32_t total = side * side;
@@ -1513,6 +1521,10 @@ bool tog_tracker_step(
         squal_int = (cur_var_q8 > 0) ? (int32_t)(((int64_t)cur_var_q8 * 25) >> 8) : 0;
 
         bool raw_energy_ok = (best_score >= t->th_coast_sc_q8) && (cur_var_q8 >= t->th_coast_var_q8);
+        if (raw_energy_ok && t->cfg.csbc_cold_robust && cur_var_q8 > 0 && best_score > (cur_var_q8 << 1)) {
+            /* Cauchy-Schwarz physical sanity guard: net cross-cov > 2x auto-var is impossible for real dust */
+            raw_energy_ok = false;
+        }
         if (raw_energy_ok && t->cfg.coast_sim_thd_q8 > 0) {
             /*
              * Textureless white-noise drift guard (0 divisions, 0 SRAM):
