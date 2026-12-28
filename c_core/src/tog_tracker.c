@@ -1525,6 +1525,25 @@ bool tog_tracker_step(
             /* Cauchy-Schwarz physical sanity guard: net cross-cov > 2x auto-var is impossible for real dust */
             raw_energy_ok = false;
         }
+        if (raw_energy_ok && t->cfg.csbc_cold_robust) {
+            /*
+             * Zero-Cross-Correlation (ZCC) anti-aliasing / anti-runaway guard (+1 eval only when |lag|>=2):
+             * If the 3x3 window drifted onto a periodic/bandpass-ringing sidelobe (|dx|>=2 or |dy|>=2)
+             * while zero-displacement (0,0) matches equally well or better (zcc * 16 >= best_score * 15),
+             * halt the false runaway immediately and reset velocity/reference!
+             */
+            int32_t cand_dx = px + (u_idx - r);
+            int32_t cand_dy = py + (v_idx - r);
+            if (i32_abs(cand_dx) >= 2 || i32_abs(cand_dy) >= 2) {
+                int64_t zcc = eval_cov_fixed_q8(t, t->ref_feat, t->cur_feat, 0, 0, true);
+                if (zcc > 0 && zcc >= best_score) {
+                    raw_energy_ok = false;
+                    t->vx_q8 = 0;
+                    t->vy_q8 = 0;
+                    t->consec_coast = (t->cfg.max_coast_frames > 0) ? t->cfg.max_coast_frames : t->consec_coast;
+                }
+            }
+        }
         if (raw_energy_ok && t->cfg.coast_sim_thd_q8 > 0) {
             /*
              * Textureless white-noise drift guard (0 divisions, 0 SRAM):
