@@ -1191,9 +1191,10 @@ void tog_tracker_init(
         apply_surface_profile(t, t->cfg.initial_surface);
     } else {
         t->active_surface = (t->active_filter == TOG_FILTER_CORNER3X3) ? TOG_SURFACE_DESK : TOG_SURFACE_GLASS;
-        if (t->has_bs_table) {
+        if (t->has_bs_table || t->cfg.fpn_mode == TOG_FPN_PIXEL_MED3) {
             int64_t kf_q8 = i32_min(t->cfg.keyframe_dist_q8, 2 * 256);
-            int64_t mx_q8 = i32_min(6 * 256, i32_max(640, (t->csbc_max_lag * 256) - 128));
+            int32_t eff_lag = (t->csbc_max_lag > 0) ? t->csbc_max_lag : 4;
+            int64_t mx_q8 = i32_min(6 * 256, i32_max(640, (eff_lag * 256) - 128));
             t->kf_d2_q16  = kf_q8 * kf_q8;
             t->max_d2_q16 = mx_q8 * mx_q8;
         } else {
@@ -1304,6 +1305,29 @@ static void maybe_hill_climb_patch(
     *dy_int = new_dy;
 }
 
+static int32_t ratio_q12_shift_sub(int32_t num, int32_t den) {
+    if (den <= 0 || num <= 0) return 4096;
+    uint64_t rem = ((uint64_t)(uint32_t)num << 13) + (uint32_t)den;
+    uint64_t d   = (uint64_t)(uint32_t)den << 1;
+    uint32_t q   = 0;
+    for (int b = 14; b >= 0; --b) {
+        uint64_t db = d << b;
+        if (rem >= db) {
+            rem -= db;
+            q |= (1U << b);
+        }
+    }
+    if (q < 1024U)  q = 1024U;
+    if (q > 16384U) q = 16384U;
+    return (int32_t)q;
+}
+
+static inline int16_t med3_i16(int16_t a, int16_t b, int16_t c) {
+    if (a > b) { int16_t t = a; a = b; b = t; }
+    if (b > c) { b = c; }
+    return (a > b) ? a : b;
+}
+
 static void fill_zero_step_result(const TogTracker *t, int32_t frame_idx, bool kf_upd, TogStepResult *out) {
     if (!out) return;
     out->frame_idx       = frame_idx;
@@ -1349,13 +1373,92 @@ bool tog_tracker_step(
         }
     }
     int32_t bg_shr4 = i32_max(1, ae_sum >> 4);
-    if (t->cfg.ae_scalar_mode == TOG_AE_SCALAR_RAW_SUM || t->cfg.online_csbc_mode != TOG_ONLINE_CSBC_OFF) {
+    if (t->cfg.ae_scalar_mode == TOG_AE_SCALAR_RAW_SUM ||
+        t->cfg.online_csbc_mode != TOG_ONLINE_CSBC_OFF ||
+        t->cfg.fpn_mode == TOG_FPN_PIXEL_MED3) {
         t->cur_bg_level = bg_shr4;
+    }
+
+    /* Airborne / lift brightness envelope guard: preserve FPN/CSBC table across lift & land */
+    if (t->cfg.fpn_mode == TOG_FPN_PIXEL_MED3 && t->px_fpn_init && t->px_fpn_bg > 0) {
+        if ((int64_t)bg_shr4 * 100 < (int64_t)t->px_fpn_bg * 65 ||
+            (int64_t)bg_shr4 * 100 > (int64_t)t->px_fpn_bg * 145) {
+            t->has_ref       = false;
+            t->vx_q8         = 0;
+            t->vy_q8         = 0;
+            t->last_dx_q8    = 0;
+            t->last_dy_q8    = 0;
+            t->consec_coast  = 0;
+            t->in_coasting   = false;
+            fill_zero_step_result(t, frame_idx, false, out_res);
+            if (out_res) out_res->is_coasting = true;
+            return true;
+        }
+    } else if (t->has_bs_table && t->cfg.csbc_cold_robust && t->csbc_updates > 0 && t->bg_cal_level > 0) {
+        if ((int64_t)bg_shr4 * 100 < (int64_t)t->bg_cal_level * 65 ||
+            (int64_t)bg_shr4 * 100 > (int64_t)t->bg_cal_level * 145) {
+            t->has_ref        = false;
+            t->vx_q8          = 0;
+            t->vy_q8          = 0;
+            t->last_dx_q8     = 0;
+            t->last_dy_q8     = 0;
+            t->consec_coast   = 0;
+            t->in_coasting    = false;
+            t->bs_overest_cnt = 0;
+            fill_zero_step_result(t, frame_idx, false, out_res);
+            if (out_res) out_res->is_coasting = true;
+            return true;
+        }
+    }
+
+    const int16_t *filt_in_ptr = raw_ptr;
+    int filt_in_stride = raw_stride;
+    if (t->cfg.fpn_mode == TOG_FPN_PIXEL_MED3) {
+        const int32_t npix = roi_w * roi_h;
+        if (!t->px_fpn_init) {
+            for (int y = 0; y < roi_h; ++y) {
+                const int16_t *r = raw_ptr + y * raw_stride;
+                int16_t *s0  = t->tl_ref_feat + y * roi_w;
+                int16_t *fpn = t->anchor_feat + y * roi_w;
+                for (int x = 0; x < roi_w; ++x) {
+                    int16_t v = r[x];
+                    s0[x]  = v;
+                    fpn[x] = (int16_t)(v << 4);
+                }
+            }
+            t->px_fpn_init   = true;
+            t->px_fpn_stage  = 0;
+            t->px_fpn_bg     = bg_shr4;
+            t->px_travel_q8  = 0;
+            t->px_snap_dx_q8 = 0;
+            t->px_snap_dy_q8 = 0;
+            t->px_snap_frame = frame_idx;
+            t->csbc_updates  = 1;
+        }
+        int32_t sc_q12 = 4096;
+        if (t->px_fpn_bg > 0 && i32_abs(bg_shr4 - t->px_fpn_bg) * 256 > t->px_fpn_bg * 2) {
+            sc_q12 = ratio_q12_shift_sub(bg_shr4, t->px_fpn_bg);
+        }
+        const int16_t *fpn_q4 = t->anchor_feat;
+        for (int y = 0; y < roi_h; ++y) {
+            const int16_t *r = raw_ptr + y * raw_stride;
+            const int16_t *f = fpn_q4 + y * roi_w;
+            int16_t *dst     = t->px_clean_raw + y * roi_w;
+            for (int x = 0; x < roi_w; ++x) {
+                int32_t f_cur = (sc_q12 == 4096)
+                              ? (((int32_t)f[x] + 8) >> 4)
+                              : ((((int32_t)f[x] * sc_q12) + 32768) >> 16);
+                dst[x] = (int16_t)((int32_t)r[x] - f_cur);
+            }
+        }
+        (void)npix;
+        filt_in_ptr    = t->px_clean_raw;
+        filt_in_stride = roi_w;
     }
 
     /* Stage 1: 0-multiplier filter */
     int32_t fw = 0, fh = 0, frame_sat_cnt = 0;
-    preprocess_frame(t, raw_ptr, roi_w, roi_h, raw_stride, t->cur_feat, &fw, &fh, &frame_sat_cnt);
+    preprocess_frame(t, filt_in_ptr, roi_w, roi_h, filt_in_stride, t->cur_feat, &fw, &fh, &frame_sat_cnt);
     t->feat_w = fw;
     t->feat_h = fh;
     const size_t feat_bytes = (size_t)(fw * fh) * sizeof(int16_t);
@@ -1386,7 +1489,7 @@ bool tog_tracker_step(
             if (!t->bs_valid) {
                 t->init_calib_ref_var_q8 = (int32_t)eval_cov_fixed_q8(t, t->cur_feat, t->cur_feat, 0, 0, false);
             }
-        } else if (t->cfg.online_csbc_mode != TOG_ONLINE_CSBC_OFF) {
+        } else if (t->cfg.online_csbc_mode != TOG_ONLINE_CSBC_OFF && t->has_bs_table) {
             refresh_csbc_anchor(t, t->cur_feat, frame_idx, 0, false);
         }
         fill_zero_step_result(t, frame_idx, false, out_res);
@@ -1516,16 +1619,25 @@ bool tog_tracker_step(
 
     int32_t cur_raw_var_q8 = (int32_t)eval_cov_fixed_q8(t, t->cur_feat, t->cur_feat, 0, 0, false);
 
-    if (t->has_bs_table) {
-        int32_t cur_var_q8 = cur_raw_var_q8 - t->csbc_bs00_q8;
+    const bool is_px_med3 = (t->cfg.fpn_mode == TOG_FPN_PIXEL_MED3);
+    if (t->has_bs_table || is_px_med3) {
+        int32_t cur_var_q8 = is_px_med3 ? cur_raw_var_q8 : (cur_raw_var_q8 - t->csbc_bs00_q8);
         squal_int = (cur_var_q8 > 0) ? (int32_t)(((int64_t)cur_var_q8 * 25) >> 8) : 0;
 
-        bool raw_energy_ok = (best_score >= t->th_coast_sc_q8) && (cur_var_q8 >= t->th_coast_var_q8);
-        if (raw_energy_ok && t->cfg.csbc_cold_robust && cur_var_q8 > 0 && best_score > (cur_var_q8 << 1)) {
+        int32_t eff_th_var = t->th_coast_var_q8;
+        int32_t eff_th_sc  = t->th_coast_sc_q8;
+        if (is_px_med3) {
+            int32_t sh_c = i32_clamp(t->feat_shift, 0, 4);
+            eff_th_var = i32_max(8, 96 >> (2 * sh_c));
+            eff_th_sc  = i32_max(4, eff_th_var >> 1);
+        }
+
+        bool raw_energy_ok = (best_score >= eff_th_sc) && (cur_var_q8 >= eff_th_var);
+        if (raw_energy_ok && (t->cfg.csbc_cold_robust || is_px_med3) && cur_var_q8 > 0 && best_score > (cur_var_q8 << 1)) {
             /* Cauchy-Schwarz physical sanity guard: net cross-cov > 2x auto-var is impossible for real dust */
             raw_energy_ok = false;
         }
-        if (raw_energy_ok && t->cfg.csbc_cold_robust) {
+        if (raw_energy_ok && (t->cfg.csbc_cold_robust || is_px_med3)) {
             /*
              * Zero-Cross-Correlation (ZCC) anti-aliasing / anti-runaway guard (+1 eval only when |lag|>=2):
              * If the 3x3 window drifted onto a periodic/bandpass-ringing sidelobe (|dx|>=2 or |dy|>=2)
@@ -1783,14 +1895,16 @@ bool tog_tracker_step(
         const int16_t *tl_ref_ptr = t->ref_feat;
         int32_t tl_ref_bg  = t->ref_bg_level;
         int32_t tl_ref_idx = t->ref_idx;
-        if (t->cfg.online_csbc_mode == TOG_ONLINE_CSBC_ZERO_ANCHOR_COLD ||
-            t->cfg.online_csbc_mode == TOG_ONLINE_CSBC_LIFECYCLE_0A) {
+        if (t->has_bs_table &&
+            (t->cfg.online_csbc_mode == TOG_ONLINE_CSBC_ZERO_ANCHOR_COLD ||
+             t->cfg.online_csbc_mode == TOG_ONLINE_CSBC_LIFECYCLE_0A)) {
             memcpy(t->tl_ref_feat, t->ref_feat, feat_bytes);
             tl_ref_ptr = t->tl_ref_feat;
         }
 
         int64_t dist2_q16 = (int64_t)t->last_dx_q8 * t->last_dx_q8 + (int64_t)t->last_dy_q8 * t->last_dy_q8;
-        if (coast_halted || (dist2_q16 >= t->kf_d2_q16 && cur_var_q8 >= t->th_kf_var_q8) || (dist2_q16 >= t->max_d2_q16)) {
+        int32_t eff_kf_var = is_px_med3 ? eff_th_var : t->th_kf_var_q8;
+        if (coast_halted || (dist2_q16 >= t->kf_d2_q16 && cur_var_q8 >= eff_kf_var) || (dist2_q16 >= t->max_d2_q16)) {
             memcpy(t->ref_feat, t->cur_feat, feat_bytes);
             t->ref_idx      = frame_idx;
             t->ref_bg_level = t->cur_bg_level;
@@ -1800,10 +1914,104 @@ bool tog_tracker_step(
             kf_updated = true;
         }
 
-        if ((t->cfg.online_csbc_mode == TOG_ONLINE_CSBC_LIFECYCLE_0A && t->bs_valid) ||
-            (t->cfg.csbc_cold_robust && t->csbc_updates > 0)) {
-            bool overest = (cur_raw_var_q8 > 0 && cur_raw_var_q8 < (int32_t)(((int64_t)t->csbc_bs00_q8 * 3) >> 2)) ||
-                           (t->cfg.csbc_cold_robust && best_score < 0 && cur_raw_var_q8 > 0);
+        if (is_px_med3 && t->px_fpn_init) {
+            t->px_travel_q8 += i32_abs(fdx_q8) + i32_abs(fdy_q8);
+            int32_t inv_q12 = ratio_q12_shift_sub(t->px_fpn_bg, bg_shr4);
+            if (t->px_fpn_stage == 0 && t->px_travel_q8 >= (4 * 256)) {
+                int32_t fwd_q12 = ratio_q12_shift_sub(bg_shr4, t->px_fpn_bg);
+                for (int y = 0; y < roi_h; ++y) {
+                    const int16_t *r_row = raw_ptr + y * raw_stride;
+                    const int16_t *s0 = t->tl_ref_feat + y * roi_w;
+                    int16_t *s1  = t->px_snap1 + y * roi_w;
+                    int16_t *fpn = t->anchor_feat + y * roi_w;
+                    int16_t *cln = t->px_clean_raw + y * roi_w;
+                    for (int x = 0; x < roi_w; ++x) {
+                        int16_t rn = (int16_t)((((int32_t)r_row[x] * inv_q12) + 2048) >> 12);
+                        s1[x]  = rn;
+                        fpn[x] = (int16_t)(((int32_t)s0[x] + (int32_t)rn) << 3);
+                        int32_t f_cur = (((int32_t)fpn[x] * fwd_q12) + 32768) >> 16;
+                        cln[x] = (int16_t)((int32_t)r_row[x] - f_cur);
+                    }
+                }
+                int32_t nfw = 0, nfh = 0, nsat = 0;
+                preprocess_frame(t, t->px_clean_raw, roi_w, roi_h, roi_w, t->ref_feat, &nfw, &nfh, &nsat);
+                t->last_dx_q8   = 0;
+                t->last_dy_q8   = 0;
+                t->px_fpn_stage = 1;
+                t->px_travel_q8 = 0;
+                t->csbc_updates++;
+                kf_updated = true;
+            } else if (t->px_fpn_stage == 1 && t->px_travel_q8 >= (4 * 256)) {
+                int32_t fwd_q12 = ratio_q12_shift_sub(bg_shr4, t->px_fpn_bg);
+                for (int y = 0; y < roi_h; ++y) {
+                    const int16_t *r_row = raw_ptr + y * raw_stride;
+                    const int16_t *s0 = t->tl_ref_feat + y * roi_w;
+                    int16_t *s1  = t->px_snap1 + y * roi_w;
+                    int16_t *fpn = t->anchor_feat + y * roi_w;
+                    int16_t *cln = t->px_clean_raw + y * roi_w;
+                    for (int x = 0; x < roi_w; ++x) {
+                        int16_t rn = (int16_t)((((int32_t)r_row[x] * inv_q12) + 2048) >> 12);
+                        int16_t m  = med3_i16(s0[x], s1[x], rn); /* 0px, 4px, 8px => frees narrow speck immediately */
+                        s1[x]  = rn;                             /* promote 8px frame for 0-8-16px wide-smudge med3 */
+                        fpn[x] = (int16_t)((int32_t)m << 4);
+                        int32_t f_cur = (((int32_t)fpn[x] * fwd_q12) + 32768) >> 16;
+                        cln[x] = (int16_t)((int32_t)r_row[x] - f_cur);
+                    }
+                }
+                int32_t nfw = 0, nfh = 0, nsat = 0;
+                preprocess_frame(t, t->px_clean_raw, roi_w, roi_h, roi_w, t->ref_feat, &nfw, &nfh, &nsat);
+                t->last_dx_q8   = 0;
+                t->last_dy_q8   = 0;
+                t->px_fpn_stage = 2;
+                t->px_travel_q8 = 0;
+                t->csbc_updates++;
+                kf_updated = true;
+            } else if (t->px_fpn_stage == 2 && t->px_travel_q8 >= (8 * 256)) {
+                int32_t fwd_q12 = ratio_q12_shift_sub(bg_shr4, t->px_fpn_bg);
+                for (int y = 0; y < roi_h; ++y) {
+                    const int16_t *r_row = raw_ptr + y * raw_stride;
+                    const int16_t *s0 = t->tl_ref_feat + y * roi_w;
+                    const int16_t *s1 = t->px_snap1 + y * roi_w;
+                    int16_t *fpn = t->anchor_feat + y * roi_w;
+                    int16_t *cln = t->px_clean_raw + y * roi_w;
+                    for (int x = 0; x < roi_w; ++x) {
+                        int16_t rn = (int16_t)((((int32_t)r_row[x] * inv_q12) + 2048) >> 12);
+                        int16_t m  = med3_i16(s0[x], s1[x], rn); /* 0px, 12px, 24px => erases up to 11px wide smudges! */
+                        fpn[x] = (int16_t)((int32_t)m << 4);
+                        int32_t f_cur = (((int32_t)fpn[x] * fwd_q12) + 32768) >> 16;
+                        cln[x] = (int16_t)((int32_t)r_row[x] - f_cur);
+                    }
+                }
+                int32_t nfw = 0, nfh = 0, nsat = 0;
+                preprocess_frame(t, t->px_clean_raw, roi_w, roi_h, roi_w, t->ref_feat, &nfw, &nfh, &nsat);
+                t->last_dx_q8   = 0;
+                t->last_dy_q8   = 0;
+                t->px_fpn_stage = 3;
+                t->px_travel_q8 = 0;
+                t->csbc_updates++;
+                kf_updated = true;
+            } else if (t->px_fpn_stage >= 3 && t->px_travel_q8 >= (16 * 256)) {
+                for (int y = 0; y < roi_h; ++y) {
+                    const int16_t *r_row = raw_ptr + y * raw_stride;
+                    int16_t *fpn = t->anchor_feat + y * roi_w;
+                    for (int x = 0; x < roi_w; ++x) {
+                        int32_t rn_q4 = (((int32_t)r_row[x] * inv_q12) + 128) >> 8;
+                        int32_t diff  = i32_clamp(rn_q4 - (int32_t)fpn[x], -16, 16);
+                        fpn[x] = (int16_t)((int32_t)fpn[x] + (diff >> 2));
+                    }
+                }
+                t->px_travel_q8 = 0;
+                t->csbc_updates++;
+            }
+        }
+
+        if (t->has_bs_table &&
+            ((t->cfg.online_csbc_mode == TOG_ONLINE_CSBC_LIFECYCLE_0A && t->bs_valid) ||
+             (t->cfg.csbc_cold_robust && t->csbc_updates > 0))) {
+            bool bg_match = (t->bg_cal_level <= 0) ||
+                            ((int64_t)bg_shr4 * 5 >= (int64_t)t->bg_cal_level * 4 &&
+                             (int64_t)bg_shr4 * 4 <= (int64_t)t->bg_cal_level * 5);
+            bool overest = bg_match && (cur_raw_var_q8 > 0 && cur_raw_var_q8 < (int32_t)(((int64_t)t->csbc_bs00_q8 * 3) >> 2));
             if (overest) {
                 t->bs_overest_cnt++;
                 int32_t overest_lim = (t->cfg.online_csbc_mode == TOG_ONLINE_CSBC_LIFECYCLE_0A) ? 16 : 24;

@@ -25,8 +25,9 @@ extern "C" {
 #define TOG_MAX_CSBC_PAIRS ((TOG_MAX_CSBC_GRID + 1) / 2)
 
 typedef enum {
-    TOG_FPN_NONE = 0,
-    TOG_FPN_CSBC = 1
+    TOG_FPN_NONE       = 0,
+    TOG_FPN_CSBC       = 1,
+    TOG_FPN_PIXEL_MED3 = 2  /* Online decorrelated 3-frame median + Huber +-1 DN pixel FPN */
 } TogFpnMode;
 
 typedef enum {

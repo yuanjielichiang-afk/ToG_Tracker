@@ -98,8 +98,17 @@ typedef struct {
     int16_t  ref_feat[TOG_MAX_PIXELS];
     int16_t  cur_feat[TOG_MAX_PIXELS];
     int16_t  anchor_feat[TOG_MAX_PIXELS];
-    int16_t  tl_ref_feat[TOG_MAX_PIXELS]; /* Snapshot when KF updates on same frame as TL adapt */
+    int16_t  tl_ref_feat[TOG_MAX_PIXELS]; /* Snapshot when KF updates on same frame as TL adapt (or snap0 in pixel_med3) */
+    int16_t  px_snap1[TOG_MAX_PIXELS];    /* Startup-only 2nd decorrelated snapshot for pixel_med3 */
+    int16_t  px_clean_raw[TOG_MAX_PIXELS];/* Streaming FPN-subtracted raw buffer (0 B combinational in RTL) */
     int32_t  scratch_i32[TOG_MAX_PIXELS]; /* Intermediate buffer for box2/saddle3 */
+    bool     px_fpn_init;
+    int32_t  px_fpn_stage;                /* 0=snap0, 1=avg2, 2=med3 ghost-free */
+    int32_t  px_fpn_bg;
+    int32_t  px_travel_q8;
+    int32_t  px_snap_dx_q8;
+    int32_t  px_snap_dy_q8;
+    int32_t  px_snap_frame;
 
     /* Reference & anchor frame metadata */
     int32_t  ref_idx;

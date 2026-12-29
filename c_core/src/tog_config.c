@@ -170,8 +170,9 @@ bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
                 cfg->valid_h  = h;
             }
         } else if (strcmp(key, "FpnMode") == 0) {
-            if (streq_ci(tok, "csbc"))      cfg->fpn_mode = TOG_FPN_CSBC;
-            else if (streq_ci(tok, "none")) cfg->fpn_mode = TOG_FPN_NONE;
+            if (streq_ci(tok, "csbc"))            cfg->fpn_mode = TOG_FPN_CSBC;
+            else if (streq_ci(tok, "none"))       cfg->fpn_mode = TOG_FPN_NONE;
+            else if (streq_ci(tok, "pixel_med3")) cfg->fpn_mode = TOG_FPN_PIXEL_MED3;
         } else if (strcmp(key, "RawShrinkBit") == 0) {
             cfg->raw_shrink_bit = atoi(tok);
         } else if (strcmp(key, "FilterType") == 0) {
