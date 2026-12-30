@@ -63,6 +63,7 @@ void tog_config_set_defaults(TogConfig *cfg) {
     cfg->feature_bits             = 4;
     cfg->feature_shift            = 8;
     cfg->corner_flat_bias         = 2;
+    cfg->col_row_demean           = false;
 
     cfg->search_radius            = 1;
     cfg->subpixel_scale           = 32;
@@ -191,6 +192,8 @@ bool tog_config_load_file(TogConfig *cfg, const char *cfg_path) {
             cfg->feature_shift = atoi(tok);
         } else if (strcmp(key, "CornerFlatBias") == 0) {
             cfg->corner_flat_bias = atoi(tok);
+        } else if (strcmp(key, "ColRowDemean") == 0) {
+            cfg->col_row_demean = (atoi(tok) != 0 || streq_ci(tok, "true") || streq_ci(tok, "on"));
         } else if (strcmp(key, "SearchRadius") == 0) {
             cfg->search_radius = atoi(tok);
         } else if (strcmp(key, "SubpixelMode") == 0) {

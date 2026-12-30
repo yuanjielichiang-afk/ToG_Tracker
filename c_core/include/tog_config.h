@@ -112,6 +112,7 @@ typedef struct {
     int32_t           feature_bits;
     int32_t           feature_shift;
     int32_t           corner_flat_bias;
+    bool              col_row_demean;         /* 0=off (bit-exact); 1=0-SRAM per-frame 1D col+row FPN cancellation */
 
     /* 3. Search / Predictor / Keyframe */
     int32_t           search_radius;          /* 1 => 3x3 */

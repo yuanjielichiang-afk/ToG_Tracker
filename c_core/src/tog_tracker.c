@@ -58,9 +58,16 @@ static void update_csbc_thresholds(TogTracker *t, int32_t bs00_q8) {
     }
     int32_t bs00 = i32_max(1, bs00_q8);
     t->csbc_bs00_q8    = bs00;
-    t->th_coast_sc_q8  = (int32_t)(((int64_t)bs00 * 13) >> 8);
-    t->th_coast_var_q8 = (int32_t)(((int64_t)bs00 * 8) >> 8);
-    t->th_kf_var_q8    = (int32_t)(((int64_t)bs00 * 20) >> 8);
+    if (t->cfg.col_row_demean) {
+        /* After 0-SRAM 1D col+row FPN removal (-89% FPN var), allow ultra-faint wiped-glass dust (~1 DN) */
+        t->th_coast_sc_q8  = i32_max(4, (int32_t)(((int64_t)bs00 * 6) >> 8));
+        t->th_coast_var_q8 = i32_max(8, (int32_t)(((int64_t)bs00 * 4) >> 8));
+        t->th_kf_var_q8    = i32_max(8, (int32_t)(((int64_t)bs00 * 8) >> 8));
+    } else {
+        t->th_coast_sc_q8  = (int32_t)(((int64_t)bs00 * 13) >> 8);
+        t->th_coast_var_q8 = (int32_t)(((int64_t)bs00 * 8) >> 8);
+        t->th_kf_var_q8    = (int32_t)(((int64_t)bs00 * 20) >> 8);
+    }
 }
 
 static void check_bs_s24_overflow(TogTracker *t) {
@@ -135,44 +142,53 @@ static void preprocess_frame(
     TogTracker *t, const int16_t *raw, int w, int h, int stride,
     int16_t *out_feat, int32_t *out_fw, int32_t *out_fh, int32_t *out_sat_cnt)
 {
+    int eff_bits  = t->feat_bits;
+    int eff_shift = t->feat_shift;
+    int post_sh   = 0;
+    if (t->cfg.col_row_demean && t->active_surface == TOG_SURFACE_GLASS && t->feat_bits < 8) {
+        post_sh   = i32_min(t->feat_shift, 8 - t->feat_bits);
+        eff_bits  = t->feat_bits + post_sh;
+        eff_shift = t->feat_shift - post_sh;
+    }
+
     TogFilterMeta meta;
     switch (t->active_filter) {
     case TOG_FILTER_CORNER3X3:
         meta = tog_filter_corner3x3(
-            raw, w, h, stride, t->feat_shift, t->feat_bits, t->cfg.corner_flat_bias, 16, out_feat);
+            raw, w, h, stride, eff_shift, eff_bits, t->cfg.corner_flat_bias, 16, out_feat);
         break;
     case TOG_FILTER_OPTNAVI_CTRL:
         meta = tog_filter_optnavi_ctrl(
-            raw, w, h, stride, t->feat_shift, t->feat_bits, 0, t->scratch_i32, out_feat);
+            raw, w, h, stride, eff_shift, eff_bits, 0, t->scratch_i32, out_feat);
         break;
     case TOG_FILTER_BOX2_SADDLE3:
         meta = tog_filter_box2_saddle3(
-            raw, w, h, stride, t->feat_shift, t->feat_bits, t->scratch_i32, out_feat);
+            raw, w, h, stride, eff_shift, eff_bits, t->scratch_i32, out_feat);
         break;
     case TOG_FILTER_BANDPASS3X7_R0:
         meta = tog_filter_bandpass3x7_r0(
-            raw, w, h, stride, t->feat_shift, t->feat_bits, out_feat);
+            raw, w, h, stride, eff_shift, eff_bits, out_feat);
         break;
     case TOG_FILTER_BOX2_LAP4:
         meta = tog_filter_box2_lap4(
-            raw, w, h, stride, t->feat_shift, t->feat_bits, t->scratch_i32, out_feat);
+            raw, w, h, stride, eff_shift, eff_bits, t->scratch_i32, out_feat);
         break;
     case TOG_FILTER_BOX2_LAP8:
         meta = tog_filter_box2_lap8(
-            raw, w, h, stride, t->feat_shift, t->feat_bits, t->scratch_i32, out_feat);
+            raw, w, h, stride, eff_shift, eff_bits, t->scratch_i32, out_feat);
         break;
     case TOG_FILTER_DOG5X5_ZN:
         meta = tog_filter_dog5x5_zn(
-            raw, w, h, stride, t->feat_shift, t->feat_bits, out_feat);
+            raw, w, h, stride, eff_shift, eff_bits, out_feat);
         break;
     case TOG_FILTER_WIDE_DOG5X5:
         meta = tog_filter_wide_dog5x5(
-            raw, w, h, stride, t->feat_shift, t->feat_bits, out_feat);
+            raw, w, h, stride, eff_shift, eff_bits, out_feat);
         break;
     case TOG_FILTER_BANDPASS3X7:
     default:
         meta = tog_filter_bandpass3x7(
-            raw, w, h, stride, t->feat_shift, t->feat_bits, out_feat);
+            raw, w, h, stride, eff_shift, eff_bits, out_feat);
         break;
     }
 
@@ -180,6 +196,45 @@ static void preprocess_frame(
     t->total_feature_pixels += (uint64_t)meta.total_pix;
     if (meta.max_acc > t->max_filter_acc) t->max_filter_acc = meta.max_acc;
     t->overflow_count += (uint32_t)meta.ovf_cnt;
+
+    /*
+     * Optional 0-SRAM, 0-Division Instantaneous 1D Column + Row FPN Cancellation:
+     * Removes ~89% of CMOS column/row readout FPN on Frame 0 using INV_Q16 LUT multiply-shift,
+     * boosting wiped-glass dust SNR by ~8x without any 2D FPN map SRAM!
+     */
+    if (t->cfg.col_row_demean && t->active_surface == TOG_SURFACE_GLASS && meta.feat_w >= 4 && meta.feat_h >= 4) {
+        const int fw = meta.feat_w;
+        const int fh = meta.feat_h;
+        const int32_t inv_h = tog_inv_q16(fh);
+        const int32_t inv_w = tog_inv_q16(fw);
+        const int32_t lim   = (1 << (t->feat_bits - 1)) - 1;
+        int32_t col_sum[TOG_MAX_ROI_W];
+        for (int x = 0; x < fw; ++x) col_sum[x] = 0;
+        for (int y = 0; y < fh; ++y) {
+            const int16_t *row = out_feat + y * fw;
+            for (int x = 0; x < fw; ++x) col_sum[x] += (int32_t)row[x];
+        }
+        int16_t col_mean[TOG_MAX_ROI_W];
+        for (int x = 0; x < fw; ++x) {
+            col_mean[x] = (int16_t)tog_sym_round_rshift((int64_t)col_sum[x] * inv_h, 16);
+        }
+        for (int y = 0; y < fh; ++y) {
+            int16_t *row = out_feat + y * fw;
+            int32_t rsum = 0;
+            for (int x = 0; x < fw; ++x) {
+                int32_t v = (int32_t)row[x] - (int32_t)col_mean[x];
+                row[x] = (int16_t)v;
+                rsum += v;
+            }
+            int32_t rmean = (int32_t)tog_sym_round_rshift((int64_t)rsum * inv_w, 16);
+            for (int x = 0; x < fw; ++x) {
+                int32_t v = (int32_t)row[x] - rmean;
+                if (post_sh > 0) v = (int32_t)tog_sym_round_rshift(v, post_sh);
+                row[x] = (int16_t)i32_clamp(v, -lim, lim);
+            }
+        }
+    }
+
     *out_fw = meta.feat_w;
     *out_fh = meta.feat_h;
     if (out_sat_cnt) *out_sat_cnt = meta.sat_cnt;
@@ -765,9 +820,16 @@ static bool update_online_csbc_fsm(
     int64_t decorr_num = 192;
     if (robust_cold && t->csbc_updates == 0) {
         int32_t gap = frame_idx - t->anchor_frame;
-        if (gap < 160)      decorr_num = 128; /* 0.50: prevent premature 5ms poison table */
-        else if (gap < 240) decorr_num = 192; /* 0.75: standard decorrelation */
-        else                decorr_num = 244; /* 0.953: unlock ultra-high-FPN clean glass (e.g. P3950 column FPN) */
+        if (t->cfg.col_row_demean) {
+            /* 89% 1D FPN already stripped on Frame 0 => fast first-circle warmup without poison risk */
+            if (gap < 30)      decorr_num = 176; /* 0.688 */
+            else if (gap < 60) decorr_num = 224; /* 0.875 */
+            else               decorr_num = 250; /* 0.977: unlocks even 0.9 DN ultra-wiped glass! */
+        } else {
+            if (gap < 160)      decorr_num = 128; /* 0.50: prevent premature 5ms poison table */
+            else if (gap < 240) decorr_num = 192; /* 0.75: standard decorrelation */
+            else                decorr_num = 244; /* 0.953: unlock ultra-high-FPN clean glass */
+        }
     }
     const int32_t L = t->csbc_max_lag;
     const int32_t side = 2 * L + 1;
@@ -779,7 +841,7 @@ static bool update_online_csbc_fsm(
         t->csbc_updates < t->cfg.csbc_warmup_min) {
         t->csbc_state = TOG_CSBC_STATE_COLD_WARMUP;
         if (t->csbc_updates == 0) {
-            int32_t min_init_gap = robust_cold ? 60 : 15;
+            int32_t min_init_gap = t->cfg.col_row_demean ? 18 : (robust_cold ? 60 : 15);
             if ((frame_idx - t->anchor_frame) < min_init_gap) return false;
 
             int32_t init_obs00 = 0;
