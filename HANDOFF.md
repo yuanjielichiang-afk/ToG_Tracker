@@ -17,7 +17,8 @@
 | **Live-3 (P3950 防暴衝)** | `d7b9843` / `7955843` | 表外 `B_S` 邊界夾限 ＋ 柯西許瓦茲 `2×` 護欄 ＋ `ZCC` 原點比對防中途邊緣副峰溜滑梯 | `tog_tracker.c` (`p3950-runaway*.raw`) |
 | **Live-4 (平行線防跳開)** | `0556edb` | 旋轉不變 3×3 Hessian 脊比閘門 `CoastRidgeThdQ8` ＋ P3950 切換 `box2_lap8` 等向濾波 | `tog_tracker.c` (`p3950-跳開_*_直線.raw`) |
 | **Live-5 (抬鼠防抹表)** | `c4fccc7` | 懸空 `<65% / >145%` 亮度包絡凍結保護（根治抬鼠抹除 `B_S` 落地鎖死）＋ 診斷用 `pixel_med3` | `tog_tracker.c` (`畫圈-抬起-落地*.raw`) |
-| **Live-6 (零 2D FPN Map)** | **Latest (`HEAD`)** | **`ColRowDemean`（`0 Bytes` 常駐 SRAM 即時 1D 行+列去條紋 FPN，含 4-bit 預量化去均值）＋ `123 B CSBC` 快速冷啟** | `c_core/include/tog_config.h`, `c_core/src/tog_config.c`, `c_core/src/tog_tracker.c` |
+| **Live-6 (零 2D FPN Map)** | `acdbdb2` | **`ColRowDemean`（`0 Bytes` 常駐 SRAM 即時 1D 行+列去條紋 FPN，含 4-bit 預量化去均值）＋ `123 B CSBC` 快速冷啟** | `tog_config.h/.c`, `tog_tracker.c` |
+| **Live-7 (靜止無特徵零亂飄)** | **Latest (`HEAD`)** | **`ColRowDemean` 雜訊地板門檻校準 (`sc=16/256, var=26/256`) ＋ 冷啟 `decorr<=220/256` ＋ `CoastExitCount=2`** | `tog_tracker.c` (`p3950-原地不動亂飄*.raw`) |
 
 - **一鍵建置、CI 回歸驗證與資料集路徑**：
   1. **全專案 5 大回歸測試一鍵閘門（每次改 code 後必跑，約 `25s`）**：
@@ -50,8 +51,8 @@
    - 所有新增實機強化開關（`CsbcColdRobust`、`CoastSimThdQ8`、`CoastRidgeThdQ8`、`ColRowDemean`）在結構體預設皆為 `0/false`，確保既有 26 組離線 Python vs C99 Bit-True 案例維持 **`0` 位元差異**。
 4. **三大平台已驗證黃金組態**：
    - **P3950 實機超乾淨玻璃 (`36×36`, `P3950_ImageFX3_20260116\tog_tracker.cfg`)**：
-     - Demo 預設：`FpnMode=csbc`, `ColRowDemean=1`, `FilterType=box2_lap8`, `FeatureBits=8`, `FeatureShift=1`, `CoastSimThdQ8=52`, `CoastRidgeThdQ8=52`, `CsbcColdRobust=1`, `MaxCoastFrames=12`, `MaxPhysV=4.0`。
-     - `2.3 KB` 極小面積 IC 驗證檔：僅需將上列 4 個參數改為 `FeatureBits=4`, `FeatureShift=4`, `CoastSimThdQ8=48`, `CoastRidgeThdQ8=48`。
+     - Demo 預設：`FpnMode=csbc`, `ColRowDemean=1`, `FilterType=box2_lap8`, `FeatureBits=8`, `FeatureShift=1`, `CoastSimThdQ8=52`, `CoastRidgeThdQ8=52`, `CoastExitCount=2`, `CsbcColdRobust=1`, `MaxCoastFrames=12`, `MaxPhysV=4.0`。
+     - `2.3 KB` 極小面積 IC 驗證檔：僅需將上列 4 個參數改為 `FeatureBits=4`, `FeatureShift=4`, `CoastSimThdQ8=48`, `CoastRidgeThdQ8=48`（保留 `CoastExitCount=2`）。
    - **Leo FrogEye 實機玻璃 (`64×64 -> 40×40`, 建議 `10MHz / 2012fps`)**：
      - `FpnMode=csbc`, `FilterType=bandpass3x7`（或 `box2_lap8` + `ColRowDemean=1`）, `FeatureBits=8`, `FeatureShift=5`, `CoastSimThdQ8=64`, `CsbcColdRobust=1`, `MaxCoastFrames=6`。
    - **2602 高速抗鋸齒鼠墊**：`FilterType=box2_saddle3 (4b>>5)`, `FpnMode=none`, `SubpixelMode=parabolic_2d_clz_s7` (或 `clz_s9`), `LandingPredMode=proj1d`。
@@ -66,6 +67,9 @@
   4. `Standalone libnavi.dll Host Sim (37-ABI, AE, LoD, Run0..3+CSBC Wakeup)`：**PASS (`skips=129, Ovf=0`)**
   5. `Landing Acquisition Skating A/B (5 速度 × 4 模式)`：**ALL PASS (`Ovf=0`)**
 - **P3950 超乾淨玻璃新錄 6 檔 ＋ 擦拭玻璃 ＋ 平行線直線：`0B-ColRow + 123B-CSBC` 實測對照（全數 `Overflow = 0`）**：
+  - **`p3950-原地不動亂飄.raw` ＋ `1..8.raw`（9 檔共 `34,000` 幀靜止無特徵玻璃防亂飄驗證，全數 `Overflow = 0`）**：
+    - 物理成因：`ColRowDemean` 剝除 89% 條紋後，殘餘 2D FPN (`B_S00 ≈ 140`) 與靜止時域雜訊 (`Var(n) ≈ 14.1 = 10.1% B_S00`) 會透過凍結在 `ref_feat` 內的交叉項 $\langle n_{\text{ref}}, S(u)\rangle \approx +5.4\% B_{S00}$ 形成恆定假方向推力；先前 `th_coast_sc=6/256`、`th_coast_var=4/256` 與 `decorr=250/256` 落於雜訊地板以下，導致冷啟誤建表並持續亂飄 `NetR = 526 ~ 4,334 px`。
+    - 修正後（`th_coast_sc=16/256`, `th_coast_var=26/256`, `decorr<=220/256`, `CoastExitCount=2`）：**冷啟動 `9/9` 檔全數 `NZ = 0, NetR = 0 px`**；**先畫圓暖機再停於無特徵區之熱啟動 `9/9` 檔 `NetR = 0 ~ 4 px`**（`4b>>4` 熱啟動亦僅 **`0 ~ 2 px`**），亂飄降幅 **`99.8% ~ 100%`**；同時 `p3950-手動原地畫圓-不會動.raw` 進步至 `BBox=226×227, Path=(1490, 2006), Coast=5.2%`，`不順不圓.raw` 包絡由過度飄移的 `530×670` 收斂至貼近原生的 `244×332`。
   - **`p3950-手動原地畫圓-不順不圓.raw`**（P3950 原生 `對照Track.txt`: `BBox=220×216, Path=(2068, 1811)`）：
     - 舊版 `CSBC (8b>>2)`：`0×0, Path=(0, 0), Upd=0`（完全鎖死）
     - **`0B-ColRow + 123B-CSBC (8b>>1)`**：**`Path=(1977, 1760), 1stUpd=f39 (65ms), Upd=21`**（達原生 P3950 總行程 **`96%`**！）

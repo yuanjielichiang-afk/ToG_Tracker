@@ -59,10 +59,15 @@ static void update_csbc_thresholds(TogTracker *t, int32_t bs00_q8) {
     int32_t bs00 = i32_max(1, bs00_q8);
     t->csbc_bs00_q8    = bs00;
     if (t->cfg.col_row_demean) {
-        /* After 0-SRAM 1D col+row FPN removal (-89% FPN var), allow ultra-faint wiped-glass dust (~1 DN) */
-        t->th_coast_sc_q8  = i32_max(4, (int32_t)(((int64_t)bs00 * 6) >> 8));
-        t->th_coast_var_q8 = i32_max(8, (int32_t)(((int64_t)bs00 * 4) >> 8));
-        t->th_kf_var_q8    = i32_max(8, (int32_t)(((int64_t)bs00 * 8) >> 8));
+        /*
+         * After 0-SRAM 1D col+row FPN removal (-89% FPN var), residual 2D FPN is ~11% and
+         * stationary temporal readout noise sits at cur_var ~= 10% * B00 (cross-term <n_ref, S> <= 5.4% * B00).
+         * Gate just above the temporal noise floor (score >= 6.25% * B00, var >= 10.2% * B00) so
+         * stationary textureless glass stays rock-still while ultra-clean moving dust still tracks!
+         */
+        t->th_coast_sc_q8  = i32_max(4, (int32_t)(((int64_t)bs00 * 16) >> 8));
+        t->th_coast_var_q8 = i32_max(8, (int32_t)(((int64_t)bs00 * 26) >> 8));
+        t->th_kf_var_q8    = i32_max(8, (int32_t)(((int64_t)bs00 * 26) >> 8));
     } else {
         t->th_coast_sc_q8  = (int32_t)(((int64_t)bs00 * 13) >> 8);
         t->th_coast_var_q8 = (int32_t)(((int64_t)bs00 * 8) >> 8);
@@ -821,10 +826,13 @@ static bool update_online_csbc_fsm(
     if (robust_cold && t->csbc_updates == 0) {
         int32_t gap = frame_idx - t->anchor_frame;
         if (t->cfg.col_row_demean) {
-            /* 89% 1D FPN already stripped on Frame 0 => fast first-circle warmup without poison risk */
+            /*
+             * 89% 1D FPN already stripped on Frame 0 => fast first-circle warmup without poison risk.
+             * Cap decorr_num at 220/256 (0.859), safely below stationary temporal-noise floor (~0.894-0.921)
+             * so a stationary mouse on textureless glass never falsely triggers CSBC cold-start!
+             */
             if (gap < 30)      decorr_num = 176; /* 0.688 */
-            else if (gap < 60) decorr_num = 224; /* 0.875 */
-            else               decorr_num = 250; /* 0.977: unlocks even 0.9 DN ultra-wiped glass! */
+            else               decorr_num = 220; /* 0.859: unlocks wiped glass (<=0.844) yet blocks still noise (>=0.894) */
         } else {
             if (gap < 160)      decorr_num = 128; /* 0.50: prevent premature 5ms poison table */
             else if (gap < 240) decorr_num = 192; /* 0.75: standard decorrelation */
