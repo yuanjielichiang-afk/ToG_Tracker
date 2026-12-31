@@ -856,6 +856,169 @@ def corner3x3_int(raw_frame, shift_bits=2, feat_bits=4, flat_bias=2, acc_bits=16
     return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
 
 
+def same_sign_corner3x3_int(raw_frame, shift_bits=1, feat_bits=4, acc_bits=16):
+    """
+    方案 C: 極簡零乘法、零 abs() 電路之 4 軸同號極值抗條紋核 (2 條 Line Buffer):
+      - 計算 0/90/45/135 四方向二階差分 (對角 >>1 補償 sqrt(2) 距離增益)
+      - 取有號 lo = min(4 axes), hi = max(4 axes):
+          lo > 0 -> +lo (全方向凹向下亮點)
+          hi < 0 -> +hi (全方向凹向上暗點，保留負號)
+          否則   -> 0   (1D 條紋與一正一負鞍點散粒雜訊同步歸零)
+      - valid -> (h-2, w-2), 理論累加器 S(P_in+2)
+    """
+    x = np.asarray(raw_frame, dtype=np.int32)
+    h, w = x.shape
+    c2 = x[1:h - 1, 1:w - 1] << 1
+    d000 = c2 - x[0:h - 2, 1:w - 1] - x[2:h, 1:w - 1]
+    d090 = c2 - x[1:h - 1, 0:w - 2] - x[1:h - 1, 2:w]
+    d045 = sym_round_rshift_arr(c2 - x[0:h - 2, 0:w - 2] - x[2:h, 2:w], 1)
+    d135 = sym_round_rshift_arr(c2 - x[0:h - 2, 2:w] - x[2:h, 0:w - 2], 1)
+
+    lo = np.minimum(np.minimum(d000, d090), np.minimum(d045, d135))
+    hi = np.maximum(np.maximum(d000, d090), np.maximum(d045, d135))
+    out = np.where(lo > 0, lo, np.where(hi < 0, hi, 0)).astype(np.int32)
+
+    max_acc = int(np.max(np.abs(out))) if out.size > 0 else 0
+    acc_hi = (1 << (acc_bits - 1)) - 1
+    acc_lo = -(1 << (acc_bits - 1))
+    ovf_cnt = int(np.sum((out > acc_hi) | (out < acc_lo)))
+
+    q = sym_round_rshift_arr(out, shift_bits)
+    lim = (1 << (feat_bits - 1)) - 1
+    sat_cnt = int(np.sum((q > lim) | (q < -lim)))
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
+
+
+def _hessian_components_3x3(x):
+    """提取 3x3 視窗之 0-mul 2D Hessian 分量 (m2, u2, v2_125x, r2)"""
+    h, w = x.shape
+    c = x[1:h - 1, 1:w - 1]
+    n_s = x[0:h - 2, 1:w - 1] + x[2:h, 1:w - 1]
+    w_e = x[1:h - 1, 0:w - 2] + x[1:h - 1, 2:w]
+    m2 = (c << 2) - (n_s + w_e)
+    u2 = n_s - w_e
+    v_raw = x[0:h - 2, 0:w - 2] + x[2:h, 2:w] - x[0:h - 2, 2:w] - x[2:h, 0:w - 2]
+    v2 = sym_round_rshift_arr(v_raw, 1)
+    v2 = v2 + sym_round_rshift_arr(v2, 2)  # 1.25x 高頻離散對角頻散補償 (0-mul)
+    au = np.abs(u2)
+    av = np.abs(v2)
+    mx = np.maximum(au, av)
+    mn = np.minimum(au, av)
+    # 0-mul Alpha-Max-Beta-Min: max + (3/8)*min
+    r2 = mx + sym_round_rshift_arr((mn << 1) + mn, 3)
+    return m2, u2, v2, r2
+
+
+def hessian_shrink3x3_int(raw_frame, shift_bits=2, feat_bits=4, over_sh=0, deadzone=0, acc_bits=16):
+    """
+    方案 B: 0 硬體乘法器 360° 旋轉不變 2D Hessian 特徵值收縮核 (2 條 Line Buffer):
+      - 利用 |2m| - 2R 逼近 2*|lambda_min|，對任意角度 (含 22.5°/30°/45°) 1D 條紋全向歸零
+      - 保留原始有號極性並同步抑制一正一負鞍點雜訊；valid -> (h-2, w-2), S(P_in+3)
+    """
+    x = np.asarray(raw_frame, dtype=np.int32)
+    m2, _, _, r2 = _hessian_components_3x3(x)
+    thr = r2 + (r2 >> int(over_sh)) + int(deadzone) if (over_sh > 0 or deadzone > 0) else r2
+    diff = np.maximum(0, np.abs(m2) - thr)
+    out = np.where(m2 >= 0, diff, -diff).astype(np.int32)
+
+    max_acc = int(np.max(np.abs(out))) if out.size > 0 else 0
+    acc_hi = (1 << (acc_bits - 1)) - 1
+    acc_lo = -(1 << (acc_bits - 1))
+    ovf_cnt = int(np.sum((out > acc_hi) | (out < acc_lo)))
+
+    q = sym_round_rshift_arr(out, shift_bits)
+    lim = (1 << (feat_bits - 1)) - 1
+    sat_cnt = int(np.sum((q > lim) | (q < -lim)))
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
+
+
+def box2_hessian_shrink_int(raw_frame, shift_bits=4, feat_bits=4, over_sh=0, deadzone=0):
+    """
+    方案 B + box2: 3 條 Line Buffer (1+2) 雙級 0-mul 全向抗條紋核:
+      - Stage 1: box2 平滑高頻單像素散粒雜訊
+      - Stage 2: hessian_shrink3x3_int (1.25v 補償)，valid -> (h-3, w-3), S(P_in+5)
+    """
+    x = np.asarray(raw_frame, dtype=np.int32)
+    b = x[:-1, :-1] + x[:-1, 1:] + x[1:, :-1] + x[1:, 1:]
+    return hessian_shrink3x3_int(
+        b, shift_bits=shift_bits, feat_bits=feat_bits,
+        over_sh=over_sh, deadzone=deadzone, acc_bits=18
+    )
+
+
+def star8_samesign5x5_int(raw_frame, shift_bits=3, feat_bits=4):
+    """
+    路線二: 5x5 八軸馬步星形同號極值抗條紋核 (4 條 Line Buffer, 0 乘法, 0 abs):
+      - 於半徑 r~2 圓環取 0°/26.6°/45°/63.4°/90°/116.6°/135°/153.4° 八方向二階差分
+      - 最大角度間隙由 22.5° 砍半至 11.25°，理論條紋漏網上限降至 3.8%
+      - valid -> (h-4, w-4), S(P_in+3)
+    """
+    x = np.asarray(raw_frame, dtype=np.int32)
+    h, w = x.shape
+    c2 = x[2:h - 2, 2:w - 2] << 1
+    axes = [
+        (c2 - x[0:h - 4, 2:w - 2] - x[4:h,     2:w - 2]),
+        (c2 - x[2:h - 2, 0:w - 4] - x[2:h - 2, 4:w    ]),
+        (c2 - x[1:h - 3, 1:w - 3] - x[3:h - 1, 3:w - 1]) << 1,
+        (c2 - x[1:h - 3, 3:w - 1] - x[3:h - 1, 1:w - 3]) << 1,
+        (c2 - x[0:h - 4, 1:w - 3] - x[4:h,     3:w - 1]),
+        (c2 - x[0:h - 4, 3:w - 1] - x[4:h,     1:w - 3]),
+        (c2 - x[1:h - 3, 0:w - 4] - x[3:h - 1, 4:w    ]),
+        (c2 - x[3:h - 1, 0:w - 4] - x[1:h - 3, 4:w    ]),
+    ]
+    lo = axes[0]
+    hi = axes[0]
+    for a in axes[1:]:
+        lo = np.minimum(lo, a)
+        hi = np.maximum(hi, a)
+    out = np.where(lo > 0, lo, np.where(hi < 0, hi, 0)).astype(np.int32)
+
+    max_acc = int(np.max(np.abs(out))) if out.size > 0 else 0
+    ovf_cnt = int(np.sum((out > 32767) | (out < -32768)))
+
+    q = sym_round_rshift_arr(out, shift_bits)
+    lim = (1 << (feat_bits - 1)) - 1
+    sat_cnt = int(np.sum((q > lim) | (q < -lim)))
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
+
+
+def box2_extrema8_int(raw_frame, shift_bits=3, feat_bits=4):
+    """
+    路線三: box2 + 8 鄰域孤立峰谷形態學殘差核 (3 條 Line Buffer, 0 乘法, 0 abs):
+      - 僅放行嚴格高於周圍 8 鄰居之 2D 孤立亮峰 +(c - max8) 或嚴格低於 8 鄰居之孤立暗谷 -(min8 - c)
+      - valid -> (h-3, w-3), S(P_in+2)
+    """
+    x = np.asarray(raw_frame, dtype=np.int32)
+    b = x[:-1, :-1] + x[:-1, 1:] + x[1:, :-1] + x[1:, 1:]
+    h, w = b.shape
+    c = b[1:h - 1, 1:w - 1]
+    nb = [
+        b[0:h - 2, 0:w - 2], b[0:h - 2, 1:w - 1], b[0:h - 2, 2:w],
+        b[1:h - 1, 0:w - 2],                      b[1:h - 1, 2:w],
+        b[2:h,     0:w - 2], b[2:h,     1:w - 1], b[2:h,     2:w],
+    ]
+    mx8 = nb[0]
+    mn8 = nb[0]
+    for arr in nb[1:]:
+        mx8 = np.maximum(mx8, arr)
+        mn8 = np.minimum(mn8, arr)
+    hi_res = c - mx8
+    lo_res = c - mn8
+    out = np.where(hi_res > 0, hi_res, np.where(lo_res < 0, lo_res, 0)).astype(np.int32)
+
+    max_acc = int(np.max(np.abs(out))) if out.size > 0 else 0
+    ovf_cnt = int(np.sum((out > 32767) | (out < -32768)))
+
+    q = sym_round_rshift_arr(out, shift_bits)
+    lim = (1 << (feat_bits - 1)) - 1
+    sat_cnt = int(np.sum((q > lim) | (q < -lim)))
+    q_clip = np.clip(q, -lim, lim).astype(np.int32)
+    return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
+
+
 def box2_saddle3_int(raw_frame, shift_bits=5, feat_bits=4):
     """
     2602 對照組濾波器: 純整數 box2 + saddle3 (無 4-Corner, 0 乘法器):
@@ -1906,7 +2069,7 @@ class FixedPointTracker:
                  sup_jtr_in_cnt=10, hyster_mode=0, hyster_step_thd_q8=32,
                  hyster_diag_min_len_q8=64,
                  subpel_clamp63=False, subpel_den_damp_q12=0, recenter_hill_climb=False,
-                 clz_mag_bits=12, tikh_cond_shift=1, tikh_damp_shift=4,
+                 clz_mag_bits=12, tikh_cond_shift=1, tikh_damp_shift=4, fixed_ref_core=False,
                  raw_shrink_bit=0, fpn_extra_mode='off',
                  landing_pred_mode='off', landing_max_range=16, landing_confirm_frames=2,
                  landing_sim_thd_q6=22, landing_max_frames=24,
@@ -1925,7 +2088,14 @@ class FixedPointTracker:
         self.clz_mag_bits = int(clz_mag_bits)
         self.tikh_cond_shift = int(tikh_cond_shift)
         self.tikh_damp_shift = int(tikh_damp_shift)
+        self.fixed_ref_core = bool(fixed_ref_core)
         self.recenter_hill_climb = bool(recenter_hill_climb)
+        self.auto_stripe_active = False
+        self.auto_stripe_db_cnt = 0
+        self.auto_stripe_switches = 0
+        self.auto_stripe_frames = 0
+        self._auto_stripe_initialized = False
+        self._auto_stripe_just_switched = False
         self.zero_mean_cov = bool(zero_mean_cov)
 
         if self.use_corner_filter and not self.use_bandpass_filter:
@@ -2177,9 +2347,12 @@ class FixedPointTracker:
             filt_bits, filt_formula = P_in + 9, "S(P_in+9) [auto]"
             N = max(4, int(self._glass_feat_bits), int(self.feat_bits))
             has_csbc = True
-        elif bt == 'corner3x3' or (self.use_corner_filter and not self.use_bandpass_filter and bt == 'none'):
+        elif bt in ('corner3x3', 'same_sign_corner3x3', 'hessian_shrink') or (self.use_corner_filter and not self.use_bandpass_filter and bt == 'none'):
             W_f, H_f = max(8, W - 2), max(8, H - 2)
-            filt_bits, filt_formula = P_in + 2, "S(P_in+2)"
+            if bt == 'hessian_shrink':
+                filt_bits, filt_formula = P_in + 3, "S(P_in+3)"
+            else:
+                filt_bits, filt_formula = P_in + 2, "S(P_in+2)"
             N = int(self.feat_bits)
             has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
         elif bt == 'bandpass3x7_r0':
@@ -2187,18 +2360,22 @@ class FixedPointTracker:
             filt_bits, filt_formula = P_in + 8, "S(P_in+8)"
             N = int(self.feat_bits)
             has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
-        elif bt in ('box2_saddle3', 'box2_lap4', 'box2_lap8'):
+        elif bt in ('box2_saddle3', 'box2_lap4', 'box2_lap8', 'box2_hessian', 'box2_hessian_over', 'box2_hessian_auto', 'box2_extrema8'):
             W_f, H_f = max(8, W - 3), max(8, H - 3)
-            if bt == 'box2_lap8':
+            if bt in ('box2_lap8', 'box2_hessian_auto'):
                 filt_bits, filt_formula = P_in + 6, "S(P_in+6)"
+            elif bt in ('box2_hessian', 'box2_hessian_over'):
+                filt_bits, filt_formula = P_in + 5, "S(P_in+5)"
             else:
                 filt_bits, filt_formula = P_in + 4, "S(P_in+4)"
             N = int(self.feat_bits)
             has_csbc = (self.static_bias_table_q8 is not None) or (self._glass_bias_table_q8 is not None)
-        elif bt in ('dog5x5_zn', 'wide_dog5x5'):
+        elif bt in ('dog5x5_zn', 'wide_dog5x5', 'star8_corner5x5'):
             W_f, H_f = max(8, W - 4), max(8, H - 4)
             if bt == 'wide_dog5x5':
                 filt_bits, filt_formula = P_in + 6, "S(P_in+6)"
+            elif bt == 'star8_corner5x5':
+                filt_bits, filt_formula = P_in + 3, "S(P_in+3)"
             else:
                 filt_bits, filt_formula = P_in + 5, "S(P_in+5)"
             N = int(self.feat_bits)
@@ -2409,7 +2586,12 @@ class FixedPointTracker:
     def _validate_filter_config(self):
         """嚴格檢查定點數模式濾波器配置，禁止靜默 fallback 回 bandpass3x7"""
         bt = str(self.bandpass_type).lower()
-        if bt in ('corner3x3', 'optnavi_ctrl', 'box2_saddle3', 'box2_lap4', 'box2_lap8', 'dog5x5_zn', 'wide_dog5x5'):
+        if bt in (
+            'corner3x3', 'same_sign_corner3x3', 'hessian_shrink',
+            'box2_hessian', 'box2_hessian_over', 'box2_hessian_auto',
+            'star8_corner5x5', 'box2_extrema8',
+            'optnavi_ctrl', 'box2_saddle3', 'box2_lap4', 'box2_lap8', 'dog5x5_zn', 'wide_dog5x5',
+        ):
             return
         if self.use_corner_filter and (not self.use_bandpass_filter) and bt == 'none':
             return
@@ -2512,6 +2694,32 @@ class FixedPointTracker:
             feat, sat_c, tot_p, m_acc, ovf = wide_dog5x5_int(
                 raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
             )
+        elif bt == 'same_sign_corner3x3':
+            feat, sat_c, tot_p, m_acc, ovf = same_sign_corner3x3_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
+            )
+        elif bt == 'hessian_shrink':
+            feat, sat_c, tot_p, m_acc, ovf = hessian_shrink3x3_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
+            )
+        elif bt == 'box2_hessian':
+            feat, sat_c, tot_p, m_acc, ovf = box2_hessian_shrink_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
+            )
+        elif bt == 'box2_hessian_over':
+            feat, sat_c, tot_p, m_acc, ovf = box2_hessian_shrink_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits, over_sh=3, deadzone=4
+            )
+        elif bt == 'star8_corner5x5':
+            feat, sat_c, tot_p, m_acc, ovf = star8_samesign5x5_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
+            )
+        elif bt == 'box2_extrema8':
+            feat, sat_c, tot_p, m_acc, ovf = box2_extrema8_int(
+                raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
+            )
+        elif bt == 'box2_hessian_auto':
+            feat, sat_c, tot_p, m_acc, ovf = self._preprocess_box2_hessian_auto_int(raw_frame)
         elif self.use_bandpass_filter and bt == 'bandpass3x7_r0':
             feat, sat_c, tot_p, m_acc, ovf = csd_bandpass3x7_r0_int(
                 raw_frame, shift_bits=self.feat_shift, feat_bits=self.feat_bits
@@ -2538,14 +2746,99 @@ class FixedPointTracker:
             self._bw_record('feature_map', int(np.max(np.abs(feat))))
         return feat
 
+    def _preprocess_box2_hessian_auto_int(self, raw_frame):
+        """
+        路線一: 共用 3 條 Line Buffer (box2 + 3x3) 之 0-mul 全局條紋自動切換濾波核:
+          - 以去極性 Hessian 全局方向相干度 g_coh / g_tot 判別全局平行條紋 (開迴路零乒乓震盪):
+              進入條紋護盾: g_coh * 4  > g_tot * 3   (0.7500)
+              退出條紋護盾: g_coh * 16 < g_tot * 11  (0.6875)
+          - 條紋模式 (auto_stripe_active=True): 輸出 box2_hessian (shift = max(1, feat_shift - 1))
+          - 線性模式 (auto_stripe_active=False): 無 CSBC 桌面輸出同電路零額外成本之 box2_saddle3 (shift = feat_shift)，
+            有 CSBC 玻璃輸出同視窗等向 box2_lap8 (shift = feat_shift)，兼顧超低 rev_glitch 與玻璃微塵相容性。
+        """
+        x = np.asarray(raw_frame, dtype=np.int32)
+        b = x[:-1, :-1] + x[:-1, 1:] + x[1:, :-1] + x[1:, 1:]
+        m2, u2, v2, r2 = _hessian_components_3x3(b)
+
+        du = np.where(m2 >= 0, u2, -u2)
+        dv = np.where(m2 >= 0, v2, -v2)
+        su = abs(int(np.sum(du)))
+        sv = abs(int(np.sum(dv)))
+        g_coh = max(su, sv) + ((3 * min(su, sv)) >> 3)
+        g_tot = max(1, int(np.sum(np.abs(m2))))
+
+        self._auto_stripe_just_switched = False
+        if not self._auto_stripe_initialized:
+            self.auto_stripe_active = ((g_coh << 2) > (g_tot * 3))
+            self.auto_stripe_db_cnt = 0
+            self._auto_stripe_initialized = True
+        else:
+            if not self.auto_stripe_active:
+                if (g_coh << 2) > (g_tot * 3):
+                    self.auto_stripe_db_cnt += 1
+                    if self.auto_stripe_db_cnt >= 8:
+                        self.auto_stripe_active = True
+                        self.auto_stripe_db_cnt = 0
+                        self.auto_stripe_switches += 1
+                        self._auto_stripe_just_switched = True
+                else:
+                    self.auto_stripe_db_cnt = 0
+            else:
+                if (g_coh << 4) < (g_tot * 11):
+                    self.auto_stripe_db_cnt += 1
+                    if self.auto_stripe_db_cnt >= 8:
+                        self.auto_stripe_active = False
+                        self.auto_stripe_db_cnt = 0
+                        self.auto_stripe_switches += 1
+                        self._auto_stripe_just_switched = True
+                else:
+                    self.auto_stripe_db_cnt = 0
+
+        if self.auto_stripe_active:
+            self.auto_stripe_frames += 1
+            diff = np.maximum(0, np.abs(m2) - r2)
+            out = np.where(m2 >= 0, diff, -diff).astype(np.int32)
+            eff_shift = max(1, int(self.feat_shift) - 1)
+        else:
+            if self.feat_bits >= 6:
+                ring8 = (
+                    b[:-2, :-2] + b[:-2, 1:-1] + b[:-2, 2:]
+                    + b[1:-1, :-2] + b[1:-1, 2:]
+                    + b[2:, :-2] + b[2:, 1:-1] + b[2:, 2:]
+                )
+                out = ((b[1:-1, 1:-1] << 3) - ring8).astype(np.int32)
+            else:
+                out = ((b[:-2, 2:] + b[2:, :-2]) - (b[:-2, :-2] + b[2:, 2:])).astype(np.int32)
+            eff_shift = int(self.feat_shift)
+
+        max_acc = int(np.max(np.abs(out))) if out.size > 0 else 0
+        ovf_cnt = int(np.sum((out > ((1 << 17) - 1)) | (out < -(1 << 17))))
+        q = sym_round_rshift_arr(out, eff_shift)
+        lim = (1 << (self.feat_bits - 1)) - 1
+        sat_cnt = int(np.sum((q > lim) | (q < -lim)))
+        q_clip = np.clip(q, -lim, lim).astype(np.int32)
+        return q_clip, sat_cnt, int(q_clip.size), max_acc, ovf_cnt
+
     def eval_cov_fixed_q8(self, ref_i, cur_i, ux, uy, apply_csbc=False):
         """
         無除法器面積歸一化整數協方差 (+ CSBC 查表扣除)，輸出 Q.8 整數。
         N(面積) = rw * rh；用 INV_Q16[rw], INV_Q16[rh] 兩次乘移 >>12 取代除以 rw*rh。
+        若啟用 fixed_ref_core 且 |ux|,|uy|<=r，固定以 ref_i 內縮 r 格共同核心做相關以消除參考邊界相位偏置。
         """
         h, w = ref_i.shape
-        y1, y2 = max(0, -uy), min(h, h - uy)
-        x1, x2 = max(0, -ux), min(w, w - ux)
+        if (
+            self.fixed_ref_core
+            and (not apply_csbc)
+            and abs(ux) <= self.r
+            and abs(uy) <= self.r
+            and h >= (2 * self.r + 8)
+            and w >= (2 * self.r + 8)
+        ):
+            y1, y2 = self.r, h - self.r
+            x1, x2 = self.r, w - self.r
+        else:
+            y1, y2 = max(0, -uy), min(h, h - uy)
+            x1, x2 = max(0, -ux), min(w, w - ux)
         rw, rh = x2 - x1, y2 - y1
         if rh < 8 or rw < 8:
             return -(1 << 30)
@@ -3644,6 +3937,15 @@ class FixedPointTracker:
                 self._feat_fpn_q4 = self._feat_fpn_q4 + sym_round_rshift_arr((cur_frame << 4) - self._feat_fpn_q4, 4)
             cur_frame = cur_clean
 
+        if self._auto_stripe_just_switched and self.ref_frame is not None:
+            self.ref_frame = cur_frame
+            self.ref_idx = frame_idx
+            self.ref_bg_level = self.cur_bg_level
+            self.last_dx_q8 = 0
+            self.last_dy_q8 = 0
+            self._auto_stripe_just_switched = False
+            return self._zero_step_dict(frame_idx, kf_updated=True)
+
         if self.ref_frame is None:
             self.ref_frame = cur_frame
             self.ref_idx = frame_idx
@@ -4155,4 +4457,8 @@ class FixedPointTracker:
             'landing_locks': self.landing.total_locks,
             'landing_timeouts': self.landing.total_timeouts,
             'loss_reacq_count': self.loss_reacq_count,
+            'fixed_ref_core': self.fixed_ref_core,
+            'auto_stripe_active': self.auto_stripe_active,
+            'auto_stripe_frames': self.auto_stripe_frames,
+            'auto_stripe_switches': self.auto_stripe_switches,
         }

@@ -186,6 +186,13 @@ def resolve_output_paths(raw_path, base_out=None, tag=None, filter_type='bandpas
         'optnavi_ctrl': 'optnavi',
         'box2_saddle3': 'b2s3',
         'corner3x3': 'cor3x3',
+        'same_sign_corner3x3': 'sscor3',
+        'hessian_shrink': 'hess3',
+        'box2_hessian': 'b2hess',
+        'box2_hessian_over': 'b2hesso',
+        'box2_hessian_auto': 'b2hessa',
+        'star8_corner5x5': 'star8',
+        'box2_extrema8': 'b2ext8',
         'none': 'none',
     }
     flt_short = filter_short_map.get(filter_type.lower(), filter_type.lower())
@@ -389,8 +396,14 @@ def main():
     parser.add_argument("--no-circle-gth", action="store_true", default=False,
                         help="關閉圓形 GTH 擬合與繪製（等價於 --gth-mode none），改為單欄放大主軌跡")
     parser.add_argument("--filter-type", "--filter", dest="filter_type", default="bandpass3x7",
-                        choices=["bandpass3x7", "bandpass3x7_r0", "box2_lap4", "box2_lap8", "dog5x5_zn", "wide_dog5x5", "bandpass5x7", "bandpass7", "bandpass5", "bandpass5_sep", "optnavi_ctrl", "box2_saddle3", "corner3x3", "none"],
-                        help="[FilterType] 單級前處理濾波器 (預設: bandpass3x7；等向新核: box2_lap4 / box2_lap8 / dog5x5_zn / wide_dog5x5 / bandpass3x7_r0)")
+                        choices=[
+                            "bandpass3x7", "bandpass3x7_r0", "box2_lap4", "box2_lap8",
+                            "dog5x5_zn", "wide_dog5x5", "bandpass5x7", "bandpass7", "bandpass5", "bandpass5_sep",
+                            "optnavi_ctrl", "box2_saddle3", "corner3x3",
+                            "same_sign_corner3x3", "hessian_shrink", "box2_hessian", "box2_hessian_over",
+                            "box2_hessian_auto", "star8_corner5x5", "box2_extrema8", "none",
+                        ],
+                        help="[FilterType] 單級前處理濾波器 (含抗條紋新核: hessian_shrink / box2_hessian / box2_hessian_over / box2_hessian_auto / same_sign_corner3x3 / star8_corner5x5 / box2_extrema8)")
     parser.add_argument("--bandpass", action="store_true", default=True, help="啟用帶通濾波器前處理 (相容舊參數)")
     parser.add_argument("--no-bandpass", dest="bandpass", action="store_false", help="關閉帶通濾波器")
     parser.add_argument("--gain-norm", default="none", choices=["none", "median", "mean"],
@@ -449,6 +462,8 @@ def main():
                         help="[SubpelDenDampQ12] 於 parabolic_2d_decomp 分母加入常數阻尼 (預設 0=關閉)")
     parser.add_argument("--recenter-hill-climb", action="store_true", default=False,
                         help="[RecenterHillClimb] Recenter 補齊 3x3 後執行 1-step 整數 Hill-Climb (預設關閉)")
+    parser.add_argument("--fixed-ref-core", action="store_true", default=False,
+                        help="[實驗] 於 r=1 相關搜尋固定使用 ref_frame 內縮共同核心模板以消除邊界相位偏置 (預設關閉)")
     parser.add_argument("--ae-scalar-mode", "--ae-scalar", dest="ae_scalar_mode", default="none",
                         choices=["none", "raw_sum"],
                         help="[AeScalarMode] Stage C 零像素增益 AE 純量 B_S 連動模式: none / raw_sum")
@@ -614,9 +629,28 @@ def main():
         fpn_mode = 'none'
 
     is_standalone_corner = (filter_type == 'corner3x3') or (use_corner_filter and filter_type == 'none')
-    is_4bit_default = is_standalone_corner or (filter_type == 'box2_saddle3')
+    anti_stripe_4b_set = {
+        'box2_saddle3', 'same_sign_corner3x3', 'hessian_shrink',
+        'box2_hessian', 'box2_hessian_over', 'box2_hessian_auto',
+        'star8_corner5x5', 'box2_extrema8',
+    }
+    is_4bit_default = is_standalone_corner or (filter_type in anti_stripe_4b_set)
     resolved_feat_bits = args.feature_bits if args.feature_bits is not None else (4 if is_4bit_default else 8)
-    resolved_feat_shift = args.feature_shift if args.feature_shift is not None else (2 if is_standalone_corner else 5)
+    default_shift_map = {
+        'same_sign_corner3x3': 1,
+        'corner3x3': 2,
+        'hessian_shrink': 2,
+        'star8_corner5x5': 3,
+        'box2_extrema8': 3,
+        'box2_hessian': 4,
+        'box2_hessian_over': 4,
+    }
+    if args.feature_shift is not None:
+        resolved_feat_shift = args.feature_shift
+    elif is_standalone_corner:
+        resolved_feat_shift = 2
+    else:
+        resolved_feat_shift = default_shift_map.get(filter_type, 5)
     if args.numeric_mode == 'fixed' and fpn_mode == 'full':
         print("  [提示] 定點數模式 (--numeric-mode fixed) 採用無影像 FPN 的 CSBC 架構，已自動切換為 csbc。")
         fpn_mode = 'csbc'
@@ -698,9 +732,16 @@ def main():
         'bandpass7':      {'win_rows': 7, 'line_buffers': 6, 'macs_per_pix': 49, 'sram_savings_pct': 0.0,  'mac_savings_pct': 0.0,  'desc': '7x7 同心零均值帶通核 (原廠基準 6條LineBuf, 總和=0.0)'},
         'bandpass5':      {'win_rows': 5, 'line_buffers': 4, 'macs_per_pix': 25, 'sram_savings_pct': 33.3, 'mac_savings_pct': 49.0, 'desc': '5x5 同心零均值帶通核 (4條LineBuf, 總和=0.0)'},
         'bandpass5_sep':  {'win_rows': 5, 'line_buffers': 4, 'macs_per_pix': 10, 'sram_savings_pct': 33.3, 'mac_savings_pct': 79.6, 'desc': '5x5 可分離 1D+1D 卷積 (4條LineBuf, 極簡低功耗)'},
-        'optnavi_ctrl':   {'win_rows': 6, 'line_buffers': 5, 'macs_per_pix': 28, 'sram_savings_pct': 16.7, 'mac_savings_pct': 42.9, 'desc': 'OptNavi 對照組: box2 + saddle3 + 4-Corner (雙級串聯需 5 條LineBuf)'},
-        'box2_saddle3':   {'win_rows': 4, 'line_buffers': 3, 'macs_per_pix': 16, 'sram_savings_pct': 50.0, 'mac_savings_pct': 67.3, 'desc': '2602 對照組: box2 + saddle3 (無 4-Corner, 僅 3 條LineBuf, 0乘法)'},
-        'corner3x3':      {'win_rows': 3, 'line_buffers': 2, 'macs_per_pix': 12, 'sram_savings_pct': 66.7, 'mac_savings_pct': 75.5, 'desc': '單級 3x3 4-Corner 抗鋸齒核 (僅2條LineBuf, 0乘法)'},
+        'optnavi_ctrl':        {'win_rows': 6, 'line_buffers': 5, 'macs_per_pix': 28, 'sram_savings_pct': 16.7, 'mac_savings_pct': 42.9, 'desc': 'OptNavi 對照組: box2 + saddle3 + 4-Corner (雙級串聯需 5 條LineBuf)'},
+        'box2_saddle3':        {'win_rows': 4, 'line_buffers': 3, 'macs_per_pix': 16, 'sram_savings_pct': 50.0, 'mac_savings_pct': 67.3, 'desc': '2602 對照組: box2 + saddle3 (無 4-Corner, 僅 3 條LineBuf, 0乘法)'},
+        'corner3x3':           {'win_rows': 3, 'line_buffers': 2, 'macs_per_pix': 12, 'sram_savings_pct': 66.7, 'mac_savings_pct': 75.5, 'desc': '單級 3x3 4-Corner 抗鋸齒核 (僅2條LineBuf, 0乘法)'},
+        'same_sign_corner3x3': {'win_rows': 3, 'line_buffers': 2, 'macs_per_pix': 12, 'sram_savings_pct': 66.7, 'mac_savings_pct': 75.5, 'desc': '方案C: 單級 3x3 四軸同號極值抗條紋核 (僅2條LineBuf, 0乘法, 0-abs)'},
+        'hessian_shrink':      {'win_rows': 3, 'line_buffers': 2, 'macs_per_pix': 10, 'sram_savings_pct': 66.7, 'mac_savings_pct': 79.6, 'desc': '方案B: 單級 3x3 360° Hessian 特徵值收縮核 (1.25v補償, 僅2條LineBuf, 0乘法)'},
+        'box2_hessian':        {'win_rows': 4, 'line_buffers': 3, 'macs_per_pix': 14, 'sram_savings_pct': 50.0, 'mac_savings_pct': 71.4, 'desc': '方案B+box2: 雙級 360° Hessian 收縮抗條紋核 (1.25v補償, 3條LineBuf, 0乘法)'},
+        'box2_hessian_over':   {'win_rows': 4, 'line_buffers': 3, 'macs_per_pix': 14, 'sram_savings_pct': 50.0, 'mac_savings_pct': 71.4, 'desc': '方案B過收縮版: box2 + Hessian (1.125*R+死區) 抗閃爍核 (3條LineBuf, 0乘法)'},
+        'box2_hessian_auto':   {'win_rows': 4, 'line_buffers': 3, 'macs_per_pix': 16, 'sram_savings_pct': 50.0, 'mac_savings_pct': 67.3, 'desc': '路線一: 0-mul 全局方向相干度自動雙模核 (線性/Hessian自動切換, 3條LineBuf)'},
+        'star8_corner5x5':     {'win_rows': 5, 'line_buffers': 4, 'macs_per_pix': 24, 'sram_savings_pct': 33.3, 'mac_savings_pct': 51.0, 'desc': '路線二: 5x5 八軸馬步星形同號極值抗條紋核 (4條LineBuf, 0乘法, 0-abs)'},
+        'box2_extrema8':       {'win_rows': 4, 'line_buffers': 3, 'macs_per_pix': 12, 'sram_savings_pct': 50.0, 'mac_savings_pct': 75.5, 'desc': '路線三: box2 + 8鄰域孤立峰谷形態學殘差核 (3條LineBuf, 0乘法, 0-abs)'},
         'none':           {'win_rows': (3 if use_corner_filter else 1), 'line_buffers': (2 if use_corner_filter else 0), 'macs_per_pix': (12 if use_corner_filter else 0), 'sram_savings_pct': (66.7 if use_corner_filter else 100.0), 'mac_savings_pct': (75.5 if use_corner_filter else 100.0), 'desc': ('單級 3x3 4-Corner 抗鋸齒核 (共用2條LineBuf, 免串聯)' if use_corner_filter else '無濾波器')}
     }[filter_type]
 
@@ -735,9 +776,11 @@ def main():
     search_candidates = (2 * search_radius + 1) ** 2
     if '3x7' in filter_type:
         eff_w, eff_h = (roi_w - 6), (roi_h - 2)
-    elif filter_type in ('box2_saddle3', 'box2_lap4', 'box2_lap8'):
+    elif filter_type in ('corner3x3', 'same_sign_corner3x3', 'hessian_shrink'):
+        eff_w, eff_h = (roi_w - 2), (roi_h - 2)
+    elif filter_type in ('box2_saddle3', 'box2_lap4', 'box2_lap8', 'box2_hessian', 'box2_hessian_over', 'box2_hessian_auto', 'box2_extrema8'):
         eff_w, eff_h = (roi_w - 3), (roi_h - 3)
-    elif filter_type in ('dog5x5_zn', 'wide_dog5x5'):
+    elif filter_type in ('dog5x5_zn', 'wide_dog5x5', 'star8_corner5x5'):
         eff_w, eff_h = (roi_w - 4), (roi_h - 4)
     else:
         eff_w = roi_w - 2 * (search_radius + 2)
@@ -898,6 +941,7 @@ def main():
             clz_mag_bits=args.clz_mag_bits,
             tikh_cond_shift=args.tikh_cond_shift,
             tikh_damp_shift=args.tikh_damp_shift,
+            fixed_ref_core=args.fixed_ref_core,
             recenter_hill_climb=args.recenter_hill_climb,
             raw_shrink_bit=args.raw_shrink_bit,
             landing_pred_mode=args.landing_pred_mode,
@@ -1146,6 +1190,7 @@ def main():
             "subpel_clamp63": bool(args.subpel_clamp63),
             "subpel_den_damp_q12": int(args.subpel_den_damp_q12),
             "recenter_hill_climb": bool(args.recenter_hill_climb),
+            "fixed_ref_core": bool(args.fixed_ref_core),
             "raw_shrink_bit": int(args.raw_shrink_bit),
             "landing_pred_mode": str(args.landing_pred_mode),
             "landing_max_range": int(args.landing_max_range),

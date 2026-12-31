@@ -18,7 +18,8 @@
 | **Live-4 (平行線防跳開)** | `0556edb` | 旋轉不變 3×3 Hessian 脊比閘門 `CoastRidgeThdQ8` ＋ P3950 切換 `box2_lap8` 等向濾波 | `tog_tracker.c` (`p3950-跳開_*_直線.raw`) |
 | **Live-5 (抬鼠防抹表)** | `c4fccc7` | 懸空 `<65% / >145%` 亮度包絡凍結保護（根治抬鼠抹除 `B_S` 落地鎖死）＋ 診斷用 `pixel_med3` | `tog_tracker.c` (`畫圈-抬起-落地*.raw`) |
 | **Live-6 (零 2D FPN Map)** | `acdbdb2` | **`ColRowDemean`（`0 Bytes` 常駐 SRAM 即時 1D 行+列去條紋 FPN，含 4-bit 預量化去均值）＋ `123 B CSBC` 快速冷啟** | `tog_config.h/.c`, `tog_tracker.c` |
-| **Live-7 (靜止無特徵零亂飄)** | **Latest (`HEAD`)** | **`ColRowDemean` 雜訊地板門檻校準 (`sc=16/256, var=26/256`) ＋ 冷啟 `decorr<=220/256` ＋ `CoastExitCount=2`** | `tog_tracker.c` (`p3950-原地不動亂飄*.raw`) |
+| **Live-7 (靜止無特徵零亂飄)** | `7182529` | **`ColRowDemean` 雜訊地板門檻校準 (`sc=16/256, var=26/256`) ＋ 冷啟 `decorr<=220/256` ＋ `CoastExitCount=2`** | `tog_tracker.c` (`p3950-原地不動亂飄*.raw`) |
+| **Live-8 (全向抗條紋雙模核)** | **Latest (`HEAD`)** | **Python 端 7 組 0-mul 抗重複條紋核 (`hessian_shrink`, `box2_hessian[_over/_auto]`, `same_sign_corner3x3`, `star8_corner5x5`, `box2_extrema8`) ＋ `--fixed-ref-core`** | `fixed_point_core.py`, `run_normal_mode.py` (`Stripes-1/2/5`) |
 
 - **一鍵建置、CI 回歸驗證與資料集路徑**：
   1. **全專案 5 大回歸測試一鍵閘門（每次改 code 後必跑，約 `25s`）**：
@@ -90,6 +91,9 @@
 - **既有 Leo FrogEye 與 Skating 指標維持 100% 不退化**：
   - 真實 Leo `Skating_Test`（202 段落地）：`proj1d / pyramid` **`Hit@+25 = 95.5%` (`AEOFF = 100%`), `DirOK = 100%`, `Ovf = 0`**。
   - Leo `20MHz-1..6` 與 `10MHz-亂跳0..4`：`20MHz` 壞幀 `Ovf = 0`、`10MHz-亂跳` `NetR 8,891 -> 159` (**-98.2%**)。
+- **0-mul 抗重複條紋濾波核與全局相干自動雙模大對決（Python 端 6 資料集 × 12 方法共 73 案例全數 `Overflow = 0`）**：
+  - `Stripes-1 / 2 / 5`（強斜向週期條紋，各 80k 幀）：線性 `box2_saddle3` 因高週期副峰（`0.94~0.95`）嚴重滑移（`E_close = 154.90 / 86.93 / 141.47 px`）；3LB `box2_hessian`（`1.25v` 補償）壓回 **`15.31 / 18.90 / 9.29 px`、`FB1D = 0`**，且 `rev_glitch`（`21.7k / 19.5k / 30.9k`）較 5LB `optnavi_ctrl`（`48.7k / 49.8k / 49.9k`）大降 **38%~61%**；極簡 2LB 0-`abs` `same_sign_corner3x3` 亦達 `15.11 / 18.55 / 9.04 px`。
+  - `box2_hessian_auto`（3LB 0-mul 去極性全局方向相干度自動雙模核）＋ `parabolic_2d_tikhonov` ＋ `--fixed-ref-core` ＋ `HysterMode=2`：於四組條紋檔 Frame 0 即 100% 切入消條紋模式（`Stripes-1/2/5` `E_close = 15.05 / 18.88 / 9.25 px, rev_glitch = 94 / 36 / 99`；`C_L_Stripes` Leg2 `perp_RMSE = 0.0242 px, rev_glitch = 18`）；於 `15_NG` 鼠墊與 `Glass_0.8` 乾淨玻璃 100% 自動維持線性模式（`15_NG` `E_close = 1.76 px, rev = 98`；`Glass_0.8` `R = 666.7 px, RadRMSE = 11.68 px, E_close = 16.79 px`，優於 `bandpass3x7` 基準 `RadRMSE = 13.80 px, E_close = 27.35 px`）。
 
 ---
 
@@ -105,6 +109,7 @@
    - 目前 C99 為保每幀硬體峰值算力恆定，設定 `max_total_evals = 14`（`3×3 = 9` 點追蹤 ＋ 剩餘 `5` 點分時掃描 `CSBC 41` 格）。若單獨改 `SearchRadius = 2`（每幀追蹤耗掉 `25` 點），`rem_scan_budget = max(0, 14 - 25) = 0` 會餓死 `ADAPT` 背景更新（`Upd` 停在 `1`）並引發長程漂移。若未來低幀率測試機需開 `r=2`，必須同步調高 `tog_tracker.c` 內的 `max_total_evals >= 29`。
 4. **既有邊界提醒**：
    - Glass CSBC 高速飛燕受限於 `9×9` 表半徑 `L=4`（玻璃落地速度 `<= 4 px/f`）；睡眠深省電建議保持 `DeepSleepClearBs : 0` 保留 `123 B` Retention `B_S`；Leo 實機建議優先選 `10MHz (2012 fps)` 避開 `20MHz` FX3 錯位壞幀。
+   - 純非線性抗條紋核（`corner3x3`、`box2_hessian`、`same_sign_corner3x3`、`star8_corner5x5`）單獨套用於乾淨玻璃會破壞 CSBC 靜態偏置線性可加性（`Glass_0.8` `RadRMSE` 退化至 `17.7~40.5 px`），須透過 `box2_hessian_auto` 自動切回線性 `box2_lap8`；`box2_extrema8` 單點極值過於稀疏會在鼠墊造成約 `-6%` 行程縮水；`--fixed-ref-core` 與全視窗 CSBC 表空間範圍不同，故於 `apply_csbc=True` 時已內建自動停用保護。
 
 ---
 
